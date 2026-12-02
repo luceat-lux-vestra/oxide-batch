@@ -45,6 +45,7 @@ def valid_document(reviewed_at: dt.date | None = None) -> dict:
                     },
                 },
                 "revisit": {
+                    "constraint": "EVIDENCE",
                     "review_by": (reviewed_at + dt.timedelta(days=policy.MAX_FREEZE_DAYS)).isoformat(),
                     "rationale": "bounded compatibility evidence",
                     "evidence": "fixture evidence",
@@ -123,6 +124,50 @@ class DependencyUpdatePolicyTests(unittest.TestCase):
             any("versioned GitHub-hosted Ubuntu Arm64 label" in error for error in errors),
             errors,
         )
+
+    def test_freeze_requires_concrete_constraint(self) -> None:
+        for value in (None, "PROVIDER_GAP", [], ""):
+            with self.subTest(value=value):
+                document = valid_document()
+                document["entries"][0]["revisit"]["constraint"] = value
+                self.assertTrue(
+                    any("revisit.constraint" in error for error in self.validate(document))
+                )
+
+    def test_update_pr_has_no_freeze_revisit(self) -> None:
+        document = valid_document()
+        entry = document["entries"][0]
+        entry["strategy"] = "UPDATE_PR"
+        self.assertTrue(any("only valid for REVIEWED_FREEZE" in error
+                            for error in self.validate(document)))
+        del entry["revisit"]
+        self.assertEqual(self.validate(document), [])
+
+    def test_postgres_matrix_ownership_matches_literal_images(self) -> None:
+        document = valid_document()
+        images = {
+            "15": "postgres:15@sha256:" + "a" * 64,
+            "18": "postgres:18@sha256:" + "b" * 64,
+        }
+        expression = (
+            "postgres:${{ matrix.postgres }}@sha256:${{ "
+            "matrix.postgres == '15' && '" + "a" * 64 + "' || "
+            "matrix.postgres == '18' && '" + "b" * 64 + "' || 'unsupported' }}"
+        )
+        entry = document["entries"][0]
+        entry["provenance"] = {"images": images, "image": expression}
+        self.assertEqual(self.validate(document), [])
+        for invalid in (expression.replace("a" * 64, "c" * 64),
+                        expression.replace("'unsupported'", "'latest'"),
+                        "${{ matrix.image }}", None):
+            with self.subTest(invalid=invalid):
+                entry["provenance"]["image"] = invalid
+                self.assertTrue(any("provenance.image" in error
+                                    for error in self.validate(document)))
+        entry["provenance"]["image"] = expression
+        entry["provenance"]["images"]["18"] = None
+        self.assertTrue(any("provenance.image" in error
+                            for error in self.validate(document)))
 
     def test_invalid_artifact_checksum_fails(self) -> None:
         document = valid_document()

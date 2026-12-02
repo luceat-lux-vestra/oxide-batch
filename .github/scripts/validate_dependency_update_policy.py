@@ -23,7 +23,8 @@ REQUIRED_TEXT_FIELDS = {
     "owner",
     "validation",
 }
-REVISIT_FIELDS = {"review_by", "rationale", "evidence", "trigger"}
+REVISIT_FIELDS = {"review_by", "rationale", "evidence", "trigger", "constraint"}
+FREEZE_CONSTRAINTS = {"COMPATIBILITY", "EVIDENCE", "SECURITY"}
 MAX_FREEZE_DAYS = 90
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 DIGEST_IMAGE = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -37,6 +38,27 @@ def _non_empty_text(value: Any) -> bool:
 def _safe_relative_path(value: str) -> bool:
     path = PurePosixPath(value)
     return not path.is_absolute() and ".." not in path.parts and value not in {"", "."}
+
+
+def _postgres_matrix_image(images: Any) -> str | None:
+    """Derive the sole supported matrix expression from literal certified images."""
+    if not isinstance(images, dict) or set(images) != {"15", "18"}:
+        return None
+    digests: list[str] = []
+    for major in ("15", "18"):
+        image = images[major]
+        if not isinstance(image, str):
+            return None
+        match = re.fullmatch(rf"postgres:{major}@sha256:([0-9a-f]{{64}})", image)
+        if match is None:
+            return None
+        digests.append(match.group(1))
+    return (
+        "postgres:${{ matrix.postgres }}@sha256:${{ "
+        f"matrix.postgres == '15' && '{digests[0]}' || "
+        f"matrix.postgres == '18' && '{digests[1]}' || 'unsupported' "
+        "}}"
+    )
 
 
 def _validate_provenance(value: Any, prefix: str, errors: list[str]) -> None:
@@ -86,6 +108,14 @@ def _validate_provenance(value: Any, prefix: str, errors: list[str]) -> None:
                     errors.append(f"{image_prefix} key must be non-empty")
                 if not _non_empty_text(image) or DIGEST_IMAGE.fullmatch(image) is None:
                     errors.append(f"{image_prefix} must be a tag plus immutable sha256 digest")
+
+    if "image" in value:
+        expected = _postgres_matrix_image(images)
+        if expected is None or value["image"] != expected:
+            errors.append(
+                f"{prefix}.provenance.image must match the exact PostgreSQL "
+                "15/18 digest matrix with a fail-closed unsupported fallback"
+            )
 
     product_versions = value.get("product_versions")
     if product_versions is not None:
@@ -183,6 +213,11 @@ def validate_document(document: Any, root: Path, today: dt.date) -> list[str]:
             for field in sorted(REVISIT_FIELDS):
                 if not _non_empty_text(revisit.get(field)):
                     errors.append(f"{prefix}.revisit.{field} must be a non-empty string")
+            constraint = revisit.get("constraint")
+            if not isinstance(constraint, str) or constraint not in FREEZE_CONSTRAINTS:
+                errors.append(
+                    f"{prefix}.revisit.constraint must be one of {sorted(FREEZE_CONSTRAINTS)}"
+                )
             review_by_raw = revisit.get("review_by")
             try:
                 review_by = (
