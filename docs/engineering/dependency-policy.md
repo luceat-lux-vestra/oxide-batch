@@ -136,13 +136,22 @@ validator runs in the supply-chain gate and rejects incomplete metadata,
 missing source paths, duplicate ownership, expired freezes, or freeze review
 windows longer than 90 days.
 
-A `REVIEWED_FREEZE` is not permission for indefinite stagnation. It is used
-only where automatic replacement would change a protected cache authority,
-release-generated output, artifact-integrity guarantee, or database
-certification input. Each freeze records the concrete incompatibility/evidence,
-an owner, a finite review date, and an explicit unfreeze trigger. When a newer
-stable tool release is adopted, its immutable artifact digest and any cache or
-release provenance identity move in the same reviewed change.
+Use `UPDATE_PR` for external release tools when native Dependabot cannot
+manage their release assets without weakening the installation contract.
+Review the latest stable upstream release and its published asset digest in
+the weekly dependency review; update version, URL, checksum and any coupled
+cache or release-output identity together. An integrity pin, cache namespace
+or tool output contract alone is not grounds to freeze a version.
+
+A `REVIEWED_FREEZE` is reserved for a concrete COMPATIBILITY, EVIDENCE or
+SECURITY constraint, with an owner, finite review date, and explicit unfreeze
+trigger. The database certification exceptions are scoped to the exact
+recorded test points, image digests and coupled execution/evidence contracts.
+A new supported patch/security release triggers review; advancing a certified
+point requires fresh qualification, not rewriting historical reports.
+The PostgreSQL matrix ownership declaration must match the two literal
+certified image digests and preserve its unsupported-value failure branch.
+No generic expression or mutable image tag is accepted as that evidence.
 
 Hosted-runner lifecycle follows the same separation of concerns. All
 architecture-independent x64 jobs, including M5/M6 evidence campaigns, use
@@ -155,8 +164,8 @@ advances.
 
 ARM64 is different only because GitHub currently provides no equivalent moving
 Ubuntu Arm64 alias. Active ARM64 jobs therefore use the current supported GA
-versioned label under a finite EG-DEP-001 review. That explicit label is a
-provider-gap workaround, not a compatibility or reproducibility contract. No
+versioned label under the EG-DEP-001 `UPDATE_PR` strategy. That explicit label
+is a provider-gap workaround, not a compatibility or reproducibility freeze. No
 bespoke updater is maintained: central drift review detects stale ownership,
 and the repository moves to an official moving alias when GitHub provides one.
 
@@ -178,6 +187,8 @@ and the repository moves to an official moving alias when GitHub provides one.
   source/producer identities, execution manifests, and retention policy. It does
   **not** require historical dependency closures to match current `Cargo.lock`.
   The exact-HEAD Rust, dependency-review and supply-chain gates remain required.
+  In particular, native Cargo minor and patch discovery remains enabled for
+  `syn`; historical evidence is not a reason to suppress its update PRs.
 - Before a new campaign is promoted or existing evidence is claimed as current,
   run `cargo xtask evidence-freshness` (which validates campaign closures) or
   `cargo xtask dependency-closures` explicitly. A failed freshness check means

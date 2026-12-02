@@ -2,7 +2,7 @@
   "schema": "oxide-batch/dependency-update-policy/v1",
   "policy": "EG-DEP-001",
   "owner": "luceat-lux-vestra/oxide-batch#718",
-  "reviewed_at": "2026-11-24",
+  "reviewed_at": "2026-12-02",
   "entries": [
     {
       "id": "cargo-deny",
@@ -10,25 +10,19 @@
       "source_paths": [
         ".github/workflows/supply-chain.yml"
       ],
-      "strategy": "REVIEWED_FREEZE",
+      "strategy": "UPDATE_PR",
       "authority": "https://github.com/EmbarkStudios/cargo-deny/releases",
-      "mechanism": "Pin the reviewed upstream aarch64-unknown-linux-musl release archive and verify its SHA-256 before execution.",
+      "mechanism": "Pin the reviewed upstream aarch64-unknown-linux-musl release archive and verify its SHA-256 before execution. During each weekly dependency review, compare the latest stable upstream release and its published artifact SHA-256; migrate version, URL, digest and coupled cache/output identity in one reviewed PR. The integrity pin is not a compatibility freeze.",
       "owner": "luceat-lux-vestra/oxide-batch#718",
       "validation": "Supply-chain policy tests, exception-registry validation, cargo-deny full-graph check, actions-security, and Direct Merge Gate.",
       "provenance": {
-        "version": "0.22.0",
+        "version": "0.22.2",
         "artifacts": {
           "aarch64-unknown-linux-musl": {
-            "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.0/cargo-deny-0.22.0-aarch64-unknown-linux-musl.tar.gz",
-            "sha256": "4818d44cdcac285776336504fca722493ab634d3377b94a462e98aad3f41484a"
+            "url": "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-aarch64-unknown-linux-musl.tar.gz",
+            "sha256": "e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd"
           }
         }
-      },
-      "revisit": {
-        "review_by": "2027-02-22",
-        "rationale": "The repository requires an ARM64 checksum-verified artifact. The cargo-deny-specific maintained action currently downloads an x86_64 archive without checksum verification. The generic taiki-e/install-action v2.90.8 supports this pin safely, but this repository's selected-actions allowlist does not currently authorize that third-party action and the active connector cannot mutate the Administration-scoped allowlist.",
-        "evidence": "cargo-deny-action v2.1.3 commit 17aeb3c839e42274e2b8adf721c8c65edfdc74dd Dockerfile; taiki-e/install-action v2.90.8 commit fe3acb53a98b62c772db35de75ce0e4595e7ca8c manifest; repository selected-actions policy",
-        "trigger": "A new stable cargo-deny release, or an authorized maintained checksum-verifying installer becomes executable under the repository selected-actions policy."
       }
     },
     {
@@ -38,29 +32,23 @@
         ".github/workflows/ci.yml",
         ".github/workflows/sccache-main-prime.yml"
       ],
-      "strategy": "REVIEWED_FREEZE",
+      "strategy": "UPDATE_PR",
       "authority": "https://github.com/mozilla/sccache/releases",
-      "mechanism": "Pin reviewed upstream musl binaries per architecture, verify SHA-256, and include the tool version in the cache family so upgrades cannot reuse an older cache namespace.",
+      "mechanism": "Pin reviewed upstream musl binaries per architecture, verify SHA-256, and include the tool version in the cache family so upgrades cannot reuse an older cache namespace. During each weekly dependency review, compare the latest stable upstream release and its published artifact SHA-256; migrate version, URL, digest and coupled cache/output identity in one reviewed PR. The integrity pin is not a compatibility freeze.",
       "owner": "luceat-lux-vestra/oxide-batch#718",
       "validation": "Exact-head Rust PR CI, protected-main cache identity checks, sccache stats, actions-security, and Direct Merge Gate.",
       "provenance": {
-        "version": "0.20.0",
+        "version": "0.20.1",
         "artifacts": {
           "aarch64-unknown-linux-musl": {
-            "url": "https://github.com/mozilla/sccache/releases/download/v0.20.0/sccache-v0.20.0-aarch64-unknown-linux-musl.tar.gz",
-            "sha256": "1bd78037804baeb9655f6baf8791f99c43388fae6d6b16944d3d93542fa5711a"
+            "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-aarch64-unknown-linux-musl.tar.gz",
+            "sha256": "505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230"
           },
           "x86_64-unknown-linux-musl": {
-            "url": "https://github.com/mozilla/sccache/releases/download/v0.20.0/sccache-v0.20.0-x86_64-unknown-linux-musl.tar.gz",
-            "sha256": "c3c5db9cd7e3be12b7bab350d8fe8ae7dcfb7269d5432b269e0dffa1a87c6ed2"
+            "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-unknown-linux-musl.tar.gz",
+            "sha256": "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9"
           }
         }
-      },
-      "revisit": {
-        "review_by": "2027-02-22",
-        "rationale": "The repository separates PR restore-only cache reads from protected-main cache writes and binds the compiler-cache namespace to tool provenance. taiki-e/install-action is a suitable generic checksum-verifying installer in principle, but v2.90.8 still resolves sccache 0.19.0 while upstream stable is 0.20.0, and the repository selected-actions allowlist does not currently authorize it.",
-        "evidence": "sccache v0.20.0 release assets plus protected-cache contracts in .github/workflows/ci.yml and .github/workflows/sccache-main-prime.yml; taiki-e/install-action v2.90.8 sccache manifest",
-        "trigger": "A new stable sccache release, or an authorized maintained installer catches up while preserving explicit resolved provenance and the protected read/write cache authority split."
       }
     },
     {
@@ -71,9 +59,9 @@
         ".github/workflows/ci.yml",
         ".github/workflows/sccache-main-prime.yml"
       ],
-      "strategy": "REVIEWED_FREEZE",
+      "strategy": "UPDATE_PR",
       "authority": "https://github.com/rui314/mold/releases",
-      "mechanism": "Pin the reviewed aarch64 release archive, verify SHA-256, execute a linker probe, and bind the mold version into the ARM64 compiler-cache namespace.",
+      "mechanism": "Pin the reviewed aarch64 release archive, verify SHA-256, execute a linker probe, and bind the mold version into the ARM64 compiler-cache namespace. During each weekly dependency review, compare the latest stable upstream release and its published artifact SHA-256; migrate version, URL, digest and coupled cache/output identity in one reviewed PR. The integrity pin is not a compatibility freeze.",
       "owner": "luceat-lux-vestra/oxide-batch#718",
       "validation": "Verified installer probe, exact-head Rust CI, protected-main cache priming, and Direct Merge Gate.",
       "provenance": {
@@ -84,12 +72,6 @@
             "sha256": "52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
           }
         }
-      },
-      "revisit": {
-        "review_by": "2027-02-22",
-        "rationale": "The linker version is part of compiler-cache and performance evidence identity. taiki-e/install-action v2.90.8 supports the current checksum-backed mold release, but the repository selected-actions allowlist does not currently authorize that third-party action, so the verified local installer remains the executable path.",
-        "evidence": "mold 3.0.0 release artifact plus .github/scripts/install-mold-arm64.sh and protected cache identity",
-        "trigger": "A new stable mold release, linker regression/security advisory, compiler-cache identity redesign, or authorized maintained installer adoption."
       }
     },
     {
@@ -100,9 +82,9 @@
         ".github/workflows/release-draft.yml",
         "docs/engineering/dependency-policy.md"
       ],
-      "strategy": "REVIEWED_FREEZE",
+      "strategy": "UPDATE_PR",
       "authority": "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases",
-      "mechanism": "Pin the reviewed x86_64 GNU release archive, verify SHA-256 before extraction, verify the installed version, and keep the release workflow's explicit CycloneDX 1.5 output contract.",
+      "mechanism": "Pin the reviewed x86_64 GNU release archive, verify SHA-256 before extraction, verify the installed version, and keep the release workflow's explicit CycloneDX 1.5 output contract. During each weekly dependency review, compare the latest stable upstream release and its published artifact SHA-256; migrate version, URL, digest and coupled cache/output identity in one reviewed PR. The integrity pin is not a compatibility freeze.",
       "owner": "luceat-lux-vestra/oxide-batch#718",
       "validation": "Installer version check, release workflow static/security validation, package/SBOM release checks, and Direct Merge Gate for changes.",
       "provenance": {
@@ -113,12 +95,6 @@
             "sha256": "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f"
           }
         }
-      },
-      "revisit": {
-        "review_by": "2027-02-22",
-        "rationale": "The tool changes generated release SBOM bytes and metadata and must remain bound to reviewed provenance. taiki-e/install-action v2.90.8 supports the current checksum-backed release, but the repository selected-actions allowlist does not currently authorize that third-party action.",
-        "evidence": "cargo-cyclonedx 0.5.10 release artifact, release workflow CycloneDX 1.5 contract, and repository selected-actions policy",
-        "trigger": "A new stable cargo-cyclonedx release, SBOM format/security requirement change, release-provenance redesign, or authorized maintained installer adoption."
       }
     },
     {
@@ -151,13 +127,15 @@
         "images": {
           "15": "postgres:15@sha256:926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561",
           "18": "postgres:18@sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280"
-        }
+        },
+        "image": "postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }}"
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "These images are tested compatibility/certification inputs whose digests are embedded in multiple exact campaign contracts; blind image updates would invalidate evidence without proving adapter compatibility.",
+        "rationale": "These images are tested compatibility/certification inputs whose digests are embedded in multiple exact campaign contracts; blind image updates would invalidate evidence without proving adapter compatibility. This exception covers only the explicitly listed certification points and their immutable evidence contracts, not ordinary dependency updates or a general supported-version freeze.",
         "evidence": "PostgreSQL CI/campaign workflows and their execution-contract verifiers",
-        "trigger": "A supported PostgreSQL patch/security update, support-matrix change, or affected campaign refresh."
+        "trigger": "A supported PostgreSQL patch/security update, support-matrix change, or affected campaign refresh.; review the actual current supported release before renewing; promote a changed certification point with a fresh coupled qualification and preserved historical evidence.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -178,9 +156,10 @@
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "The image is a compatibility certification input rather than a runtime dependency; changing it changes the tested database point.",
+        "rationale": "The image is a compatibility certification input rather than a runtime dependency; changing it changes the tested database point. This exception covers only the explicitly listed certification points and their immutable evidence contracts, not ordinary dependency updates or a general supported-version freeze.",
         "evidence": ".github/workflows/ci.yml mysql repository-core lane",
-        "trigger": "A new supported MySQL 8.4 patch/security release or repository support-matrix change."
+        "trigger": "A new supported MySQL 8.4 patch/security release or repository support-matrix change.; review the actual current supported release before renewing; promote a changed certification point with a fresh coupled qualification and preserved historical evidence.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -201,9 +180,10 @@
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "The image is a compatibility certification input rather than a runtime dependency; changing it changes the tested database point.",
+        "rationale": "The image is a compatibility certification input rather than a runtime dependency; changing it changes the tested database point. This exception covers only the explicitly listed certification points and their immutable evidence contracts, not ordinary dependency updates or a general supported-version freeze.",
         "evidence": ".github/workflows/ci.yml MariaDB repository-core lane",
-        "trigger": "A new supported MariaDB 11.8 patch/security release or repository support-matrix change."
+        "trigger": "A new supported MariaDB 11.8 patch/security release or repository support-matrix change.; review the actual current supported release before renewing; promote a changed certification point with a fresh coupled qualification and preserved historical evidence.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -227,9 +207,10 @@
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "These exact images are part of the accepted MongoDB certification record; automatic mutation would make the checked-in evidence and tested compatibility point disagree.",
+        "rationale": "These exact images are part of the accepted MongoDB certification record; automatic mutation would make the checked-in evidence and tested compatibility point disagree. This exception covers only the explicitly listed certification points and their immutable evidence contracts, not ordinary dependency updates or a general supported-version freeze.",
         "evidence": "docs/project/m8-mongodb-certification-evidence.md and .github/scripts/validate_mongodb_ci_contract.py",
-        "trigger": "A new supported MongoDB patch/security release, driver compatibility change, or certification refresh."
+        "trigger": "A new supported MongoDB patch/security release, driver compatibility change, or certification refresh.; review the actual current supported release before renewing; promote a changed certification point with a fresh coupled qualification and preserved historical evidence.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -256,9 +237,10 @@
       },
       "revisit": {
         "review_by": "2027-02-22",
-        "rationale": "The image and reported SQL Server product version form one exact repository compatibility contract; an automatic image-only update would be internally inconsistent.",
+        "rationale": "The image and reported SQL Server product version form one exact repository compatibility contract; an automatic image-only update would be internally inconsistent. This exception covers only the explicitly listed certification points and their immutable evidence contracts, not ordinary dependency updates or a general supported-version freeze.",
         "evidence": ".github/workflows/ci.yml and tests/fixtures/sqlserver/run-ci-runnable-core.sh",
-        "trigger": "A new supported SQL Server CU/security release or repository support-matrix change."
+        "trigger": "A new supported SQL Server CU/security release or repository support-matrix change.; review the actual current supported release before renewing; promote a changed certification point with a fresh coupled qualification and preserved historical evidence.",
+        "constraint": "EVIDENCE"
       }
     },
     {
@@ -270,19 +252,13 @@
         ".github/workflows/sccache-main-prime.yml",
         ".github/workflows/supply-chain.yml"
       ],
-      "strategy": "REVIEWED_FREEZE",
+      "strategy": "UPDATE_PR",
       "authority": "GitHub-hosted runners documentation and Ubuntu runner GA announcements",
-      "mechanism": "Use the current GA versioned Arm64 label only because GitHub provides no official moving Ubuntu Arm64 alias. Do not add a bespoke updater; central EG-DEP-001 drift review owns stale-generation detection and the repository migrates to an official moving alias when GitHub provides one.",
-      "owner": "luceat-lux-vestra/oxide-batch#731",
+      "mechanism": "Use the current GA versioned Arm64 label only while GitHub provides no official moving Ubuntu Arm64 alias. Track the upstream runner image GA and security/support lifecycle through central EG-DEP-001 audit and reviewed PRs; migrate all owning workflows together when the GA target or alias changes. No bespoke updater or freeze.",
+      "owner": "luceat-lux-vestra/oxide-batch#718",
       "validation": "Exact-head ARM64 Rust, packaging, supply-chain, CodeQL and protected-main cache-prime coverage plus dependency-policy validation and Direct Merge Gate.",
       "provenance": {
         "label": "ubuntu-26.04-arm"
-      },
-      "revisit": {
-        "review_by": "2027-02-22",
-        "rationale": "This is a bounded provider-gap review, not a reproducibility or compatibility contract. GitHub currently exposes versioned Ubuntu Arm64 labels but no ubuntu-latest-arm equivalent.",
-        "evidence": "GitHub-hosted runner documentation plus active ARM64 workflow coverage reconciled by oxide-batch#731.",
-        "trigger": "GitHub publishes an official moving Ubuntu Arm64 alias, a newer supported GA Ubuntu Arm64 generation, or a runner-image security/support change."
       }
     }
   ],
