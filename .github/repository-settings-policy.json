@@ -73,6 +73,66 @@
       "rationale": "Admin-scoped #231 readback confirmed deterministic PR-body squash history."
     },
     {
+      "id": "main-ruleset.name",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": "Protect main"
+    },
+    {
+      "id": "main-ruleset.target",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": "branch"
+    },
+    {
+      "id": "main-ruleset.ref_exclusions",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": []
+    },
+    {
+      "id": "main-ruleset.rule_types",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": [
+        "deletion",
+        "non_fast_forward",
+        "required_linear_history",
+        "pull_request",
+        "required_status_checks"
+      ]
+    },
+    {
+      "id": "main-ruleset.dismiss_stale_reviews_on_push",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": true
+    },
+    {
+      "id": "main-ruleset.required_reviewers",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": []
+    },
+    {
+      "id": "main-ruleset.require_code_owner_review",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": false
+    },
+    {
+      "id": "main-ruleset.require_last_push_approval",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": false
+    },
+    {
+      "id": "main-ruleset.do_not_enforce_on_create",
+      "classification": "required",
+      "readback": "main-ruleset-api",
+      "expected": false
+    },
+    {
       "id": "main-ruleset.enforcement",
       "classification": "required",
       "readback": "main-ruleset-api",
@@ -142,19 +202,49 @@
       "expected": false
     },
     {
-      "id": "main-ruleset.required_status_contexts",
+      "id": "main-ruleset.required_status_checks",
       "classification": "required",
       "readback": "main-ruleset-api",
       "expected": [
-        "Direct Merge Gate"
+        {
+          "context": "Direct Merge Gate",
+          "integration_id": 15368
+        }
       ],
-      "rationale": "Protected main requires exactly the final semantic PR DAG aggregate and no legacy compatibility gate."
+      "rationale": "Exact context and native GitHub Actions producer; no legacy gate."
     },
     {
       "id": "main-ruleset.bypass_actors",
       "classification": "required",
       "readback": "main-ruleset-api",
       "expected": []
+    },
+    {
+      "id": "release-tag-ruleset.name",
+      "classification": "required",
+      "readback": "release-tag-ruleset-api",
+      "expected": "Protect release tags"
+    },
+    {
+      "id": "release-tag-ruleset.target",
+      "classification": "required",
+      "readback": "release-tag-ruleset-api",
+      "expected": "tag"
+    },
+    {
+      "id": "release-tag-ruleset.ref_exclusions",
+      "classification": "required",
+      "readback": "release-tag-ruleset-api",
+      "expected": []
+    },
+    {
+      "id": "release-tag-ruleset.rule_types",
+      "classification": "required",
+      "readback": "release-tag-ruleset-api",
+      "expected": [
+        "deletion",
+        "update"
+      ]
     },
     {
       "id": "release-tag-ruleset.enforcement",
@@ -296,7 +386,7 @@
       "classification": "required",
       "readback": "manual-readback",
       "expected": "not-configured",
-      "rationale": "Issue #315 migrates the repository to checked-in advanced setup so merge-time CodeQL remains PR-only and main-push duplicate validation is eliminated."
+      "rationale": "Issue #315 moved to checked-in advanced setup; current full analysis is scheduled/trusted manual, with routine PR/push analysis retired."
     },
     {
       "id": "codeql.languages",
@@ -306,7 +396,7 @@
         "actions",
         "rust"
       ],
-      "rationale": "Checked-in .github/workflows/codeql.yml analyzes actions and rust; Actions remains required and Rust advisory."
+      "rationale": "Checked-in .github/workflows/codeql.yml analyzes actions and rust on scheduled/trusted manual exact-source runs; selective PR runtime compatibility is separate."
     },
     {
       "id": "codeql.query_suite",

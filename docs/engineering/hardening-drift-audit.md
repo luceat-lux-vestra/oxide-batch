@@ -39,7 +39,8 @@ large.
 The detector invokes existing sources of truth rather than copying their rules:
 
 - `.github/repository-settings-policy.json` plus live Ruleset API readback for
-  the exact required `Direct Merge Gate` context and branch-protection settings;
+  the exact main/tag identity, ref scope, rule inventory, review/status
+  fields and required `Direct Merge Gate` context with producer binding;
 - `cargo xtask release-crates` and the existing release negative-contract test
   for publishable-crate and release binding invariants;
 - `.github/scripts/validate_actions_security.py` for immutable action refs,
@@ -55,7 +56,10 @@ The detector invokes existing sources of truth rather than copying their rules:
 live settings reconciled in #231. Controls readable with the scheduled
 low-privilege token are checked automatically. Administration-only controls are
 explicitly `manual-readback`; they remain canonical but are not falsely reported
-as continuously monitored.
+as continuously monitored. A required live bypass field omitted from a readable
+ruleset is insufficient evidence, classified as infrastructure-failure rather
+than an empty bypass list or clean. Malformed or duplicate rules/checks likewise
+cannot produce clean. Observed valid-but-wrong settings are policy drift.
 
 ## Manual-readback boundary
 
@@ -71,10 +75,12 @@ platform behavior changes.
 
 ## CodeQL Rust review
 
-Issue #315 replaces GitHub-managed default setup with the checked-in advanced
-workflow `.github/workflows/codeql.yml`. The advanced workflow has no `push`
-trigger: `Analyze (actions)` remains required on pull requests, `Analyze (rust)`
-remains advisory, and both retain weekly scheduled coverage.
+Issue #315 replaced GitHub-managed default setup with the checked-in advanced
+workflow `.github/workflows/codeql.yml`. Current full analysis runs weekly or
+by trusted manual exact-source dispatch; routine PR and push analysis is retired.
+The existing selective PR CodeQL runtime compatibility lane in `pr-ci.yml`
+validates applicable workflow/tool changes under trusted routing. It does not
+substitute for full protected-source scheduled/manual scan or release evidence.
 
 Default setup is an Administration-only setting and the repository settings
 policy requires it to remain `not-configured` while advanced setup is active.

@@ -5,7 +5,7 @@
 ## Design philosophy
 
 This section is the canonical owner of OxideBatch's engineering design
-philosophy. It consolidates principles already present across `AGENTS.md` and
+philosophy. It consolidates principles already present across the repository's domain instructions and
 other accepted documents into one normative statement; it introduces no new
 architecture decision and strengthens no accepted contract. No other document
 restates it in full — link here instead of copying it. Where a principle
@@ -44,7 +44,7 @@ the accepted observable semantics. This preference does not weaken the accepted
 [Spring Batch compatibility contract](../compatibility/spring-batch.md)'s
 semantic-equivalence obligations — an idiomatic Rust design must still map or
 document every pinned Spring capability, per
-[AGENTS.md](../../AGENTS.md#compatibility-and-beyond-parity-discipline).
+[OxideBatch domain instructions](oxidebatch-agent-policy.md#compatibility-and-beyond-parity-discipline).
 
 ### Functional core, explicit effects (guideline)
 
@@ -61,7 +61,7 @@ supports is already accepted and enforced elsewhere: core domain, plan, item,
 and repository contracts stay independent of Tokio, SQLx, database/broker
 client, CLI/web framework, and telemetry-SDK types, with adapters depending
 inward (see
-[AGENTS.md](../../AGENTS.md#rust-and-architecture-bar)).
+[OxideBatch domain instructions](oxidebatch-agent-policy.md#rust-and-architecture-bar)).
 
 ### Zero-cost hot paths, explicit cost at boundaries (guideline)
 
@@ -86,7 +86,7 @@ product identity. Asynchronous processing is bounded, cancellation-aware,
 backpressure-preserving, has explicit resource ownership and structured task
 lifetime, and creates no detached work and no hidden unbounded buffering, per
 the bounded-resource rules already accepted in
-[AGENTS.md](../../AGENTS.md#rust-and-architecture-bar) and the
+[OxideBatch domain instructions](oxidebatch-agent-policy.md#rust-and-architecture-bar) and the
 [performance plan's backpressure and capacity](performance-plan.md#backpressure-and-capacity)
 and [cancellation and scale](performance-plan.md#cancellation-and-scale)
 sections. Stream, future, and concurrency abstractions are used where they
@@ -99,7 +99,7 @@ Enums, validated constructors, newtypes, capability types, and structured
 error categories are used to remove invalid states at the type level when
 that improves real API quality, consistent with the validated-types rule
 already accepted in
-[AGENTS.md](../../AGENTS.md#rust-and-architecture-bar) and the
+[OxideBatch domain instructions](oxidebatch-agent-policy.md#rust-and-architecture-bar) and the
 [API design guidelines](../api/design-guidelines.md#naming-and-types). Where
 typestate or generic complexity would significantly worsen ergonomics,
 diagnostics, compile times, evolution, or maintainability, a simpler
@@ -114,7 +114,7 @@ maintainability, or measurable efficiency, rather than novelty or fashion.
 This applies equally when considering functional or reactive style, async,
 zero-copy, lock-free design, static dispatch, generics, macros, or new Rust
 language/library features. The binding requirements remain with the documents
-that own them: [AGENTS.md](../../AGENTS.md#rust-and-architecture-bar) requires
+that own them: [OxideBatch domain instructions](oxidebatch-agent-policy.md#rust-and-architecture-bar) requires
 cost justification for new dependencies, macros, and code generation, and the
 [performance plan](performance-plan.md#measurement-principles) owns the
 measurement discipline for efficiency claims.
@@ -125,7 +125,7 @@ Architecture and implementation SHOULD be understandable, explicit, testable,
 measurable, reproducible, maintainable, failure-aware, and operationally
 explainable. Working code alone is not sufficient. This extends the same
 evidence-claim discipline
-[AGENTS.md](../../AGENTS.md#mission-and-non-negotiable-direction) already
+[OxideBatch domain instructions](oxidebatch-agent-policy.md#mission-and-non-negotiable-direction) already
 requires of "production-ready," "compatible," "high performance," and
 "beyond Spring" without creating a new product claim. Design and
 implementation should be reviewable against concrete questions:

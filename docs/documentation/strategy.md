@@ -42,6 +42,8 @@ chat, prompt, issue, pull-request description, or report.
 | M6 custom-component extension contracts | [Extension guide](../guides/extension-guide.md) |
 | M6 `oxide-batch-test` usage | [Test-kit tutorial](../guides/test-kit-tutorial.md) |
 | Engineering design philosophy and general Rust implementation bar | [Engineering standards](../engineering/standards.md) |
+| Agent execution lifecycle and durable recovery | [Agent execution policy](../engineering/agent-execution-policy.md), [recovery contract](../engineering/agent-recovery.md) |
+| Repository-local domain engineering instructions | [OxideBatch domain instructions](../engineering/oxidebatch-agent-policy.md) |
 | Release and support behavior | [Release/support policy](../release/support-policy.md) |
 
 The [post-M5 strategy](../project/post-m5-full-parity-strategy.md) is an
@@ -50,7 +52,11 @@ topic.
 
 ## Authority and precedence
 
-Use this order when documents disagree:
+Use this order for normative product/document ownership when documents disagree.
+User authorization and applicable enforceable obligations separately bound
+permitted operations; live GitHub state is descriptive execution evidence,
+not authority to override accepted decisions. The local agent execution and
+recovery policies own generic execution and durable state.
 
 1. an accepted ADR for its exact architecture decision;
 2. an accepted normative policy/specification for its owned topic;

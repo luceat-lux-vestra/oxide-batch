@@ -44,7 +44,7 @@ class GitHubReadClient:
             with urllib.request.urlopen(request, timeout=30) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else None
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError) as exc:
             raise ApiFailure(f"GET {path or '/'} failed: {exc}") from exc
 
 
@@ -128,56 +128,114 @@ def run_static_checks(run=command):
 
 
 def rules_by_type(ruleset):
-    return {
-        rule.get("type"): rule
-        for rule in ruleset.get("rules", [])
-        if isinstance(rule, dict)
-    }
+    if not isinstance(ruleset, dict) or not isinstance(ruleset.get("rules"), list):
+        raise ApiFailure("ruleset returned malformed rules inventory")
+    rules = {}
+    for rule in ruleset["rules"]:
+        if not isinstance(rule, dict):
+            raise ApiFailure("ruleset returned malformed rule")
+        kind = rule.get("type")
+        if not isinstance(kind, str) or not kind.strip() or kind in rules:
+            raise ApiFailure("ruleset returned missing or duplicate rule type")
+        rules[kind] = rule
+    return rules
+
+
+def rule_parameters(rules, kind):
+    if kind not in rules:
+        return {}
+    parameters = rules[kind].get("parameters")
+    if not isinstance(parameters, dict):
+        raise ApiFailure(f"ruleset returned malformed {kind} parameters")
+    return parameters
+
+
+def ref_scope(ruleset):
+    conditions = ruleset.get("conditions")
+    ref_name = conditions.get("ref_name") if isinstance(conditions, dict) else None
+    if not isinstance(ref_name, dict):
+        raise ApiFailure("ruleset returned malformed ref scope")
+    for key in ("include", "exclude"):
+        values = ref_name.get(key)
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            raise ApiFailure(f"ruleset returned malformed ref {key}")
+        if len(set(values)) != len(values):
+            raise ApiFailure(f"ruleset returned duplicate ref {key}")
+    return ref_name
+
+
+def status_checks(status):
+    checks = status.get("required_status_checks")
+    if not isinstance(checks, list):
+        raise ApiFailure("ruleset returned malformed required checks")
+    result = []
+    contexts = set()
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ApiFailure("ruleset returned malformed required check")
+        context, integration = check.get("context"), check.get("integration_id")
+        if (
+            not isinstance(context, str) or not context.strip()
+            or context in contexts or type(integration) is not int
+        ):
+            raise ApiFailure("ruleset returned missing, duplicate or malformed check identity")
+        contexts.add(context)
+        result.append({"context": context, "integration_id": integration})
+    return result
 
 
 def ruleset_value(control_id, ruleset):
     rules = rules_by_type(ruleset)
-    pr = rules.get("pull_request", {}).get("parameters", {})
-    status = rules.get("required_status_checks", {}).get("parameters", {})
-    if control_id.endswith(".enforcement"):
-        return ruleset.get("enforcement")
-    if control_id.endswith(".target_default_branch"):
-        return ruleset.get("conditions", {}).get("ref_name", {}).get("include") == ["~DEFAULT_BRANCH"]
-    if control_id.endswith(".ref_pattern"):
-        return ruleset.get("conditions", {}).get("ref_name", {}).get("include")
-    if control_id.endswith(".deletion_protection"):
-        return "deletion" in rules
-    if control_id.endswith(".non_fast_forward_protection"):
-        return "non_fast_forward" in rules
-    if control_id.endswith(".required_linear_history"):
-        return "required_linear_history" in rules
-    if control_id.endswith(".pull_request_required"):
-        return "pull_request" in rules
-    if control_id.endswith(".allowed_merge_methods"):
-        return pr.get("allowed_merge_methods")
-    if control_id.endswith(".review_thread_resolution"):
-        return pr.get("required_review_thread_resolution")
-    if control_id.endswith(".required_approving_review_count"):
-        return pr.get("required_approving_review_count")
-    if control_id.endswith(".extra_approval_for_unattributed_changes"):
-        return pr.get("require_extra_approval_for_unattributed_changes")
-    if control_id.endswith(".strict_required_status_checks"):
+    pr = rule_parameters(rules, "pull_request")
+    status = rule_parameters(rules, "required_status_checks")
+    field = control_id.rsplit(".", 1)[-1]
+    if field in ("name", "target", "enforcement"):
+        return ruleset.get(field)
+    if field == "rule_types":
+        return list(rules)
+    if field == "target_default_branch":
+        return ref_scope(ruleset)["include"] == ["~DEFAULT_BRANCH"]
+    if field == "ref_pattern":
+        return ref_scope(ruleset)["include"]
+    if field == "ref_exclusions":
+        return ref_scope(ruleset)["exclude"]
+    membership = {
+        "deletion_protection": "deletion",
+        "non_fast_forward_protection": "non_fast_forward",
+        "required_linear_history": "required_linear_history",
+        "pull_request_required": "pull_request",
+        "update_protection": "update",
+        "signed_commits": "required_signatures",
+    }
+    if field in membership:
+        return membership[field] in rules
+    review_fields = {
+        "allowed_merge_methods": "allowed_merge_methods",
+        "review_thread_resolution": "required_review_thread_resolution",
+        "required_approving_review_count": "required_approving_review_count",
+        "extra_approval_for_unattributed_changes": "require_extra_approval_for_unattributed_changes",
+        "dismiss_stale_reviews_on_push": "dismiss_stale_reviews_on_push",
+        "required_reviewers": "required_reviewers",
+        "require_code_owner_review": "require_code_owner_review",
+        "require_last_push_approval": "require_last_push_approval",
+    }
+    if field in review_fields:
+        return pr.get(review_fields[field])
+    if field == "strict_required_status_checks":
         return status.get("strict_required_status_checks_policy")
-    if control_id.endswith(".required_status_contexts"):
-        checks = status.get("required_status_checks", [])
-        if not isinstance(checks, list):
-            raise KeyError(control_id)
-        return sorted(
-            check.get("context")
-            for check in checks
-            if isinstance(check, dict) and isinstance(check.get("context"), str)
-        )
-    if control_id.endswith(".bypass_actors"):
-        return ruleset.get("bypass_actors", [])
-    if control_id.endswith(".update_protection"):
-        return "update" in rules
-    if control_id == "security.signed_commits":
-        return "required_signatures" in rules
+    if field == "do_not_enforce_on_create":
+        return status.get(field)
+    if field == "required_status_checks":
+        return status_checks(status)
+    if field == "bypass_actors":
+        if "bypass_actors" not in ruleset:
+            raise ApiFailure("ruleset omitted bypass_actors; required readback unverified")
+        actors = ruleset["bypass_actors"]
+        if not isinstance(actors, list) or any(not isinstance(actor, dict) for actor in actors):
+            raise ApiFailure("ruleset returned malformed bypass_actors")
+        return actors
     raise KeyError(control_id)
 
 
@@ -187,14 +245,20 @@ def repository_value(control_id, repository):
         "repository.default_branch": "default_branch",
     }
     key = mapping[control_id]
-    if key not in repository:
+    if not isinstance(repository, dict) or key not in repository:
         raise ApiFailure(f"repository readback omitted {key!r}")
     return repository[key]
 
 
 def compare_expected(expected, actual):
+    if type(expected) is not type(actual):
+        return False
     if isinstance(expected, list):
-        return sorted(expected) == sorted(actual or [])
+        # Canonical typed JSON comparison is order-independent without
+        # collapsing duplicate entries, null, booleans or malformed objects.
+        return sorted(json.dumps(value, sort_keys=True) for value in expected) == sorted(
+            json.dumps(value, sort_keys=True) for value in actual
+        )
     return expected == actual
 
 
@@ -206,7 +270,20 @@ def run_live_policy_checks(client, policy):
     def get_cached(name, path):
         if name not in cache:
             cache[name] = client.get(path)
-        return cache[name]
+        payload = cache[name]
+        if name in ("main-ruleset", "tag-ruleset"):
+            expected_id = policy[
+                "main_ruleset_id" if name == "main-ruleset" else "release_tag_ruleset_id"
+            ]
+            if (
+                not isinstance(payload, dict)
+                or type(payload.get("id")) is not int
+                or payload["id"] != expected_id
+                or payload.get("source_type") != "Repository"
+                or payload.get("source") != policy["repository"]
+            ):
+                raise ApiFailure(f"{name} returned wrong or malformed repository ruleset identity")
+        return payload
 
     for control in policy["controls"]:
         if control["readback"] == "manual-readback":
