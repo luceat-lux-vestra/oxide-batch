@@ -43,14 +43,24 @@ class FakeReadClient:
 def ruleset(active=True, tag=False):
     if tag:
         return {
+            "id": 19905157,
+            "name": "Protect release tags",
+            "target": "tag",
+            "source_type": "Repository",
+            "source": "luceat-lux-vestra/oxide-batch",
             "enforcement": "active" if active else "disabled",
-            "conditions": {"ref_name": {"include": ["refs/tags/v*"]}},
+            "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
             "rules": [{"type": "deletion"}, {"type": "update"}],
             "bypass_actors": [],
         }
     return {
+        "id": 19905142,
+        "name": "Protect main",
+        "target": "branch",
+        "source_type": "Repository",
+        "source": "luceat-lux-vestra/oxide-batch",
         "enforcement": "active" if active else "disabled",
-        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"]}},
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
         "rules": [
             {"type": "deletion"},
             {"type": "non_fast_forward"},
@@ -59,6 +69,10 @@ def ruleset(active=True, tag=False):
                 "type": "pull_request",
                 "parameters": {
                     "required_approving_review_count": 0,
+                    "dismiss_stale_reviews_on_push": True,
+                    "required_reviewers": [],
+                    "require_code_owner_review": False,
+                    "require_last_push_approval": False,
                     "required_review_thread_resolution": True,
                     "require_extra_approval_for_unattributed_changes": True,
                     "allowed_merge_methods": ["squash"],
@@ -68,6 +82,7 @@ def ruleset(active=True, tag=False):
                 "type": "required_status_checks",
                 "parameters": {
                     "strict_required_status_checks_policy": False,
+                    "do_not_enforce_on_create": False,
                     "required_status_checks": [
                         {"context": "Direct Merge Gate", "integration_id": 15368}
                     ],
@@ -131,14 +146,15 @@ class RunnerTests(unittest.TestCase):
 
     def test_required_status_context_drift_is_detected(self):
         policy = {
+            "repository": "luceat-lux-vestra/oxide-batch",
             "main_ruleset_id": 19905142,
             "release_tag_ruleset_id": 19905157,
             "controls": [
                 {
-                    "id": "main-ruleset.required_status_contexts",
+                    "id": "main-ruleset.required_status_checks",
                     "classification": "required",
                     "readback": "main-ruleset-api",
-                    "expected": ["Direct Merge Gate"],
+                    "expected": [{"context": "Direct Merge Gate", "integration_id": 15368}],
                 }
             ],
         }
@@ -154,9 +170,81 @@ class RunnerTests(unittest.TestCase):
         findings, infra = RUNNER.run_live_policy_checks(client, policy)
         self.assertEqual([], infra)
         self.assertEqual(
-            "main-ruleset.required_status_contexts",
+            "main-ruleset.required_status_checks",
             findings[0]["control"],
         )
+
+    def test_exact_ruleset_controls_and_negative_fixtures(self):
+        policy = json.loads(RUNNER.POLICY_PATH.read_text(encoding="utf-8"))
+        policy["controls"] = [
+            control for control in policy["controls"]
+            if control["readback"] in ("main-ruleset-api", "release-tag-ruleset-api")
+        ]
+
+        def evaluate(main, tag):
+            return RUNNER.run_live_policy_checks(
+                FakeReadClient({"/rulesets/19905142": main, "/rulesets/19905157": tag}),
+                policy,
+            )
+
+        self.assertEqual(([], []), evaluate(ruleset(), ruleset(tag=True)))
+        cases = [
+            ("wrong-name", lambda r: r.update(name="Other")),
+            ("wrong-target", lambda r: r.update(target="tag")),
+            ("wrong-source", lambda r: r.update(source="other/repo")),
+            ("wrong-id", lambda r: r.update(id=19905157)),
+            ("wrong-source-type", lambda r: r.update(source_type="Organization")),
+            ("wrong-ref", lambda r: r["conditions"]["ref_name"].update(include=["refs/heads/dev"])),
+            ("excluded-ref", lambda r: r["conditions"]["ref_name"].update(exclude=["refs/heads/main"])),
+            ("missing-exclude", lambda r: r["conditions"]["ref_name"].pop("exclude")),
+            ("duplicate-ref", lambda r: r["conditions"]["ref_name"]["include"].append("~DEFAULT_BRANCH")),
+            ("missing-bypass", lambda r: r.pop("bypass_actors")),
+            ("null-bypass", lambda r: r.update(bypass_actors=None)),
+            ("nonempty-bypass", lambda r: r.update(bypass_actors=[{"actor_id": 1}])),
+            ("duplicate-rule", lambda r: r["rules"].append(r["rules"][0])),
+            ("malformed-rule", lambda r: r["rules"].append(None)),
+            ("unexpected-rule", lambda r: r["rules"].append({"type": "update"})),
+            ("null-rules", lambda r: r.update(rules=None)),
+            ("null-parameters", lambda r: r["rules"][3].update(parameters=None)),
+            ("approval-bool", lambda r: r["rules"][3]["parameters"].update(required_approving_review_count=False)),
+            ("review-thread-int", lambda r: r["rules"][3]["parameters"].update(required_review_thread_resolution=1)),
+            ("reviewer-null", lambda r: r["rules"][3]["parameters"].update(required_reviewers=None)),
+            ("missing-stale-dismiss", lambda r: r["rules"][3]["parameters"].pop("dismiss_stale_reviews_on_push")),
+            ("codeowner-review", lambda r: r["rules"][3]["parameters"].update(require_code_owner_review=True)),
+            ("last-push-review", lambda r: r["rules"][3]["parameters"].update(require_last_push_approval=True)),
+            ("skip-create", lambda r: r["rules"][4]["parameters"].update(do_not_enforce_on_create=True)),
+            ("strict-int", lambda r: r["rules"][4]["parameters"].update(strict_required_status_checks_policy=0)),
+            ("wrong-producer", lambda r: r["rules"][4]["parameters"]["required_status_checks"][0].update(integration_id=42)),
+            ("missing-producer", lambda r: r["rules"][4]["parameters"]["required_status_checks"][0].pop("integration_id")),
+            ("bool-producer", lambda r: r["rules"][4]["parameters"]["required_status_checks"][0].update(integration_id=True)),
+            ("duplicate-check", lambda r: r["rules"][4]["parameters"]["required_status_checks"].append({"context": "Direct Merge Gate", "integration_id": 15368})),
+            ("malformed-check", lambda r: r["rules"][4]["parameters"]["required_status_checks"].append(None)),
+        ]
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                changed = ruleset()
+                mutate(changed)
+                findings, infra = evaluate(changed, ruleset(tag=True))
+                self.assertNotEqual("clean", RUNNER.classify(findings, infra))
+
+        for invalid in (None, [], "not a ruleset"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual("infrastructure-failure", RUNNER.classify(*evaluate(invalid, ruleset(tag=True))))
+        for mutate in (
+            lambda r: r["conditions"]["ref_name"].update(exclude=["refs/tags/v1*"]),
+            lambda r: r.pop("bypass_actors"),
+            lambda r: r["rules"].append({"type": "update"}),
+            lambda r: r.update(name="Wrong"),
+        ):
+            changed = ruleset(tag=True)
+            mutate(changed)
+            self.assertNotEqual("clean", RUNNER.classify(*evaluate(ruleset(), changed)))
+
+    def test_typed_comparison_never_normalizes_missing_values(self):
+        for expected, actual in (([], None), ([], {}), (False, 0), (0, False), ([True], [1]), (["a"], ["a", "a"])):
+            with self.subTest(expected=expected, actual=actual):
+                self.assertFalse(RUNNER.compare_expected(expected, actual))
+        self.assertTrue(RUNNER.compare_expected(["a", "b"], ["b", "a"]))
 
     def test_live_repository_setting_drift_is_detected(self):
         policy = {

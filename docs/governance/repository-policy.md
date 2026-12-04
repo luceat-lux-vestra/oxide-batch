@@ -24,8 +24,13 @@ Allowed branch prefixes are `feat/`, `fix/`, `docs/`, `refactor/`, `test/`,
 - Every post-bootstrap change to `main` must use a pull request.
 - Review conversations must be resolved.
 - The required GitHub Actions `Direct Merge Gate` must pass.
-- Exact-final-HEAD review/evidence remains mandatory under repository policy;
-  a green gate is necessary but never sufficient.
+- Exact-final-HEAD review/evidence and current-composition judgment remain
+  mandatory; a green gate is necessary but never sufficient. The current
+  native ruleset is non-strict; follow the local [recovery contract](../engineering/agent-recovery.md#same-head-evidence-after-base-advancement)
+  rather than assuming base freshness or blanket evidence reuse.
+- Reconcile the exact required context and GitHub Actions producer from the
+  live ruleset and checked-in settings policy. Only a verified exact candidate
+  may be squash-merged with the expected HEAD guard; read back merged main.
 - The live main ruleset currently requires **0** approving reviews and does not
   require latest-push approval. Do not fabricate a human approval requirement
   that the repository has not adopted.
@@ -36,9 +41,10 @@ Allowed branch prefixes are `feat/`, `fix/`, `docs/`, `refactor/`, `test/`,
   bypass authority; read live enforcement before a consequential merge action.
 
 The checked-in `.github/repository-settings-policy.json` records these
-repository controls and the live ruleset remains execution authority. If the
-checked-in policy and GitHub diverge, fail closed and reconcile the drift rather
-than choosing the more convenient state.
+desired repository controls. Live rulesets establish enforceable requirements
+and descriptive readback; neither substitutes for normative policy or user
+authorization. If the checked-in policy and GitHub diverge, fail closed and
+reconcile the drift rather than choosing the more convenient state.
 
 The initial repository commit is the sole bootstrap exception because the
 ruleset cannot exist until the repository and its default branch exist.
