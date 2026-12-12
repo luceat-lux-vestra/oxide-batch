@@ -1,0 +1,37 @@
+name: SQL Server 2022 registry diagnostic (temporary)
+on:
+  push:
+    branches:
+      - diagnostics/743-mcr-manifest
+permissions: {}
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify MCR manifest identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://mcr.microsoft.com/v2/mssql/server/manifests
+          tag=2022-CU28-GDR1-ubuntu-22.04
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+          curl --fail --silent --show-error --max-time 60 -H "Accept: $accept" -D headers -o manifest "$base/$tag"
+          digest="sha256:$(sha256sum manifest | cut -d' ' -f1)"
+          advertised=$(tr -d '\r' < headers | awk 'tolower($1)=="docker-content-digest:" {print $2}' | tail -1)
+          test "$advertised" = "$digest"
+          curl --fail --silent --show-error --max-time 60 -H "Accept: $accept" -o pinned "$base/$digest"
+          cmp manifest pinned
+          python3 - <<'PY'
+          import json
+          with open("manifest") as f:
+              m = json.load(f)
+          assert m["schemaVersion"] == 2
+          if "manifests" in m:
+              assert any(x.get("platform", {}).get("os") == "linux" and x.get("platform", {}).get("architecture") == "amd64" for x in m["manifests"])
+          else:
+              assert m.get("config", {}).get("digest") and m.get("layers")
+          print("mediaType:", m.get("mediaType"))
+          PY
+          echo "MCR_MANIFEST=$tag@$digest"
+          docker buildx imagetools inspect "mcr.microsoft.com/mssql/server@$digest"
