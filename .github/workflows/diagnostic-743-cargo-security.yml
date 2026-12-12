@@ -1,0 +1,29 @@
+name: Cargo security lock resolution (temporary)
+on:
+  push:
+    branches:
+      - diagnostics/743-cargo-security
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: fcc9499171185f381472496c04faf830692104ca
+          persist-credentials: false
+      - name: Resolve security and pending patch updates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fcc9499171185f381472496c04faf830692104ca
+          rustup update stable --no-self-update
+          cargo +stable update -p serde -p serde_json -p sha2@0.11.1 -p trybuild
+          cargo +stable metadata --locked --format-version 1 --no-deps >/dev/null
+          test "$(git diff --name-only)" = Cargo.lock
+          echo 'LOCK_DIFF_BEGIN'
+          git diff -- Cargo.lock
+          echo 'LOCK_DIFF_END'
+          sha256sum Cargo.lock
