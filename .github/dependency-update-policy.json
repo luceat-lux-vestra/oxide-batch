@@ -227,11 +227,11 @@
       "validation": "sqlserver-2022/2025 repository-core jobs, runnable-core product-version assertion, and Direct Merge Gate.",
       "provenance": {
         "images": {
-          "2022-CU28": "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f",
+          "2022-CU28": "mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff",
           "2025-CU11": "mcr.microsoft.com/mssql/server:2025-CU11-ubuntu-24.04@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9"
         },
         "product_versions": {
-          "2022-CU28": "16.0.4325.4",
+          "2022-CU28": "16.0.4335.5",
           "2025-CU11": "17.0.5065.9"
         }
       },
