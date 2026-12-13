@@ -15,7 +15,7 @@ expensive and probabilistic checks run on a schedule or release candidate.
 | Rustdoc warnings denied | Public documentation integrity | Now |
 | Facade surface disclosure | No forbidden dependency class in the rendered public surface | Now |
 | Dependency review | New vulnerability/license risk | Now |
-| Current Stable compiler policy (legacy `msrv` context) | Require no declared numeric MSRV and compile all workspace targets/features on resolved Stable | Active |
+| Current Stable compiler policy | Require no declared numeric MSRV; check and lint all workspace targets/features on resolved Stable with the locked graph in quality CI | Active |
 | Dependency/license/source policy | RustSec, license, bans, source control | Before M1 |
 | CodeQL Actions analysis | GitHub Actions workflow security analysis (`Analyze (actions)`) | Now; required |
 | CodeQL Rust analysis | Rust source security analysis (`Analyze (rust)`) | Now; advisory |
@@ -34,8 +34,9 @@ refactor must not create a skipped required job that appears successful.
   CI explicitly refreshes that installed channel before compiling;
 - workspace and published member manifests intentionally omit `rust-version`;
   no independent numeric MSRV is guaranteed for future versions;
-- the historical `msrv` job/context is retained as a *real* current-Stable
-  workspace compilation and manifest-policy gate, never a successful no-op;
+- the historical `msrv` job is retired: the quality job checks the manifest
+  policy and runs locked, all-target/all-feature Clippy on current Stable.
+  There is no separate numeric MSRV compiler or duplicate workspace check;
 - protected-main cache producers and PR consumers hash the actual resolved
   compiler identity (`rustc -Vv`) and toolchain contract in the same cache key;
 - beta/nightly compatibility jobs are not run, and nightly-only language

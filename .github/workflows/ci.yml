@@ -28,6 +28,9 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
         run: bash .github/scripts/ensure-stable-rust.sh
 
+      - name: Verify floating Rust Stable support contract
+        run: python3 .github/scripts/check_rust_stable_policy.py --self-test
+
       - name: Verify release CodeQL SARIF and provenance negative controls
         run: |
           python3 .github/scripts/check_codeql_sarif.py --self-test
@@ -120,7 +123,7 @@ jobs:
 
       - name: Run Clippy
         run: >-
-          cargo clippy --workspace --all-targets --all-features --
+          cargo +stable clippy --workspace --all-targets --all-features --locked --
           -D warnings
           -A clippy::too_many_arguments
           -A clippy::too_many_lines
@@ -765,36 +768,6 @@ jobs:
       - name: Package and dry-run every publishable crate
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
         run: cargo run --package oxide-batch-xtask -- package
-
-  msrv:
-    name: msrv
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 20
-    steps:
-      - name: Check out repository
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Resolve latest Rust Stable
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-        run: bash .github/scripts/ensure-stable-rust.sh
-
-
-      # Preserve the historic required msrv context as a real Stable check;
-      # no numeric MSRV is declared by future package versions.
-      - name: Verify floating Rust Stable support contract
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-        run: python3 .github/scripts/check_rust_stable_policy.py --self-test
-
-      - name: Check workspace on current Rust Stable
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-        run: cargo +stable check --workspace --all-targets --all-features --locked
-
-
 
   sqlserver-repository-core:
     name: sqlserver-${{ matrix.lane }}-repository-core
