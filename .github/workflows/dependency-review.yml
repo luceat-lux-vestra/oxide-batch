@@ -60,12 +60,6 @@ jobs:
         continue-on-error: true
         run: python3 .github/scripts/codeql-rust-impact.py --self-test
 
-      - name: Test hardening drift audit orchestration and issue lifecycle
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-        id: hardening-policy-tests
-        continue-on-error: true
-        run: python3 .github/scripts/test-hardening-drift-audit.py
-
       - name: Validate repository settings policy JSON
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
         id: repository-settings-policy
@@ -232,7 +226,6 @@ jobs:
           ZIZMOR_INSTALL_OUTCOME: ${{ steps.zizmor-install.outcome }}
           ZIZMOR_NEGATIVE_OUTCOME: ${{ steps.zizmor-negative.outcome }}
           POLICY_TESTS_OUTCOME: ${{ steps.policy-tests.outcome }}
-          HARDENING_POLICY_TESTS_OUTCOME: ${{ steps.hardening-policy-tests.outcome }}
           CODEQL_RUST_IMPACT_TESTS_OUTCOME: ${{ steps.codeql-rust-impact-tests.outcome }}
           POLICY_OUTCOME: ${{ steps.policy.outcome }}
           REPOSITORY_SETTINGS_POLICY_OUTCOME: ${{ steps.repository-settings-policy.outcome }}
@@ -243,7 +236,6 @@ jobs:
           failed=0
           for result in \
             "policy-tests:${POLICY_TESTS_OUTCOME}" \
-            "hardening-policy-tests:${HARDENING_POLICY_TESTS_OUTCOME}" \
             "codeql-rust-impact-tests:${CODEQL_RUST_IMPACT_TESTS_OUTCOME}" \
             "repository-settings-policy:${REPOSITORY_SETTINGS_POLICY_OUTCOME}" \
             "setup-go:${SETUP_GO_OUTCOME}" \

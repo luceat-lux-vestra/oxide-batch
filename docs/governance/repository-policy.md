@@ -44,7 +44,7 @@ The checked-in `.github/repository-settings-policy.json` records these
 desired repository controls. Live rulesets establish enforceable requirements
 and descriptive readback; neither substitutes for normative policy or user
 authorization. If the checked-in policy and GitHub diverge, fail closed and
-reconcile the drift rather than choosing the more convenient state.
+reconcile the drift rather than choosing the more convenient state. The recurring repository hardening drift audit and automated issue reporter are retired under #745. Read relevant live settings directly when changed and at merge/release preflight; missing privileged fields remain unverified (#740, #742). The existing Actions security, supply-chain, release and retained-evidence checks continue to own their respective obligations. Review SECURITY.md and CODE_OF_CONDUCT.md reporting paths when either changes; no scheduled text scan.
 
 The initial repository commit is the sole bootstrap exception because the
 ruleset cannot exist until the repository and its default branch exist.
