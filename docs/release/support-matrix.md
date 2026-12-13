@@ -6,7 +6,16 @@ The matrix becomes binding only for released runtime versions. “Builds” and
 “supported” are not synonyms: supported combinations receive automated tests
 and issue triage under the release support policy.
 
-## Current foundation release
+## Published M7 line
+
+The [v0.7.0 release](https://github.com/luceat-lux-vestra/oxide-batch/releases/tag/v0.7.0)
+was cut separately from this development line. Use its
+[tagged support matrix](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/release/support-matrix.md)
+and [upgrade and rollback guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/upgrade-and-rollback.md)
+for deployment decisions. Later adapter work and the accepted preview
+manifest reset have separate evidence and release requirements.
+
+## Historical foundation release
 
 | OxideBatch | Rust | OS/architecture | PostgreSQL | Status |
 | --- | --- | --- | --- | --- |

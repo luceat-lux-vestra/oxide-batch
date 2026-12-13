@@ -340,18 +340,15 @@ residual-composition checks below) and
 [the M6 #150 evidence record](../project/m6-150-multi-resource-evidence.md)
 for the full scenario inventory.
 
-`PeekReader` and `SynchronizedWriter` -- the two #146 decorators whose
-interaction with a runtime-sized resource set was not exercised by #146
-itself -- compose over `MultiResourceReader`/`MultiResourceWriter` with no
-special-casing: both delegate 100% of restartability/ordering to their
-inner component already, so a resource-boundary transition mid-peek or
-mid-rollover is exactly the existing single-resource case from the inner
-component's point of view. No production change to either decorator was
-needed; `multi_resource.rs`'s
+The #150 audit exercised `PeekReader` and `SynchronizedWriter` over
+`MultiResourceReader` and `MultiResourceWriter`. Its ordering checks do
+not establish restart safety with outstanding lookahead. The
+[JSON Lines checkpoint example](../project/pre-m8-resumption-review.md#lookahead-and-checkpoints)
+shows why a composition needs a separate update and reopen check at a
+resource boundary. The ordering evidence in `multi_resource.rs` consists of
 `peek_reader_over_multi_resource_reader_crosses_resource_boundary_without_corrupting_order`
 and
-`synchronized_writer_over_multi_resource_writer_preserves_rollover_order`
-are that audit's evidence.
+`synchronized_writer_over_multi_resource_writer_preserves_rollover_order`.
 
 ## Completion, retry, skip, and rollback
 

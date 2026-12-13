@@ -35,7 +35,7 @@ malformed-input behavior, failure classification, and sensitive-data
 handling. A field reading "inherits the delegate's" means the component
 adds nothing of its own in that dimension — see
 [Restart and State](restart-and-state.md#composition-and-restartability-inheritance)
-for why that is a real, checked guarantee rather than an assumption.
+for the checkpoint conditions a composition has to preserve.
 
 ## Typed traits and erasure
 
@@ -63,13 +63,11 @@ measured (not asserted as a threshold) by Gate H — see the
   delegate's. Ordering: preserves delegate order among retained items.
   Failure: a delegate error propagates unchanged.
 
-- **`PeekReader`**: one-item lookahead over a delegate reader. State: an
-  in-memory buffer of at most one item, never reported as read progress
-  until consumed — restart resumes the delegate from its own last committed
-  position, re-peeking from there (restartability: exactly the delegate's).
-  Failure: a delegate failure during peek is not cached — the next call
-  retries the delegate rather than replaying a stale error. Cancellation:
-  preserves a delegate `Stopped` outcome.
+- **`PeekReader`** buffers one outcome in memory. A peek calls the delegate
+  and can move a paired stream's checkpoint past an unconsumed item.
+  [Consume the lookahead before stream update](restart-and-state.md#composition-and-restartability-inheritance).
+  The next read returns the buffered item or stop outcome. A failed peek
+  leaves no cached error, so the next call retries the delegate.
 
 - **`AggregatingReader`**: combines up to a bounded number (`ChunkSize`)
   of delegate items into one logical output item via a caller-supplied

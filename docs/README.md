@@ -116,12 +116,22 @@ decisions own the normative detail.
 - [M7 operator restart-selection evidence](project/m7-operator-restart-selection-evidence.md)
 - [M7 operator fork evidence](project/m7-operator-fork-evidence.md)
 - [M7 exit evidence](project/m7-exit-evidence.md)
+- [M8 Gate A — repository portability](project/m8-gate-a-repository-portability.md)
+- [M8 Gate B — local durable effects](project/m8-gate-b-durable-effect-delivery.md)
+- [M8 Gate C — retention and restore](project/m8-gate-c-retention-portability.md)
+- [Cross-cutting review before resuming M8 (2026-12-13)](project/pre-m8-resumption-review.md)
 - [Historical M0 decision register](product/open-decisions.md)
 
 Historical gates are preserved as records of their date. Later decisions link
 to them and record supersession; they do not rewrite history.
 
 ## Guides
+
+For [v0.7.0](https://github.com/luceat-lux-vestra/oxide-batch/releases/tag/v0.7.0), use the
+[tagged developer guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/developer-guide.md),
+[upgrade and rollback guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/upgrade-and-rollback.md)
+and [support matrix](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/release/support-matrix.md).
+The following guides retain their M6 scope.
 
 - [M6 release guide](guides/production-preview.md)
 - [M6 release limitations](guides/limitations.md)
