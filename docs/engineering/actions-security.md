@@ -12,11 +12,14 @@ The deterministic policy requires immutable full-SHA external `uses:` references
 
 The gate uses normal Actions step failure propagation: a failed setup, build,
 test, or scanner stops the job and cannot produce a successful gate. Routine
-PRs scan the actual checked-in workflows; they do not repeatedly run synthetic
-third-party scanner smoke fixtures or duplicate step-outcome aggregation.
-When changing scanner versions, configuration or invocation, qualify the new
-tooling with a deliberately invalid workflow and verify the expected diagnostic
-as part of that change's review evidence. Retain negative tests of the
+PRs scan the actual checked-in workflows without duplicate step-outcome
+aggregation. Because actionlint is rebuilt using floating Go Stable, its build
+step also verifies one deliberately invalid runner diagnostic from the newly
+built executable. The hash-locked zizmor wheel does not repeat a synthetic
+smoke fixture on ordinary PRs. When changing scanner versions, configuration
+or invocation, qualify the affected tooling with a deliberately invalid
+workflow and verify the expected diagnostic as part of that change's review
+evidence. Retain negative tests of the
 repository-owned validator and CodeQL scope classifier. The manual repository
 settings inventory is reviewed when changed and compared with actual live
 settings at preflight; JSON syntax alone is not a security proof.

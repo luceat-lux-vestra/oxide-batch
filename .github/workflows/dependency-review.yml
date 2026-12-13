@@ -76,6 +76,19 @@ jobs:
             go build -mod=mod -o "${tool_dir}/actionlint" github.com/rhysd/actionlint/cmd/actionlint
           )
           "${tool_dir}/actionlint" -version
+          # The floating Go compiler may change without a scanner dependency PR.
+          # Qualify the executable just built; no separate job or aggregate needed.
+          fixture="${tool_dir}/invalid-runner.yml"
+          printf '%s\n' 'name: Invalid runner' 'on: push' 'jobs:' \
+            '  probe:' '    runs-on: ubuntu-nonexistent-runner' \
+            '    steps:' '      - run: echo probe' > "${fixture}"
+          status=0
+          output="$("${tool_dir}/actionlint" -no-color "${fixture}" 2>&1)" || status=$?
+          if [ "$status" -eq 0 ] || ! grep -q 'runner-label' <<<"$output"; then
+            printf '%s\n' "$output"
+            echo "::error::Built actionlint did not reject the invalid runner as expected."
+            exit 1
+          fi
           printf 'ACTIONLINT=%s\n' "${tool_dir}/actionlint" >> "${GITHUB_ENV}"
 
       - name: Install managed zizmor

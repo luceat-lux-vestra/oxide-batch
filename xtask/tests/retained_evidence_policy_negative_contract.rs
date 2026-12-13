@@ -5,6 +5,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     source_root: PathBuf,
@@ -18,8 +21,9 @@ impl Fixture {
             .parent()
             .expect("xtask must live directly under the workspace root")
             .to_path_buf();
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "oxide-batch-retained-evidence-policy-{}",
+            "oxide-batch-retained-evidence-policy-{}-{sequence}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -73,17 +77,17 @@ impl Drop for Fixture {
     }
 }
 
-fn rejected(output: &Output, expected: &str) {
+fn rejection_failure(output: &Output, expected: &str) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "broken retained-evidence policy unexpectedly passed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains(expected),
-        "rejection did not prove the intended retained-evidence drift {expected:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    if output.status.success() || !stderr.contains(expected) {
+        Some(format!(
+            "expected rejection {expected:?}; status={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ))
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -96,6 +100,7 @@ fn rejects_retained_evidence_policy_drift() {
     let path = fixture.root.join(relative);
     let original = fs::read_to_string(&path).expect("fixture policy must be readable");
 
+    let mut failures = Vec::new();
     for (from, to, expected) in [
         (
             "\"canonical_verdict\": \"violations\"",
@@ -121,6 +126,9 @@ fn rejects_retained_evidence_policy_drift() {
         fixture.replace_once(relative, from, to);
         let output = fixture.run_policy_check();
         fs::write(&path, &original).expect("fixture policy must be restored");
-        rejected(&output, expected);
+        if let Some(failure) = rejection_failure(&output, expected) {
+            failures.push(failure);
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
