@@ -4,17 +4,18 @@
 release and operations maintainers. Recommendations below leave accepted
 contracts, support tiers and issue ownership unchanged.
 
-**Recommendation** · Prioritize the first three findings before building
-more behavior on definition identity or advertising restart guarantees.
-Review the binding proposal in parallel. Keep destructive cleanup and M8
-delivery claims gated on their own evidence.
+**Recommendation** · Resolve the reproduced writer-uncertainty and lookahead
+defects and the retention safety/replay findings before expanding M8 delivery.
+Fold the feature-dependent fingerprint finding into #716. Review the binding
+proposal in parallel. Keep destructive cleanup and M8 delivery claims gated
+on their own evidence.
 
 | Priority | Observed risk | First acceptance test | Owner |
 | --- | --- | --- | --- |
-| 1 | A writer reports an uncertain commit and the default path attempts rollback | Same unknown outcome with and without fault configuration, zero rollback calls | Chunk runtime |
+| 1 | A writer reports an uncertain commit and the default path attempts rollback | Same unknown outcome with and without fault configuration and with failing error listeners; no retry, skip or rollback of the uncertain transaction | Chunk runtime |
 | 1 | A checkpoint can skip an unconsumed lookahead | Reopen a new reader and obtain item 2 | Item components and test kit |
 | 1 | A dependency feature changes a definition digest and accepted bytes | Cross-build write/read with the same digest and the same rejection set | Core and plan, [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716) |
-| 1 | A purge can apply after its minimum age ceases to hold | Recheck under a changed clock and concurrent hold, delete zero rows | Retention and adapters |
+| 1 | A purge can apply after its minimum age ceases to hold | Regress the clock below minimum age; reject the stale plan with zero deletions. Separately keep age eligible and test both hold/purge serialization orders. | Retention and adapters |
 | 2 | Retention replay can return an unrelated outcome or report a completed operation as stale | Distinguish exact retry, changed request and fresh stale plan | Service and CLI |
 | 2 | Unknown persistence profiles pass negotiation | Reject an unsupported family version before creating an attempt | [#715](https://github.com/luceat-lux-vestra/oxide-batch/issues/715) |
 | 2 | Retry lookup errors and long skip runs can distort policy or resource use | Inject a failed lookup and measure consecutive skips at fixed chunk size | Fault handling |
@@ -116,6 +117,9 @@ was simulated. For `ITEM-DECORATOR-001`, either pair the buffer with a stream
 that can snapshot the consumed position, or reject an unsafe update before
 commit. Prove the exact output sequence after a real commit and hard stop with
 typed and erased readers. Include repeated peeks, end of input and rollback.
+Audit other buffered compositions (including aggregation and resource rollover)
+for the same consumed-position invariant. Do not infer that they have the
+same defect without an independent reproduction.
 
 ## Definition bytes under dependency changes
 
@@ -179,10 +183,14 @@ The following controlled variations used the memory backend in
    seeing the receipt. This conflicts with the [operator recovery guidance](../operations/operator-cli-reference.md).
 
 Bind a recorded operation to the reviewed intent, including plan digest or
-hold target. After authorization and confirmation, return the receipt for an
-exact retry, reject mismatched reuse and revalidate a new request atomically.
-Keep dry runs read-only. Test one audit record under concurrent duplicate
-requests. [AWS's retry guidance](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
+hold target and the applicable actor/reason contract. After authorization and
+confirmation, return the receipt for an exact retry, reject mismatched reuse
+and revalidate a new request atomically. Keep dry runs read-only. Test one
+audit record under concurrent duplicate requests. Test age regression without
+a hold. In the separate hold race, keep all other eligibility conditions valid:
+hold-first must prevent deletion; purge-first may delete eligible history,
+and the subsequent hold request must observe the resulting instance state.
+Assert the resulting audit and referential invariants for each order. [AWS's retry guidance](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
 explains why different parameters on an existing token need distinct handling.
 
 **PostgreSQL hypotheses requiring real sessions.** In the
@@ -225,9 +233,13 @@ is a distinct flow helper and 43 are under facade tests. This discovery
 query misses qualified calls and implementations. Before accepting a cutover,
 compile every adapter and inspect schema writers, direct consumers and public
 snapshots. Prefer the proposed explicit binding over an invented default.
-Require matching job, immutable digest and permitted direct upgrade in the
-admission transaction. Exercise missing, dangling, wrong-job and legacy inputs
-with zero attempt creation. Any schema change needs its own migration decision.
+Require matching job and an immutable digest in the admission transaction.
+First launches and exact-digest restarts need no upgrade edge, including with
+optional registry capabilities masked out. A different-digest restart requires
+a permitted explicit direct edge; if either definition involves durable effects,
+reject even that edge under ADR-0017 §10. Exercise missing, dangling, wrong-job
+and legacy bindings with zero attempt creation. Any schema change needs its
+own migration decision.
 The eventual preview reset concerns framework metadata only. It is **not an
 instruction to reset an existing deployment**.
 
@@ -271,6 +283,35 @@ still requires a separate protocol decision.
   pending-state budget before changing chunk semantics. This is a work-count
   analysis, without a throughput claim.
 
+## Proposed follow-up ownership and release boundary
+
+These are proposed work units, not new accepted scope or assigned child
+issues. [#201](https://github.com/luceat-lux-vestra/oxide-batch/issues/201)
+owns M8 coordination and must reconcile existing ownership before activating
+new work. Reuse [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716)
+for the canonical codec and binding decision, and
+[#715](https://github.com/luceat-lux-vestra/oxide-batch/issues/715)
+for local persistence negotiation and enlistment.
+
+| Proposed work unit | Acceptance boundary |
+| --- | --- |
+| Writer uncertainty and buffered-reader correctness | Preserve UNKNOWN across policy/listener paths; prove fresh reopen and committed output sequence. |
+| Retention safety and replay | Independent age and hold tests, exact-intent replay, conflicting reuse, CLI lost-response recovery and real PostgreSQL serialization evidence. |
+| Definition consolidation (#716) | One feature-independent codec, explicit binding decision and cross-build read/write/rejection tests. |
+| Local durable effects (#715) | Independent required-profile version checks before admission; atomic persistence and crash/restart evidence. |
+| Fault lookup and resource bounds | Distinguish storage failures from absent reservations; measure pending skips and work growth before choosing a fix. |
+| Release qualification (#201) | Current-composition evidence for affected campaigns, exact release support and adapter dispositions. |
+
+The first three reproduced defects affect both tested source revisions,
+including the published v0.7.0 source under the common compiler described
+above. Determine the maintenance-release or upgrade disposition explicitly
+under the existing support policy; this assessment neither publishes a fix nor
+withdraws a support tier. Preserve the historical reports and record the
+regression probes and commands in the owning work items; convert them into
+permanent failing-before/fixed-after tests in the product PRs. The reported
+baseline and diagnostic results are from the recorded source revisions, not
+a fresh qualification of later documentation or implementation heads.
+
 ## Validation and remaining evidence
 
 **303 distinct baseline tests passed** in 23 integration binaries at the
@@ -297,7 +338,7 @@ cargo test --locked -p oxide-batch-cli --test m5_redaction_sweep --test m5_resou
 | Physical recovery | PostgreSQL 18 initialization was blocked at shared-memory creation. The restart harness also rejected a TLS option in the test URL before connecting. No live PostgreSQL, other server database, process-kill, restore, soak or broker result is claimed. |
 | Privacy and operations | CLI redaction canaries, bounded queue shedding, telemetry and operator tests passed. The Actions security script passed with a Python escape-sequence warning at line 199. These checks leave deployment credentials, TLS, privileges and live repository administration unverified. |
 | Compatibility | The [ledger](../compatibility/conformance-matrix.md) has 85 distinct IDs against the 6.0.4 baseline. Counts are 28 Verified, 29 Implemented, 9 Partial, 18 Planned and 1 Unknown (`IO-MAILLDAP-001`). This inventory does not establish a parity percentage. Four moved service evidence links are repaired in this review. |
-| Release evidence | `cargo xtask release-crates` matched six packages and workflow order. `cargo xtask evidence` validated all 21 retained M5/M6 reports. `cargo xtask evidence-freshness` **failed** with changed inputs across all 21, including campaign and verifier sources. [CI integrity](../../.github/workflows/evidence.yml) preserves historical evidence. Rerun the affected campaigns before using them to qualify a new release. |
+| Release evidence | `cargo xtask release-crates` matched six packages and workflow order. `cargo xtask evidence` validated all 21 retained M5/M6 reports. `cargo xtask evidence-freshness` **failed** with changed inputs across all 21, including campaign and verifier sources. [CI integrity](../../.github/workflows/evidence.yml) preserves historical evidence. Rerun the affected campaigns on the applicable current release composition before qualification; failed freshness cannot be resolved by updating hashes without new evidence. |
 | Checkout portability | A case-folded inventory of tracked paths found one collision. The two PR templates in `.github` differ only by filename case and contain different instructions. A fresh macOS clone showed the uppercase path as modified. Reconcile both checklists in a separate governance change on a case-sensitive checkout. |
 
 [Milestone 9](https://github.com/luceat-lux-vestra/oxide-batch/milestone/9)

@@ -11,7 +11,9 @@ its specific architecture.
 Milestones are capability and evidence gates, not calendar promises. M0-M5
 record accepted history, closed by the release of `oxide-batch` `0.5.0`; M6
 implementation and exit evidence are complete, with its first `0.6.0` release
-published on 2026-08-31 (tag `v0.6.0`). The continuous M5-M14 program is
+published on 2026-08-31 (tag `v0.6.0`). M7 was subsequently published as
+[v0.7.0](https://github.com/luceat-lux-vestra/oxide-batch/releases/tag/v0.7.0)
+on 2026-11-15; M8 is in development. The continuous M5-M14 program is
 accepted by [RFC-0001](rfcs/0001-m5-preview-and-project-wide-1-0.md) and the
 topic decisions linked below. Historical M0 decisions remain preserved with
 their supersession record.
@@ -316,8 +318,9 @@ separate governance decision.
 **Status:** Completed — umbrella #192, exit owner #200, and native milestone #8
 are closed/completed. The accepted M7 exit authority is
 [`m7-exit-evidence.md`](project/m7-exit-evidence.md). This historical
-completion does not by itself promote unreleased M7 implementation to a
-released compatibility claim.
+completion does not by itself promote ledger rows to a released compatibility
+claim. The separately published v0.7.0 line has its own
+[tagged support matrix](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/release/support-matrix.md).
 
 The accepted #198 Gate-D matrix remains in
 [`m7-gate-d-acceptance-evidence.md`](project/m7-gate-d-acceptance-evidence.md).
