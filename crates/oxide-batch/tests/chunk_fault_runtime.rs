@@ -1864,27 +1864,22 @@ fn unknown_repeat_registration(
     policy_calls: Arc<AtomicUsize>,
 ) -> RepeatRuntimeRegistration {
     RepeatRuntimeRegistration::new(
-    RepeatId::new("fault-repeat").expect("static repeat id is valid"),
-    RepeatPolicyRegistration::new(
-        RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
-        ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
-        RepeatPolicyConfiguration::new("complete")
-            .expect("static configuration is valid"),
-        Arc::new(CompleteRepeatPolicy {
-            calls: policy_calls,
-        }),
-    ),
-    vec![RepeatInterceptorRegistration::new(
-        RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
-        RepeatInterceptorKind::new("test-counting")
-            .expect("static interceptor kind is valid"),
-        ComponentRevision::new("repeat-interceptor-v1")
-            .expect("static revision is valid"),
-        Arc::new(UnknownRepeatAfter {
-            trace,
-        }),
-    )],
-)
+        RepeatId::new("fault-repeat").expect("static repeat id is valid"),
+        RepeatPolicyRegistration::new(
+            RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
+            ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
+            RepeatPolicyConfiguration::new("complete").expect("static configuration is valid"),
+            Arc::new(CompleteRepeatPolicy {
+                calls: policy_calls,
+            }),
+        ),
+        vec![RepeatInterceptorRegistration::new(
+            RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
+            RepeatInterceptorKind::new("test-counting").expect("static interceptor kind is valid"),
+            ComponentRevision::new("repeat-interceptor-v1").expect("static revision is valid"),
+            Arc::new(UnknownRepeatAfter { trace }),
+        )],
+    )
 }
 
 #[tokio::test]
