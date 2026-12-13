@@ -32,8 +32,8 @@ scanner configuration or manifest listed in `.github/pr-scope-policy.json`,
 there is no campaign impact, and an immutable base/head comparison confirms
 the same changed-file records. Dependency review, real Actions security,
 exact base-to-merge diff hygiene, supply-chain and evidence verification remain
-mandatory. The existing Actions security job checks diff hygiene once for all
-non-documentation PR routes; no Rust job is needed for that check. Mixed, added,
+mandatory. Once a non-documentation PR is ready for review, the existing
+Actions security job checks diff hygiene; no Rust job is needed for that check. Mixed, added,
 removed, renamed, unknown, workflow, product and campaign changes retain the
 existing route. An older base or unconfirmed comparison runs full Rust CI.
 This does not establish a fast path for release or workflow changes.
