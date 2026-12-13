@@ -5,9 +5,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     source_root: PathBuf,
@@ -21,9 +18,8 @@ impl Fixture {
             .parent()
             .expect("xtask must live directly under the workspace root")
             .to_path_buf();
-        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "oxide-batch-retained-evidence-policy-{}-{sequence}",
+            "oxide-batch-retained-evidence-policy-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -91,61 +87,40 @@ fn rejected(output: &Output, expected: &str) {
 }
 
 #[test]
-fn rejects_canonical_verdict_authority_drift() {
+fn rejects_retained_evidence_policy_drift() {
+    // Git worktree add/remove mutate shared repository metadata. Use one
+    // isolated checkout and restore the policy between cases rather than
+    // racing four worktree lifecycles in the Rust test harness.
     let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"canonical_verdict\": \"violations\"",
-        "\"canonical_verdict\": \"producer-passed\"",
-    );
+    let relative = "docs/engineering/retained-evidence-policy.json";
+    let path = fixture.root.join(relative);
+    let original = fs::read_to_string(&path).expect("fixture policy must be readable");
 
-    rejected(
-        &fixture.run_policy_check(),
-        "canonical verdict must remain the violations collection",
-    );
-}
-
-#[test]
-fn rejects_integrity_authority_drift() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"integrity_authority\": \"cargo xtask evidence\"",
-        "\"integrity_authority\": \"cargo xtask evidence-freshness\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "retained evidence integrity authority must remain cargo xtask evidence",
-    );
-}
-
-#[test]
-fn rejects_freshness_merge_policy_drift() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"freshness_merge_policy\": \"semantic-impact\"",
-        "\"freshness_merge_policy\": \"always-required\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "retained-evidence freshness merge policy must remain semantic-impact",
-    );
-}
-
-#[test]
-fn rejects_codeql_release_security_classification_downgrade() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"classification\": \"release-security\"",
-        "\"classification\": \"informational\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "must be classified release-security",
-    );
+    for (from, to, expected) in [
+        (
+            "\"canonical_verdict\": \"violations\"",
+            "\"canonical_verdict\": \"producer-passed\"",
+            "canonical verdict must remain the violations collection",
+        ),
+        (
+            "\"integrity_authority\": \"cargo xtask evidence\"",
+            "\"integrity_authority\": \"cargo xtask evidence-freshness\"",
+            "retained evidence integrity authority must remain cargo xtask evidence",
+        ),
+        (
+            "\"freshness_merge_policy\": \"semantic-impact\"",
+            "\"freshness_merge_policy\": \"always-required\"",
+            "retained-evidence freshness merge policy must remain semantic-impact",
+        ),
+        (
+            "\"classification\": \"release-security\"",
+            "\"classification\": \"informational\"",
+            "must be classified release-security",
+        ),
+    ] {
+        fixture.replace_once(relative, from, to);
+        let output = fixture.run_policy_check();
+        fs::write(&path, &original).expect("fixture policy must be restored");
+        rejected(&output, expected);
+    }
 }
