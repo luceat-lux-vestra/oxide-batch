@@ -403,6 +403,105 @@ async fn custom_leaf_error_panic_stop_unknown_and_state_mismatch_fail_closed()
     Ok(())
 }
 
+struct UncertainLeaf {
+    wrong_state: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl CustomLeafHandler for UncertainLeaf {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let version = if self.wrong_state { 2 } else { 1 };
+            Ok(CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown).with_state(
+                context("example.state", version, 7).expect("valid checkpoint fixture"),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
+-> Result<(), Box<dyn Error>> {
+    for wrong_state in [false, true] {
+        for listener_fails in [false, true] {
+            let revision = ComponentRevision::new("listener-v1")?;
+            let (name, id, plan) = node(
+                "custom-leaf-uncertain",
+                listener_fails.then(|| revision.clone()),
+                None,
+            )?;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut registration = CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                Arc::new(UncertainLeaf {
+                    wrong_state,
+                    calls: Arc::clone(&calls),
+                }),
+            );
+            if listener_fails {
+                registration = registration.with_listener(
+                    revision,
+                    Arc::new(FailFirstAfter {
+                        calls: AtomicUsize::new(0),
+                    }),
+                );
+            }
+            let job = FlowJob::new(name, plan)?
+                .with_custom_leaf_registration(id.clone(), registration)?;
+            let (clock, ids, repository) = infrastructure();
+            let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+            let (_, stop) = StopSource::new();
+            let parameters = JobParameters::new();
+            let report = launcher.launch(&job, &parameters, &stop).await?;
+            assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
+            assert_eq!(
+                report.job_execution().metadata().status(),
+                BatchStatus::Unknown
+            );
+            assert_eq!(
+                report.step_executions()[0].metadata().status(),
+                BatchStatus::Unknown
+            );
+            assert_eq!(report.listener_failures().len(), usize::from(listener_fails));
+            assert!(report.decisions().is_empty());
+            if wrong_state {
+                assert!(matches!(
+                    report.unknown_failure(),
+                    Some(FlowFailure::CustomLeafState { .. })
+                ));
+            }
+            let mut unit = repository.begin().await?;
+            let durable = unit
+                .latest_flow_step(report.instance().id(), &id)
+                .await?
+                .ok_or("custom-leaf step missing")?;
+            assert_eq!(
+                durable.context().and_then(context_value),
+                if wrong_state { None } else { Some(7) }
+            );
+            unit.rollback().await?;
+            assert!(matches!(
+                launcher.launch(&job, &parameters, &stop).await,
+                Err(oxide_batch::FlowRuntimeError::Repository(
+                    oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Unknown,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+    Ok(())
+}
+
 struct FailOnceHandler(AtomicUsize);
 
 impl CustomLeafHandler for FailOnceHandler {

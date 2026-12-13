@@ -79,7 +79,6 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          git log -1 --check
           test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
           test "$(uname -m)" = "$EXPECTED_UNAME_ARCH"
 

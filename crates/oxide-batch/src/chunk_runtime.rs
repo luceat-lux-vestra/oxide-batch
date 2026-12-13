@@ -2784,14 +2784,8 @@ where
                 .await;
             if unknown {
                 state.item_listener_failures.extend(failures);
-                return finish_unknown(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                )
-                .await;
+                return finish_unknown(components, listener_context, &mut buffer.retry, state, key)
+                    .await;
             }
             if let Some(first) = failures.first().copied() {
                 state.item_listener_failures.extend(failures);

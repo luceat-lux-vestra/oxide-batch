@@ -4594,6 +4594,10 @@ impl<'a> FlowLauncher<'a> {
                 .await?;
             match invoked {
                 Ok(result) => {
+                    if matches!(result.outcome(), TaskletOutcome::CommitOutcomeUnknown) {
+                        // Reconciliation, not success cleanup, owns unresolved retry state.
+                        return Ok(Ok(result));
+                    }
                     fault
                         .state()
                         .resolve(key)
@@ -4818,7 +4822,9 @@ impl<'a> FlowLauncher<'a> {
                         state_failure = true;
                     }
                 }
-                if state_failure {
+                if state_failure
+                    && !matches!(tasklet_outcome, TaskletOutcome::CommitOutcomeUnknown)
+                {
                     (
                         TaskletExecutionOutcome::Failed(TaskletFailure::Error),
                         ExitStatus::failed(),
@@ -4914,7 +4920,9 @@ impl<'a> FlowLauncher<'a> {
                 ));
             }
         }
-        if let Some(first) = failures.first() {
+        if outcome != TaskletExecutionOutcome::Unknown
+            && let Some(first) = failures.first()
+        {
             outcome = if first.kind() == ListenerFailureKind::Panic {
                 TaskletExecutionOutcome::Failed(TaskletFailure::ListenerPanic)
             } else {
@@ -4960,7 +4968,11 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
-        let flow_failure = if let Some(first) = failures.first() {
+        let flow_failure = if state_failure && outcome == TaskletExecutionOutcome::Unknown {
+            Some(FlowFailure::CustomLeafState {
+                node: compiled.id().clone(),
+            })
+        } else if let Some(first) = failures.first() {
             Some(FlowFailure::Listener(
                 if first.kind() == ListenerFailureKind::Panic {
                     TaskletFailure::ListenerPanic
@@ -5459,10 +5471,7 @@ impl<'a> FlowLauncher<'a> {
 
                 if let Some(failure) = invocation.failure.as_ref() {
                     if invocation.result.is_ok()
-                        && !matches!(
-                            &invocation.result,
-                            Ok(TaskletOutcome::CommitOutcomeUnknown)
-                        )
+                        && !matches!(&invocation.result, Ok(TaskletOutcome::CommitOutcomeUnknown))
                     {
                         invocation.result = Err(repeat_primary_tasklet_failure(failure));
                     }

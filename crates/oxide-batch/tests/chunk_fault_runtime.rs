@@ -1703,7 +1703,13 @@ impl ReadProcessUnknownListener {
     fn observe(&self, name: &'static str) -> BoxFuture<'_, Result<(), ListenerError>> {
         self.trace.record(name);
         let fail = self.fail;
-        Box::pin(async move { if fail { Err(ListenerError::new()) } else { Ok(()) } })
+        Box::pin(async move {
+            if fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -1853,6 +1859,34 @@ impl RepeatInterceptor for UnknownRepeatAfter {
     }
 }
 
+fn unknown_repeat_registration(
+    trace: Trace,
+    policy_calls: Arc<AtomicUsize>,
+) -> RepeatRuntimeRegistration {
+    RepeatRuntimeRegistration::new(
+    RepeatId::new("fault-repeat").expect("static repeat id is valid"),
+    RepeatPolicyRegistration::new(
+        RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
+        ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
+        RepeatPolicyConfiguration::new("complete")
+            .expect("static configuration is valid"),
+        Arc::new(CompleteRepeatPolicy {
+            calls: policy_calls,
+        }),
+    ),
+    vec![RepeatInterceptorRegistration::new(
+        RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
+        RepeatInterceptorKind::new("test-counting")
+            .expect("static interceptor kind is valid"),
+        ComponentRevision::new("repeat-interceptor-v1")
+            .expect("static revision is valid"),
+        Arc::new(UnknownRepeatAfter {
+            trace,
+        }),
+    )],
+)
+}
+
 #[tokio::test]
 async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
     for (repeat, step_listener) in [(false, true), (true, false), (true, true)] {
@@ -1904,27 +1938,11 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
             .with_chunk_step(node.clone(), step, &revisions)
             .expect("chunk declaration matches the plan");
         if repeat {
-            let registration = RepeatRuntimeRegistration::new(
-                RepeatId::new("fault-repeat").expect("static repeat id is valid"),
-                RepeatPolicyRegistration::new(
-                    RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
-                    ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
-                    RepeatPolicyConfiguration::new("complete").expect("static configuration is valid"),
-                    Arc::new(CompleteRepeatPolicy {
-                        calls: Arc::clone(&policy_calls),
-                    }),
-                ),
-                vec![RepeatInterceptorRegistration::new(
-                    RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
-                    RepeatInterceptorKind::new("test-counting").expect("static interceptor kind is valid"),
-                    ComponentRevision::new("repeat-interceptor-v1").expect("static revision is valid"),
-                    Arc::new(UnknownRepeatAfter {
-                        trace: trace.clone(),
-                    }),
-                )],
-            );
             job = job
-                .with_repeat_registration(node, registration)
+                .with_repeat_registration(
+                    node,
+                    unknown_repeat_registration(trace.clone(), Arc::clone(&policy_calls)),
+                )
                 .expect("repeat registration matches the plan");
         }
         let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(75));
