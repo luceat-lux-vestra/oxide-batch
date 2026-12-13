@@ -14,17 +14,18 @@ use crate::{ChunkSize, ItemReader, ReadContext, ReadOutcome, ReaderError};
 ///
 /// - **Input/output**: `I -> O` via the supplied aggregation function, one
 ///   `O` per completed (or final partial) group of `I`.
-/// - **State/checkpoint**: the in-flight buffer is in-memory only, exactly
-///   like [`crate::item_components::PeekReader`]'s lookahead: it is never
-///   reported to the framework as read progress until a full or final
-///   partial group is returned from `read`, so it advances no checkpoint by
-///   itself. A read failure preserves the buffer across the call (see
-///   "Malformed input" below); only cooperative stop clears it, because a
-///   stopped step attempt is not retried. A restart (a fresh process,
-///   reconstructing this reader from scratch) resumes the delegate from its
-///   own last committed position (via a paired [`crate::ItemStream`], if
-///   any) and re-aggregates from there.
-/// - **Restartability**: exactly the delegate's.
+/// - **State/checkpoint**: the in-flight buffer is in-memory only. Logical
+///   read progress is reported when a full or final partial group is returned
+///   from `read`, but delegate reads may advance the position saved by a
+///   paired [`crate::ItemStream`] earlier. A read failure preserves the buffer
+///   for another call on the same instance; cooperative stop discards a
+///   partial group.
+/// - **Restartability**: requires a checkpoint boundary that preserves all
+///   delegate input not yet represented by committed aggregate output.
+///   The buffer is not persisted. The same-instance retry test does not
+///   establish fresh-reader restart safety after an interrupted group.
+///   Verify the paired stream and composition across commit and reopen before
+///   relying on this guarantee.
 /// - **Ordering**: preserves delegate order within each aggregated group.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.
 /// - **Bounded resource**: the buffer never exceeds `bound` items -- the

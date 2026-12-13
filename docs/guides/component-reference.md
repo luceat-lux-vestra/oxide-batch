@@ -73,9 +73,11 @@ measured (not asserted as a threshold) by Gate H — see the
   of delegate items into one logical output item via a caller-supplied
   aggregation function. State: an in-memory buffer, bounded, never reported
   as read progress until a full or final partial group is returned.
-  Restartability: exactly the delegate's — see its own doc comment
-  (`crates/oxide-batch/src/item_components/aggregate.rs`) for the full
-  reasoning. Malformed input/failure: a delegate failure preserves the
+  Restartability: conditional on the delegate and on checkpoints preserving
+  input not yet represented by committed aggregate output. The same-instance
+  retry test does not prove fresh-reader restart after an interrupted group;
+  verify the composition across commit and reopen. Malformed input/failure:
+  a delegate failure preserves the
   in-flight buffer across the call (the framework's fault-retry contract
   re-invokes the same reader instance rather than reconstructing it, so
   discarding already-read input on a retryable failure would lose real
