@@ -14,7 +14,7 @@ The pre-v1 repository port permits a definition-free execution creation method a
 
 The earlier primitive certification and checkpoint/context certification call the plain method for genuine lifecycle and restart scenarios. Runtime and flow launch paths already supply explicit definitions or selected upgrades. The old primitive is therefore not a harmless unused alias. Removing only one adapter's fallback would neither preserve parity nor enforce ADR-0004's per-attempt definition identity. ADR-0017 permits retirement of historical preview encodings, not weakening of restart correctness.
 
-The [pre-M8 review in #749](../../project/pre-m8-resumption-review.md) further identifies dependency-feature-dependent definition bytes and the need to verify exact-definition admission separately from optional registry capabilities. The canonical codec belongs to #716 under ADR-0017; this proposal does not change that grammar or invent a new identity.
+The [pre-M8 review in #749](https://github.com/luceat-lux-vestra/oxide-batch/blob/37605a1c9ca51a1c3de02f1b0c00ec2bc6292441/docs/project/pre-m8-resumption-review.md) further identifies dependency-feature-dependent definition bytes and the need to verify exact-definition admission separately from optional registry capabilities. The canonical codec belongs to #716 under ADR-0017; this proposal does not change that grammar or invent a new identity.
 
 ## Proposed decision
 
