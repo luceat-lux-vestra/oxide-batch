@@ -1340,6 +1340,7 @@ pub struct FlowLaunchReport {
     decisions: Vec<FlowDecision>,
     outcome: FlowExecutionOutcome,
     listener_failures: Vec<ListenerFailure>,
+    unknown_failure: Option<FlowFailure>,
 }
 
 /// Stable, post-commit observations for the bounded flow runtime.
@@ -1522,6 +1523,15 @@ impl FlowLaunchReport {
     #[must_use]
     pub fn listener_failures(&self) -> &[ListenerFailure] {
         &self.listener_failures
+    }
+
+    /// Borrows the selected redacted failure diagnostic for an unknown outcome,
+    /// if one was retained (for example, a failing repeat unwind callback).
+    ///
+    /// This diagnostic never changes the authoritative `Unknown` outcome.
+    #[must_use]
+    pub const fn unknown_failure(&self) -> Option<&FlowFailure> {
+        self.unknown_failure.as_ref()
     }
 }
 
@@ -2075,6 +2085,11 @@ impl<'a> FlowLauncher<'a> {
             decisions: run.decisions,
             outcome,
             listener_failures: run.listener_failures,
+            unknown_failure: if run.status == BatchStatus::Unknown {
+                run.flow_failure
+            } else {
+                None
+            },
         })
     }
 
@@ -2234,7 +2249,7 @@ impl<'a> FlowLauncher<'a> {
                                     BatchStatus::Unknown,
                                     ExitStatus::unknown(),
                                     run.failure,
-                                    None,
+                                    run.flow_failure,
                                     steps,
                                     decisions,
                                     states,
@@ -5188,7 +5203,9 @@ impl<'a> FlowLauncher<'a> {
                 ));
             }
         }
-        if let Some(first) = failures.first() {
+        if outcome != TaskletExecutionOutcome::Unknown
+            && let Some(first) = failures.first()
+        {
             outcome = if first.kind() == ListenerFailureKind::Panic {
                 TaskletExecutionOutcome::Failed(TaskletFailure::ListenerPanic)
             } else {
@@ -5240,7 +5257,12 @@ impl<'a> FlowLauncher<'a> {
             outcome,
             exit_status: exit,
             failure,
-            flow_failure: if cleanup_is_primary {
+            flow_failure: if outcome == TaskletExecutionOutcome::Unknown {
+                repeat_failure.map(|failure| FlowFailure::Repeat {
+                    node: node_id.clone(),
+                    failure,
+                })
+            } else if cleanup_is_primary {
                 Some(FlowFailure::ScopedCleanup {
                     scope: ScopeKind::Step,
                     failures: cleanup.failures().len(),
@@ -5424,14 +5446,24 @@ impl<'a> FlowLauncher<'a> {
                             aggregate.push_secondary(failure);
                             invocation.failure = Some(aggregate);
                         } else {
-                            invocation.result = Err(repeat_callback_tasklet_failure(kind));
+                            if !matches!(
+                                &invocation.result,
+                                Ok(TaskletOutcome::CommitOutcomeUnknown)
+                            ) {
+                                invocation.result = Err(repeat_callback_tasklet_failure(kind));
+                            }
                             invocation.failure = Some(crate::RepeatFailure::callback(failure));
                         }
                     }
                 }
 
                 if let Some(failure) = invocation.failure.as_ref() {
-                    if invocation.result.is_ok() {
+                    if invocation.result.is_ok()
+                        && !matches!(
+                            &invocation.result,
+                            Ok(TaskletOutcome::CommitOutcomeUnknown)
+                        )
+                    {
                         invocation.result = Err(repeat_primary_tasklet_failure(failure));
                     }
                     return Ok(invocation);

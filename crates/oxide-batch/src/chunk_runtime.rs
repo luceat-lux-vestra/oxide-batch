@@ -203,7 +203,7 @@ where
     /// Installs bounded retry, backoff, skip, and rollback behavior.
     ///
     /// Without a fault runtime known component failures fail the step after a
-    /// known rollback. Writer-reported commit uncertainty remains `UNKNOWN`.
+    /// known rollback. A reported `UnknownCommit` remains `UNKNOWN`.
     #[must_use]
     pub fn with_fault_runtime(mut self, fault: FaultRuntime) -> Self {
         self.fault = Some(fault);
@@ -2321,6 +2321,7 @@ where
                     ChunkFailure::Reader
                 };
                 let advanced = !panicked && error.has_checkpoint_advanced();
+                let unknown = error.category() == FailureCategory::UnknownCommit;
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2328,6 +2329,16 @@ where
                     FaultPhase::Read,
                     error.category(),
                 ) else {
+                    if unknown {
+                        return finish_unknown(
+                            components,
+                            listener_context,
+                            &mut buffer.retry,
+                            state,
+                            key,
+                        )
+                        .await;
+                    }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
                 let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2336,6 +2347,17 @@ where
                     .item_listeners
                     .on_read_error(before.entered(), fault, listener_context)
                     .await;
+                if unknown {
+                    state.item_listener_failures.extend(failures);
+                    return finish_unknown(
+                        components,
+                        listener_context,
+                        &mut buffer.retry,
+                        state,
+                        key,
+                    )
+                    .await;
+                }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
                     return Verdict::Terminal(item_listener_outcome(first.kind()));
@@ -2528,6 +2550,7 @@ where
                 } else {
                     ChunkFailure::Processor
                 };
+                let unknown = error.category() == FailureCategory::UnknownCommit;
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2535,6 +2558,16 @@ where
                     FaultPhase::Process,
                     error.category(),
                 ) else {
+                    if unknown {
+                        return finish_unknown(
+                            components,
+                            listener_context,
+                            &mut buffer.retry,
+                            state,
+                            key,
+                        )
+                        .await;
+                    }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
                 let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2548,6 +2581,17 @@ where
                         listener_context,
                     )
                     .await;
+                if unknown {
+                    state.item_listener_failures.extend(failures);
+                    return finish_unknown(
+                        components,
+                        listener_context,
+                        &mut buffer.retry,
+                        state,
+                        key,
+                    )
+                    .await;
+                }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
                     return Verdict::Terminal(item_listener_outcome(first.kind()));
@@ -2721,17 +2765,14 @@ where
                 error.category(),
             ) else {
                 if unknown {
-                    // Counter/descriptor failure cannot establish the writer's fate.
-                    let _ = complete_retry(
+                    return finish_unknown(
                         components,
                         listener_context,
                         &mut buffer.retry,
                         state,
                         key,
-                        RetryOutcome::Failed,
                     )
                     .await;
-                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                 }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
@@ -2742,20 +2783,15 @@ where
                 .on_write_error(before.entered(), &outputs.values, fault, listener_context)
                 .await;
             if unknown {
-                // Uncertainty is authoritative, not a fault-policy decision.
-                // Finish an already-entered retry scope, preserving listener
-                // failures as diagnostics without changing the terminal outcome.
                 state.item_listener_failures.extend(failures);
-                let _ = complete_retry(
+                return finish_unknown(
                     components,
                     listener_context,
                     &mut buffer.retry,
                     state,
                     key,
-                    RetryOutcome::Failed,
                 )
                 .await;
-                return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
             }
             if let Some(first) = failures.first().copied() {
                 state.item_listener_failures.extend(failures);
@@ -3099,6 +3135,34 @@ where
     let first = failures.first().copied()?;
     state.item_listener_failures.extend(failures);
     Some(item_listener_outcome(first.kind()))
+}
+
+/// Ends an uncertain attempt without consulting optional fault policy.
+async fn finish_unknown<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    listener_context: ItemListenerContext<'_>,
+    retry: &mut Option<PendingRetry>,
+    state: &mut ExecutionState,
+    key: RetryKey,
+) -> Verdict
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    // An entered retry scope still needs its completion notification, but
+    // listener failure cannot establish the uncertain transaction's fate.
+    let _ = complete_retry(
+        components,
+        listener_context,
+        retry,
+        state,
+        key,
+        RetryOutcome::Failed,
+    )
+    .await;
+    Verdict::Terminal(ChunkExecutionOutcome::Unknown)
 }
 
 /// Decides one fault and runs the exhaustion callback when the budget is spent.

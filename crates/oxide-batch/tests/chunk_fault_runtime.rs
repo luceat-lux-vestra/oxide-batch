@@ -1683,10 +1683,304 @@ async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
 
     assert!(matches!(
         launcher.launch_chunk(&mut job, &parameters, &stop).await,
-        Err(oxide_batch::LaunchError::Repository(_))
+        Err(oxide_batch::LaunchError::Repository(
+            oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                status: oxide_batch::BatchStatus::Unknown,
+                ..
+            }
+        ))
     ));
     assert_eq!(trace.count("writer"), 1, "unreconciled work cannot replay");
     assert_eq!(trace.count("rollback"), 0);
+}
+
+struct ReadProcessUnknownListener {
+    trace: Trace,
+    fail: bool,
+}
+
+impl ReadProcessUnknownListener {
+    fn observe(&self, name: &'static str) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace.record(name);
+        let fail = self.fail;
+        Box::pin(async move { if fail { Err(ListenerError::new()) } else { Ok(()) } })
+    }
+}
+
+impl ReadListener<i32> for ReadProcessUnknownListener {
+    fn on_read_error<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.observe("read_unknown")
+    }
+}
+
+impl ProcessListener<i32, i32> for ReadProcessUnknownListener {
+    fn on_process_error<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.observe("process_unknown")
+    }
+}
+
+#[test]
+fn read_and_process_unknown_survive_policy_and_error_listener_paths() {
+    for phase in [FaultPhase::Read, FaultPhase::Process] {
+        for configured in [false, true] {
+            for listener_fails in [false, true] {
+                let trace = Trace::default();
+                let reader = Reader::new([1], trace.clone());
+                let processor = Processor::new(trace.clone());
+                let (reader, processor, callback) = if phase == FaultPhase::Read {
+                    (
+                        reader.failing(
+                            9,
+                            ReaderError::with_category(FailureCategory::UnknownCommit),
+                        ),
+                        processor,
+                        "read_unknown",
+                    )
+                } else {
+                    (
+                        reader,
+                        processor.failing(
+                            1,
+                            9,
+                            ProcessorError::with_category(FailureCategory::UnknownCommit),
+                        ),
+                        "process_unknown",
+                    )
+                };
+                let (writer, _batches) = Writer::new(trace.clone());
+                let listeners = ItemListenerSet::<i32, i32>::new()
+                    .with_read_listener(Arc::new(ReadProcessUnknownListener {
+                        trace: trace.clone(),
+                        fail: listener_fails,
+                    }))
+                    .expect("registration is bounded")
+                    .with_process_listener(Arc::new(ReadProcessUnknownListener {
+                        trace: trace.clone(),
+                        fail: listener_fails,
+                    }))
+                    .expect("registration is bounded");
+                let sleeper = Arc::new(RecordingSleeper::new());
+                let mut step = ChunkStep::new(
+                    step_name(),
+                    chunk_size(1),
+                    reader,
+                    processor,
+                    writer,
+                    Arc::new(Transactions::new(trace.clone())),
+                    Arc::new(Completion),
+                )
+                .with_item_listeners(listeners);
+                if configured {
+                    step = step.with_fault_runtime(runtime(
+                        policy(
+                            [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+                            2,
+                            4,
+                            BackoffPolicy::none(),
+                        ),
+                        Arc::clone(&sleeper),
+                        ChunkDeliveryMode::AtLeastOnce,
+                    ));
+                }
+                let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+                assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(trace.count(callback), 1);
+                assert_eq!(trace.count("writer"), 0);
+                assert_eq!(trace.count("rollback"), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(report.retry_counts(), RetryCounts::default());
+                assert_eq!(report.skip_counts(), SkipCounts::default());
+                assert_eq!(
+                    report.item_listener_failures().len(),
+                    usize::from(listener_fails)
+                );
+                assert!(sleeper.recorded().is_empty());
+            }
+        }
+    }
+}
+
+struct UnknownAfterStep {
+    trace: Trace,
+}
+
+impl oxide_batch::StepExecutionListener for UnknownAfterStep {
+    fn before_step<'a>(
+        &'a self,
+        _context: oxide_batch::ListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_step<'a>(
+        &'a self,
+        _context: oxide_batch::ListenerContext<'a>,
+        outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_step:{outcome:?}"));
+        Box::pin(async { Err(ListenerError::new()) })
+    }
+}
+
+struct UnknownRepeatAfter {
+    trace: Trace,
+}
+
+impl RepeatInterceptor for UnknownRepeatAfter {
+    fn before<'a>(
+        &'a self,
+        _context: RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<(), RepeatCallbackError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after<'a>(
+        &'a self,
+        _context: RepeatContext<'a>,
+        outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), RepeatCallbackError>> {
+        self.trace.record(format!("repeat_after:{outcome:?}"));
+        Box::pin(async { Err(RepeatCallbackError::new()) })
+    }
+}
+
+#[tokio::test]
+async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
+    for (repeat, step_listener) in [(false, true), (true, false), (true, true)] {
+        let trace = Trace::default();
+        let (writer, _batches) = Writer::new(trace.clone());
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer.failing(
+                9,
+                WriterError::with_category(FailureCategory::UnknownCommit),
+            ),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        );
+        if step_listener {
+            step = step.with_listener(Arc::new(UnknownAfterStep {
+                trace: trace.clone(),
+            }));
+        }
+        let revisions = chunk_revisions(ChunkDeliveryMode::AtLeastOnce);
+        let node = NodeId::new("unknown-step").expect("static node id is valid");
+        let name = JobName::new("unknown_flow").expect("static job name is valid");
+        let mut compiled_step = StepNode::new(
+            node.clone(),
+            step_name(),
+            StepComponents::Chunk {
+                size: chunk_size(1),
+                revisions: Box::new(revisions.clone()),
+            },
+        );
+        if repeat {
+            compiled_step = compiled_step.with_repeat_definition(one_iteration_repeat_definition());
+        }
+        let plan = FlowGraph::new(node.clone())
+            .with_node(FlowNode::step(compiled_step))
+            .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))
+            .expect("static sequence is valid")
+            .compile(
+                &name,
+                DefinitionRevision::new("unknown-v1").expect("static revision is valid"),
+            )
+            .expect("static flow compiles");
+        let policy_calls = Arc::new(AtomicUsize::new(0));
+        let mut job = FlowJob::new(name, plan)
+            .expect("flow is valid")
+            .with_chunk_step(node.clone(), step, &revisions)
+            .expect("chunk declaration matches the plan");
+        if repeat {
+            let registration = RepeatRuntimeRegistration::new(
+                RepeatId::new("fault-repeat").expect("static repeat id is valid"),
+                RepeatPolicyRegistration::new(
+                    RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
+                    ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
+                    RepeatPolicyConfiguration::new("complete").expect("static configuration is valid"),
+                    Arc::new(CompleteRepeatPolicy {
+                        calls: Arc::clone(&policy_calls),
+                    }),
+                ),
+                vec![RepeatInterceptorRegistration::new(
+                    RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
+                    RepeatInterceptorKind::new("test-counting").expect("static interceptor kind is valid"),
+                    ComponentRevision::new("repeat-interceptor-v1").expect("static revision is valid"),
+                    Arc::new(UnknownRepeatAfter {
+                        trace: trace.clone(),
+                    }),
+                )],
+            );
+            job = job
+                .with_repeat_registration(node, registration)
+                .expect("repeat registration matches the plan");
+        }
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(75));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = FlowLauncher::new(&repository, &clock, &ids);
+        let (_source, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch(&job, &parameters, &stop)
+            .await
+            .expect("unknown flow produces a report");
+        assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            oxide_batch::BatchStatus::Unknown
+        );
+        assert_eq!(report.step_executions().len(), 1);
+        assert_eq!(
+            report.step_executions()[0].metadata().status(),
+            oxide_batch::BatchStatus::Unknown
+        );
+        assert!(report.decisions().is_empty());
+        assert_eq!(
+            trace.count("after_step:Unknown"),
+            usize::from(step_listener)
+        );
+        assert_eq!(trace.count("repeat_after:Unknown"), usize::from(repeat));
+        assert_eq!(report.listener_failures().len(), usize::from(step_listener));
+        assert_eq!(policy_calls.load(Ordering::SeqCst), 0);
+        if repeat {
+            assert!(matches!(
+                report.unknown_failure(),
+                Some(oxide_batch::FlowFailure::Repeat { failure, .. })
+                    if matches!(
+                        failure.primary(),
+                        oxide_batch::RepeatFailureCause::Callback(callback)
+                            if callback.phase() == oxide_batch::RepeatCallbackPhase::After
+                    )
+            ));
+        } else {
+            assert!(report.unknown_failure().is_none());
+        }
+        assert!(matches!(
+            launcher.launch(&job, &parameters, &stop).await,
+            Err(oxide_batch::FlowRuntimeError::Repository(
+                oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                    status: oxide_batch::BatchStatus::Unknown,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 0);
+        assert_eq!(trace.count("commit"), 0);
+    }
 }
 
 // ----------------------------------------------------------- item listeners --
