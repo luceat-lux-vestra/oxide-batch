@@ -161,23 +161,26 @@ reader/writer does; `crates/oxide-batch/tests/postgres_completion_policy_restart
 is its real-database restart evidence. A stateless policy
 (`ItemCountCompletionPolicy`, `TimeCompletionPolicy`) or a pure composition
 of member policies (`CompositeCompletionPolicy`) has no restart obligation
-of its own — restart correctness is inherited from whatever it wraps, the
-same inheritance rule as the composition taxonomy below.
+of its own. Check each member's persisted state and the composition's
+checkpoint behavior separately.
 
 ## Composition and restartability inheritance
 
-A decorator or composition component (`FilterProcessor`, `PeekReader`,
-`AggregatingReader`, `ClassifyingProcessor`/`Writer`,
-`CompositeReader`/`ChainProcessor`/`FanOutWriter`,
-`SynchronizedProcessor`/`Writer`) that holds no durable state of its own has
-its restartability determined entirely by its delegate(s) — this is stated
-explicitly in each component's own doc comment (e.g. `AggregatingReader`:
-"Restartability: exactly the delegate's") and is why the conformance matrix
-marks these `N/A` for independent restart evidence rather than treating the
-absence of a dedicated crash test as a gap. A component you compose from
-first-party pieces inherits this same rule: if it adds no state of its own,
-it adds no restart obligation of its own, and inherits whatever restart
-guarantee its delegates already carry evidence for.
+Check whether the delegate's saved position matches **consumed** input at
+every commit. A wrapper can change this relationship even when it persists
+no state of its own.
+
+For example, a custom reader that reads item 1 and peeks at item 2 before
+returning item 1 can move the JSON Lines stream past item 2. If the chunk
+ends there, reopening from the resulting envelope starts at item 3.
+With `PeekReader` and a position-tracking stream, consume the lookahead in
+the same read operation before allowing a checkpoint. Avoid this composition
+if the buffer can remain outstanding across an update. See the
+[reproduction and its limits](../project/pre-m8-resumption-review.md#lookahead-and-checkpoints).
+
+For each stateful composition, test a fresh reader and stream opened from
+the last committed envelope. Check the actual item sequence across attempts
+as well as counts, including stop, rollback and partial final chunks.
 
 ## Crash/restart expectations
 

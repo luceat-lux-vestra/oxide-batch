@@ -2,13 +2,6 @@
 
 **State:** Accepted
 
-**Open proposals:** The distributed worker protocol remains gated by
-RFC-0009. The static/erased hot-path decision was accepted as RFC-0005 and is
-recorded as [ADR-0008](decisions/0008-item-component-contract.md); its
-production migration boundary is frozen by the
-[M6 design-gate evidence](../project/m6-design-gate-evidence.md) and lands in
-[#143](https://github.com/luceat-lux-vestra/oxide-batch/issues/143).
-
 This document shows current and accepted target structure. Focused documents
 own detailed contracts. Elements governed by RFC-0009 remain proposed and are
 not implementation authority.
@@ -38,22 +31,19 @@ does not become an accidental compatibility promise.
 
 ## Current state
 
-The current M1/M2 code is intentionally concentrated in the public
-`oxide-batch` crate while boundaries are proven. It provides core domain,
-in-memory and PostgreSQL repository behavior, tasklet execution, initial item
-contracts, diagnostics, and test support. Tokio is the accepted initial
-runtime, PostgreSQL/SQLx is the accepted durable adapter, and the public facade
-owns all exposed types.
+The [workspace](../../Cargo.toml) has six publishable packages. Applications use
+`oxide-batch`, which assembles the runtime, item components and repository
+adapters. The core, plan and repository crates own domain values, compilation
+and persistence contracts respectively. The CLI and public test kit consume
+the facade. See [crate extraction](crate-extraction.md) and
+[ADR-0011](decisions/0011-extraction-order-and-value-placement.md).
 
-The accepted current decisions are:
-
-- [workspace and facade](decisions/0001-workspace-and-facade.md);
-- [async execution model](decisions/0002-execution-model.md);
-- [repository capability model](decisions/0006-repository-capability-model.md),
-  retaining PostgreSQL as the current reference adapter;
-- [definition identity and restart](decisions/0004-job-definition-restart-compatibility.md).
-
-No target below silently supersedes them.
+[Repository capabilities](repository-and-transaction-model.md) determine
+which operations an adapter can provide. [ADR-0017](decisions/0017-canonical-compiled-plan-manifest-v1-reset.md)
+defines the next preview manifest. The [implementation review](../project/pre-m8-resumption-review.md)
+records which parts still use earlier encodings. The
+[definition identity rules](decisions/0004-job-definition-restart-compatibility.md)
+continue to govern digest comparisons and explicit upgrade edges.
 
 ## Target layers
 
@@ -82,17 +72,10 @@ plans, dynamic registration, ergonomic facade boundaries, and out-of-process
 protocols. Allocation is limited to step, chunk, or registry boundaries where
 a handle is explicitly constructed.
 
-This changes the consequences of accepted ADR-0002 and is decided by
-[RFC-0005](../rfcs/0005-static-and-erased-components.md), accepted
-2026-08-03 and recorded as
-[ADR-0008](decisions/0008-item-component-contract.md), which supersedes
-ADR-0002 in part — the item component representation only. Production code
-still carries the ADR-0002 boxed item traits until
-[#143](https://github.com/luceat-lux-vestra/oxide-batch/issues/143) migrates
-them under the boundary the
-[M6 design-gate evidence](../project/m6-design-gate-evidence.md) freezes;
-item listeners keep the ADR-0002 boxed form for M6 regardless of that
-migration.
+[ADR-0008](decisions/0008-item-component-contract.md) supersedes the item
+representation in ADR-0002. The [item traits and boxed adapters](../../crates/oxide-batch/src/chunk.rs)
+implement that boundary. The [M6 exit record](../project/m6-exit-evidence.md)
+describes the evidence for typed and erased execution.
 
 ## Runtime boundary
 

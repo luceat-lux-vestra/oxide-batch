@@ -1,10 +1,10 @@
 //! Peek reader decorator (#146).
 //!
-//! [`PeekReader`] looks ahead at the next logical item without corrupting
-//! ordering or advancing durable progress incorrectly: it buffers at most one
-//! outcome from its delegate, so repeated peeking never calls the delegate
-//! again, and the following [`crate::ItemReader::read`] call consumes exactly
-//! that buffered outcome exactly once.
+//! [`PeekReader`] buffers at most one delegate outcome. Repeated peeks do not
+//! call the delegate again, and the following [`crate::ItemReader::read`] call
+//! consumes the buffered outcome. Peeking can advance a paired stream's
+//! physical position before logical consumption; see the restart limitation
+//! on [`PeekReader`].
 
 use crate::{ItemReader, ReadContext, ReadOutcome, ReaderError};
 
@@ -32,23 +32,17 @@ pub enum PeekOutcome<'a, I> {
 /// # Contract
 ///
 /// - **Input/output**: `I`, same as the delegate `R`.
-/// - **State/checkpoint**: the buffered lookahead is in-memory only. It adds
-///   no durable state and advances no checkpoint by itself: the delegate's
-///   [`crate::ItemReader::read`] is called at most once before its outcome is
-///   returned to the caller through a real `read` call, exactly like an
-///   undecorated reader, so the chunk runtime's own read-ordinal/checkpoint
-///   bookkeeping observes exactly the same call/outcome pairing it would
-///   without peeking. If the delegate is itself paired with a
-///   [`crate::ItemStream`] for durable position, that pairing is unaffected:
-///   a restart resumes the delegate from its own last committed position,
-///   and any not-yet-`read` peeked value is simply re-derived by the first
-///   `peek`/`read` call of the new attempt (see restartability below).
-/// - **Restartability**: exactly the delegate's; this wrapper never persists
-///   the buffered lookahead across an attempt boundary, so an attempt that
-///   ends before consuming a peeked value loses nothing durable -- it was
-///   never reported as read to the framework.
-/// - **Ordering**: preserves the delegate's order; `peek` never reorders or
-///   skips.
+/// - **State/checkpoint**: the buffer is in-memory only. A peek calls the
+///   delegate's [`crate::ItemReader::read`] and can advance the position saved
+///   by a paired [`crate::ItemStream`] before the item is logically consumed.
+/// - **Restartability**: conditional on the delegate and the checkpoint
+///   boundary. Consume buffered lookahead before allowing a stream update
+///   that records the delegate's advanced position. Otherwise a fresh reader
+///   can skip the unconsumed item on restart. Do not use this composition
+///   when outstanding lookahead can cross that checkpoint boundary; the
+///   wrapper does not persist its buffer or rewind the delegate.
+/// - **Ordering**: preserves the delegate's order within an attempt; the
+///   restart limitation above applies across attempts.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.
 /// - **Bounded resource**: buffers at most one outcome.
 /// - **Cancellation**: a [`PeekOutcome::Stopped`]/[`ReadOutcome::Stopped`]
@@ -78,7 +72,10 @@ where
         }
     }
 
-    /// Looks ahead at the next logical outcome without consuming it.
+    /// Looks ahead at the next logical outcome without logically consuming it.
+    ///
+    /// The delegate may advance its stream position. See the restart
+    /// limitation on [`PeekReader`] before allowing a checkpoint.
     ///
     /// Calling this repeatedly without an intervening [`ItemReader::read`]
     /// returns the same buffered outcome and calls the delegate at most once.

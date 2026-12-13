@@ -8,7 +8,7 @@
 
 OxideBatch is a Rust-native batch-processing framework inspired by Spring Batch. It focuses on durable execution state, explicit transaction boundaries, restartability, fault tolerance, and operational evidence rather than treating batch jobs as one-shot background functions.
 
-> **Current release:** `0.6.0` (`v0.6.0`, published 2026-08-31). OxideBatch is still a pre-1.0 project. M6 completes the current item-processing and public test-kit scope, but the project does not claim GA, enterprise readiness, or full Spring Batch parity yet.
+> **Current release** · [v0.7.0](https://github.com/luceat-lux-vestra/oxide-batch/releases/tag/v0.7.0), published 2026-11-15. This pre-1.0 release covers M7 on a single host with PostgreSQL as the durable metadata adapter. See the [versioned support matrix](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/release/support-matrix.md) and [restart risks identified in review](docs/project/pre-m8-resumption-review.md).
 
 ## Why OxideBatch
 
@@ -29,14 +29,14 @@ Add the public facade crate:
 
 ```toml
 [dependencies]
-oxide-batch = "0.6.0"
+oxide-batch = "0.7.0"
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
 For PostgreSQL-backed durable metadata:
 
 ```toml
-oxide-batch = { version = "0.6.0", features = ["postgres"] }
+oxide-batch = { version = "0.7.0", features = ["postgres"] }
 ```
 
 `oxide-batch` is the supported application entry point. The internal workspace crates are implementation details and carry no independent stability promise.
@@ -57,7 +57,7 @@ A job follows the same basic shape whether it uses the in-memory reference repos
 4. launch it through `JobLauncher`;
 5. inspect the resulting launch/execution outcome.
 
-See the [developer guide](docs/guides/developer-guide.md) for the complete path from dependency declaration to a working PostgreSQL-backed job.
+See the [developer guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/developer-guide.md) for the complete path from dependency declaration to a working PostgreSQL-backed job.
 
 ## Core capabilities
 
@@ -143,7 +143,7 @@ execution          checkpoints / state
      └──── restart / recovery ────┘
 ```
 
-Multi-step jobs use a compiled `FlowGraph`. Chunk-oriented steps commit business work together with their framework checkpoint/context/counters through the framework transaction boundary.
+Multi-step jobs use a compiled `FlowGraph`. For an atomic chunk, business writes must join the same transaction as the framework checkpoint, context and counters. See the [transaction guarantees](docs/operations/transaction-guarantees.md) for other delivery modes.
 
 ## Current status
 
@@ -156,23 +156,19 @@ Completed implementation milestones:
 - **M4 — Operations and Local Scale**
 - **M5 — Embedded Core Production Preview** (`0.5.0`)
 - **M6 — Complete Item Processing and User Test Kit** (`0.6.0`)
+- **M7 — Advanced Flow, Repeat, Scope, and Composition** ([exit evidence](docs/project/m7-exit-evidence.md), `0.7.0`)
 
-Active development milestone:
-
-- **M7 — Advanced Flow, Repeat, Scope, and Composition** — exit verification
-  in progress. All bounded implementation owners (#195-#199) are complete;
-  #200 is the sole remaining M7-wide conformance, restart, documentation, and
-  exit-evidence owner. The reconciled M7 ledger remains unreleased candidate
-  evidence: implementation does not by itself create a released `Verified`
-  compatibility claim.
-
-The detailed exit evidence, compatibility ledger, failure campaigns, and milestone records intentionally live under `docs/` rather than in this landing page.
+**M8 is in development.** [Repository portability, adapter capabilities and
+durable effects](docs/roadmap.md#m8--repository-portability-and-capability-model)
+have separate evidence requirements. Use the tagged release guides for deployed
+systems. The development workspace version and feature set differ from the
+published line.
 
 Start with:
 
 - [Documentation index](docs/README.md)
-- [Developer guide](docs/guides/developer-guide.md)
-- [Production preview guide](docs/guides/production-preview.md)
+- [Developer guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/developer-guide.md)
+- [M7 upgrade and rollback guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/upgrade-and-rollback.md)
 - [Crash, restart, and recovery](docs/operations/crash-restart-and-recovery.md)
 - [Capacity and resource budgets](docs/operations/capacity-and-resource-budgets.md)
 - [Roadmap](docs/roadmap.md)
@@ -197,7 +193,7 @@ The shipped `oxide-batch` command is a guarded repository operator, not a standa
 
 OxideBatch separates **implemented** behavior from **verified** behavior. A feature is not promoted to a release-backed compatibility claim merely because code or a test exists; compatibility promotion is governed separately by the project's evidence ledger.
 
-`0.6.0` should therefore be read as a published M6 pre-1.0 release, not as a claim of full Spring Batch compatibility or production GA.
+The [feature ledger](docs/compatibility/conformance-matrix.md) records the scope of each claim. Full Spring Batch compatibility and production GA remain future goals.
 
 ## Contributing
 

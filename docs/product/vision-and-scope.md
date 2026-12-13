@@ -86,7 +86,7 @@ project hosts those contracts but does not become the correctness authority.
 
 ## Current near-term scope
 
-M0-M6 are completed delivery milestones. The released boundary now includes:
+M0-M7 are completed delivery milestones. The M6 released boundary included:
 
 - job/step/instance/execution domain model and typed parameters;
 - tasklet and chunk-oriented single-host execution;
@@ -104,17 +104,18 @@ M5 established the Embedded Core Production Preview and released as
 item-processing and user-test-kit scope and published `0.6.0` (see the
 [M6 exit evidence](../project/m6-exit-evidence.md) and
 [post-publish verification](../release/evidence/v0.6.0-post-publish.md)).
-Historical M0-M6 gates remain authoritative evidence for completed work.
-Compatibility rows are promoted only by their ledger governance; completion
-or publication of M6 does not automatically make every M6 row `Verified`.
+M7 completed its advanced flow, repeat, scope, and composition milestone
+(see [M7 exit evidence](../project/m7-exit-evidence.md)) and was published as
+[v0.7.0](https://github.com/luceat-lux-vestra/oxide-batch/releases/tag/v0.7.0)
+on 2026-11-15. Use the tagged support matrix for deployment claims.
+Historical M0-M7 gates remain evidence for their recorded scope;
+publication does not automatically promote every ledger row to `Verified`.
 
-The current delivery milestone is M7. Its advanced compiled-flow/custom-step
-owner (#195) and scope/factory/late-binding owner (#196) are complete, while
-#197-#200 retain the remaining repeat, definition-evolution,
-operator/explorer, and exit-evidence work. M8-M13 are later gap-closing
-milestones for repository, integration, scale, distributed-execution,
-migration, ecosystem, and certification scope before the separate M14
-project-wide 1.0/GA gate.
+M8 is the current development milestone for repository portability and
+durable effects. See the [roadmap](../roadmap.md) for sequencing and the
+[pre-M8 review](../project/pre-m8-resumption-review.md) for identified
+correctness risks. M9-M13 remain later gap-closing milestones before the
+separate M14 project-wide 1.0/GA gate.
 
 ## Release interpretation
 
@@ -123,8 +124,8 @@ project-wide 1.0/GA gate.
 - M5 is an Embedded Core Production Preview/stabilization boundary rather than
   project-wide 1.0;
 - M6 completed the item-processing/test-kit portion of the accepted M6-M13
-  program; M7 is the active in-progress milestone and M8-M13 remain later
-  gap-closing milestones;
+  program; M7 completed advanced flow, repeat, scope and composition.
+  M8 is in development and M9-M13 remain later gap-closing milestones;
 - M14 is the project-wide 1.0/GA evidence and support gate.
 
 ## Permanent non-goals

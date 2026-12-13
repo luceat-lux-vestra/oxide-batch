@@ -10,14 +10,14 @@ This document is the canonical target architecture for repository services,
 adapter capabilities, metadata transactions, and business-effect delivery.
 
 PostgreSQL remains the reference, capability-rich, release-backed supported
-durable adapter. MySQL/MariaDB and SQLite now have first-party
-**bootstrap-core implementations**: they pass the primitive repository
-contract but are not yet runnable-core certified or support-promoted. SQL
-Server remains a planned M8 target. MongoDB now has an **Implemented**
-support-level-core candidate on main: schema 3 is certified against MongoDB
-8.0.38 and 8.2.12, while optional capabilities remain explicit and fail closed.
-That candidate is not a release-backed support claim; `Verified` promotion
-still requires a named OxideBatch release.
+durable adapter. Development builds include runnable-core implementations
+and contract tests for [MySQL and MariaDB](../../crates/oxide-batch/tests/mysql_repository_core.rs),
+[SQLite](../../crates/oxide-batch/tests/sqlite_repository_core.rs) and
+[SQL Server](../../crates/oxide-batch/tests/sqlserver_repository_core.rs).
+MySQL and MariaDB require separate evidence. The [MongoDB candidate](../project/m8-mongodb-certification-evidence.md)
+has support-level core evidence for schema 3 on 8.0.38 and 8.2.12.
+Optional capabilities and [release support](../release/support-matrix.md)
+require their own evidence for each adapter.
 
 ## Adapter ownership and driver boundary
 
