@@ -53,6 +53,7 @@ class DocsApplicabilityPolicy:
 @dataclass(frozen=True)
 class ScopePolicy:
     docs: DocsPolicy
+    scanner_maintenance_exact_paths: frozenset[str]
     semantics_glob: str
     retained_evidence_policy: str
     global_campaign_paths: tuple[str, ...]
@@ -140,6 +141,13 @@ def load_policy(path: Path) -> ScopePolicy:
     if len(set(excluded)) != len(excluded):
         raise ValueError("docs-only excluded prefixes contain duplicates")
 
+    scanner_raw = raw.get("scanner_maintenance_exact_paths")
+    if not isinstance(scanner_raw, list) or not scanner_raw:
+        raise ValueError("scanner maintenance paths must be a non-empty list")
+    scanner_paths = tuple(_require_path(v, "scanner maintenance path") for v in scanner_raw)
+    if len(set(scanner_paths)) != len(scanner_paths):
+        raise ValueError("scanner maintenance paths contain duplicates")
+
     semantics_glob = raw.get("campaign_semantics_glob")
     if semantics_glob != "tests/fixtures/**/campaign-semantics.json":
         raise ValueError(
@@ -197,6 +205,7 @@ def load_policy(path: Path) -> ScopePolicy:
 
     return ScopePolicy(
         docs=DocsPolicy(frozenset(exact), prefixes, excluded),
+        scanner_maintenance_exact_paths=frozenset(scanner_paths),
         semantics_glob=semantics_glob,
         retained_evidence_policy=retained,
         global_campaign_paths=global_paths,
@@ -512,8 +521,20 @@ def classify(
         policy.evidence_provenance,
     )
 
+    # Only existing scanner configuration/manifests may opt out of Rust.
+    # Mixed paths, renames, additions, removals, campaign impact and unknown
+    # scope retain the complete product DAG.
+    scanner_maintenance_only = (
+        not docs_only and not affected
+        and all(
+            change.status == "modified"
+            and change.filename in policy.scanner_maintenance_exact_paths
+            for change in changes
+        )
+    )
     return {
         "classification_valid": True,
+        "scanner_maintenance_only": scanner_maintenance_only,
         "docs_only": docs_only,
         "supply_chain_impact": supply_chain_impact,
         "evidence_impact": evidence_impact,
@@ -633,6 +654,25 @@ def self_test(
     assert ".github/workflows/m5-conformance.yml" in workflows
     assert ".github/workflows/m6-conformance.yml" in workflows
     assert ".github/workflows/codeql.yml" not in workflows
+
+    scanner_paths = sorted(policy.scanner_maintenance_exact_paths)
+    for path in scanner_paths:
+        result = classify([Change("modified", path)], 1, policy, campaigns)
+        assert result is not None and result["scanner_maintenance_only"] is True, path
+        assert result["supply_chain_impact"] is True and result["evidence_impact"] is True
+        for status in ("added", "removed"):
+            result = classify([Change(status, path)], 1, policy, campaigns)
+            assert result is not None and result["scanner_maintenance_only"] is False
+    result = classify([Change("modified", path) for path in scanner_paths],
+                      len(scanner_paths), policy, campaigns)
+    assert result is not None and result["scanner_maintenance_only"] is True
+    for additional in ("README.md", "Cargo.lock", ".github/workflows/pr-ci.yml",
+                       "crates/oxide-batch/src/lib.rs", ".github/tools/actionlint/unknown"):
+        result = classify([Change("modified", scanner_paths[0]),
+                           Change("modified", additional)], 2, policy, campaigns)
+        assert result is not None and result["scanner_maintenance_only"] is False
+    result = classify([Change("renamed", scanner_paths[0], "README.md")], 1, policy, campaigns)
+    assert result is not None and result["scanner_maintenance_only"] is False
 
     docs = [Change("modified", "README.md")]
     result = classify(docs, 1, policy, campaigns)

@@ -41,6 +41,13 @@
           "docs/engineering/campaigns/"
         ]
       }
-    }
+    },
+    "scanner_maintenance_exact_paths": [
+      ".github/tools/actionlint/go.mod",
+      ".github/tools/zizmor/requirements.in",
+      ".github/tools/zizmor/requirements.txt",
+      ".github/actionlint.yaml",
+      ".github/zizmor.yml"
+    ]
   }
 }
