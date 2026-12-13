@@ -202,8 +202,8 @@ where
 
     /// Installs bounded retry, backoff, skip, and rollback behavior.
     ///
-    /// Without a fault runtime every component failure fails the step after a
-    /// known rollback, which is the M2 behavior.
+    /// Without a fault runtime known component failures fail the step after a
+    /// known rollback. Writer-reported commit uncertainty remains `UNKNOWN`.
     #[must_use]
     pub fn with_fault_runtime(mut self, fault: FaultRuntime) -> Self {
         self.fault = Some(fault);
@@ -2712,6 +2712,7 @@ where
                     .rolled_back_output()
                     .filter(|index| *index < outputs.values.len())
             };
+            let unknown = error.category() == FailureCategory::UnknownCommit;
             let Some(fault) = descriptor(
                 components,
                 state,
@@ -2719,6 +2720,19 @@ where
                 FaultPhase::Write,
                 error.category(),
             ) else {
+                if unknown {
+                    // Counter/descriptor failure cannot establish the writer's fate.
+                    let _ = complete_retry(
+                        components,
+                        listener_context,
+                        &mut buffer.retry,
+                        state,
+                        key,
+                        RetryOutcome::Failed,
+                    )
+                    .await;
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
             let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2727,6 +2741,22 @@ where
                 .item_listeners
                 .on_write_error(before.entered(), &outputs.values, fault, listener_context)
                 .await;
+            if unknown {
+                // Uncertainty is authoritative, not a fault-policy decision.
+                // Finish an already-entered retry scope, preserving listener
+                // failures as diagnostics without changing the terminal outcome.
+                state.item_listener_failures.extend(failures);
+                let _ = complete_retry(
+                    components,
+                    listener_context,
+                    &mut buffer.retry,
+                    state,
+                    key,
+                    RetryOutcome::Failed,
+                )
+                .await;
+                return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+            }
             if let Some(first) = failures.first().copied() {
                 state.item_listener_failures.extend(failures);
                 return Verdict::Terminal(item_listener_outcome(first.kind()));
