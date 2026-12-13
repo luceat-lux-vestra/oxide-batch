@@ -10,6 +10,17 @@ The check combines three independent controls:
 
 The deterministic policy requires immutable full-SHA external `uses:` references, disabled checkout credential persistence unless explicitly justified, job-scoped write permissions, safe `pull_request_target` boundaries, no direct untrusted-context interpolation into program text, and digest-pinned service/container images where practical. Its negative fixtures live in `.github/scripts/test_validate_actions_security.py`.
 
+The gate uses normal Actions step failure propagation: a failed setup, build,
+test, or scanner stops the job and cannot produce a successful gate. Routine
+PRs scan the actual checked-in workflows; they do not repeatedly run synthetic
+third-party scanner smoke fixtures or duplicate step-outcome aggregation.
+When changing scanner versions, configuration or invocation, qualify the new
+tooling with a deliberately invalid workflow and verify the expected diagnostic
+as part of that change's review evidence. Retain negative tests of the
+repository-owned validator and CodeQL scope classifier. The manual repository
+settings inventory is reviewed when changed and compared with actual live
+settings at preflight; JSON syntax alone is not a security proof.
+
 `dependency-review` is the sibling dependency-diff check in the same reusable workflow. Both checks feed the single PR DAG in `.github/workflows/pr-ci.yml`. The final ruleset authority is `Direct Merge Gate`, which fails closed unless the trusted scope classification and every applicable Rust, dependency, evidence, supply-chain, and M5 conformance job completes with the expected result.
 
 No separate `pull_request_target` merge authority, workflow-run polling layer, caller-run correlation protocol, or protected-workflow blob allowlist is part of the current design. Pull-request labels remain isolated in `.github/workflows/pr-labeler.yml` with job-scoped write permissions and do not participate in merge authorization.
