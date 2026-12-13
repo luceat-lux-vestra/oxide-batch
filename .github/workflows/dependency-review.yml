@@ -46,7 +46,20 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Check diff hygiene
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+          git diff --check "$BASE_SHA" HEAD
 
       - name: Test deterministic Actions security policy
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
