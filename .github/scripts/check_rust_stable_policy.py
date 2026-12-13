@@ -107,14 +107,8 @@ def main() -> int:
     prime = (root / ".github/workflows/sccache-main-prime.yml").read_text()
     identity = (root / ".github/scripts/rust-cache-identity.sh").read_text()
     errors.extend(check_cache_scripts(workflow, prime, identity))
-    if not re.search(r"(?m)^  msrv:\s*$", workflow) or not re.search(r"(?m)^    name: msrv\s*$", workflow):
-        errors.append("legacy required msrv job/context must remain named and executable")
-    if "cargo +stable check --workspace --all-targets --all-features --locked" not in workflow:
-        errors.append("legacy msrv check must perform a full current Stable workspace check")
     if "cargo +1.95.0" in workflow or "rustup toolchain install 1.95.0" in workflow:
         errors.append("obsolete numeric MSRV compiler commands remain")
-    if workflow.count("bash .github/scripts/ensure-stable-rust.sh") < 15:
-        errors.append("ordinary Rust CI jobs must resolve current Stable before cargo")
     if prime.count("bash .github/scripts/ensure-stable-rust.sh") != 1:
         errors.append("protected-main cache producer must resolve current Stable")
 
