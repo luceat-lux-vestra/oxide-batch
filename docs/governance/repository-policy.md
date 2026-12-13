@@ -46,6 +46,24 @@ and descriptive readback; neither substitutes for normative policy or user
 authorization. If the checked-in policy and GitHub diverge, fail closed and
 reconcile the drift rather than choosing the more convenient state. The recurring repository hardening drift audit and automated issue reporter are retired under #745. Read relevant live settings directly when changed and at merge/release preflight; missing privileged fields remain unverified (#740, #742). The existing Actions security, supply-chain, release and retained-evidence checks continue to own their respective obligations. Review SECURITY.md and CODE_OF_CONDUCT.md reporting paths when either changes; no scheduled text scan.
 
+### Live settings preflight
+
+The settings inventory is the reference for direct live readback, not proof of
+live enforcement. Administration-only controls (repository merge settings,
+Actions allowlist, SHA pinning, default token permissions and fork approval,
+Dependabot and secret scanning, CodeQL default setup and languages) require
+authorized manual readback and are no longer continuously monitored. Verify
+applicable controls when settings change and at merge/release preflight.
+Record the candidate and relevant ruleset IDs, timestamp, observed values and
+evidence. Missing or omitted fields are unverified, never inferred to match.
+In particular, [run 48000471885](https://github.com/luceat-lux-vestra/oxide-batch/actions/runs/48000471885)
+left `main-ruleset.bypass_actors` and
+`release-tag-ruleset.bypass_actors` unverified (#742). Before a consequential
+merge or new release, stop if applicable required controls cannot be verified
+or differ from the inventory. For releases see the
+[release checklist](../release/release-checklist.md#publish). No dedicated
+credential or scheduled audit is required by this procedure.
+
 The initial repository commit is the sole bootstrap exception because the
 ruleset cannot exist until the repository and its default branch exist.
 
