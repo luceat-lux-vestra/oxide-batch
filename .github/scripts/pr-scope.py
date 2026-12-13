@@ -13,7 +13,7 @@ import json
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
@@ -53,6 +53,7 @@ class DocsApplicabilityPolicy:
 @dataclass(frozen=True)
 class ScopePolicy:
     docs: DocsPolicy
+    scanner_maintenance_exact_paths: frozenset[str]
     semantics_glob: str
     retained_evidence_policy: str
     global_campaign_paths: tuple[str, ...]
@@ -140,6 +141,13 @@ def load_policy(path: Path) -> ScopePolicy:
     if len(set(excluded)) != len(excluded):
         raise ValueError("docs-only excluded prefixes contain duplicates")
 
+    scanner_raw = raw.get("scanner_maintenance_exact_paths")
+    if not isinstance(scanner_raw, list) or not scanner_raw:
+        raise ValueError("scanner maintenance paths must be a non-empty list")
+    scanner_paths = tuple(_require_path(v, "scanner maintenance path") for v in scanner_raw)
+    if len(set(scanner_paths)) != len(scanner_paths):
+        raise ValueError("scanner maintenance paths contain duplicates")
+
     semantics_glob = raw.get("campaign_semantics_glob")
     if semantics_glob != "tests/fixtures/**/campaign-semantics.json":
         raise ValueError(
@@ -197,6 +205,7 @@ def load_policy(path: Path) -> ScopePolicy:
 
     return ScopePolicy(
         docs=DocsPolicy(frozenset(exact), prefixes, excluded),
+        scanner_maintenance_exact_paths=frozenset(scanner_paths),
         semantics_glob=semantics_glob,
         retained_evidence_policy=retained,
         global_campaign_paths=global_paths,
@@ -512,8 +521,20 @@ def classify(
         policy.evidence_provenance,
     )
 
+    # Only existing scanner configuration/manifests may opt out of Rust.
+    # Mixed paths, renames, additions, removals, campaign impact and unknown
+    # scope retain the complete product DAG.
+    scanner_maintenance_only = (
+        not docs_only and not affected
+        and all(
+            change.status == "modified"
+            and change.filename in policy.scanner_maintenance_exact_paths
+            for change in changes
+        )
+    )
     return {
         "classification_valid": True,
+        "scanner_maintenance_only": scanner_maintenance_only,
         "docs_only": docs_only,
         "supply_chain_impact": supply_chain_impact,
         "evidence_impact": evidence_impact,
@@ -633,6 +654,63 @@ def self_test(
     assert ".github/workflows/m5-conformance.yml" in workflows
     assert ".github/workflows/m6-conformance.yml" in workflows
     assert ".github/workflows/codeql.yml" not in workflows
+
+    scanner_paths = sorted(policy.scanner_maintenance_exact_paths)
+    # Isolate route assertions from the evolving live campaign inventory.
+    scanner_policy = replace(policy, global_campaign_paths=(), global_direct_proof_paths=())
+    scanner_campaigns = (Campaign(
+        "tests/fixtures/scope-test/campaign-semantics.json",
+        ".github/workflows/scope-test.yml",
+        ("crates/oxide-batch/src/lib.rs",),
+        (),
+    ),)
+    for path in scanner_paths:
+        result = classify([Change("modified", path)], 1, scanner_policy, scanner_campaigns)
+        assert result is not None and result["scanner_maintenance_only"] is True, path
+        assert result["supply_chain_impact"] is True and result["evidence_impact"] is True
+        for status in ("added", "removed"):
+            result = classify([Change(status, path)], 1, scanner_policy, scanner_campaigns)
+            assert result is not None and result["scanner_maintenance_only"] is False
+    result = classify([Change("modified", path) for path in scanner_paths],
+                      len(scanner_paths), scanner_policy, scanner_campaigns)
+    assert result is not None and result["scanner_maintenance_only"] is True
+    for additional in ("README.md", "Cargo.lock", ".github/workflows/pr-ci.yml",
+                       "crates/oxide-batch/src/lib.rs", ".github/tools/actionlint/unknown"):
+        result = classify([Change("modified", scanner_paths[0]),
+                           Change("modified", additional)], 2, scanner_policy, scanner_campaigns)
+        assert result is not None and result["scanner_maintenance_only"] is False
+    result = classify([Change("renamed", scanner_paths[0], "README.md")], 1, scanner_policy, scanner_campaigns)
+    assert result is not None and result["scanner_maintenance_only"] is False
+
+    # Both stale-only and direct-proof campaign impact take precedence over
+    # scanner-only optimization, including global campaign rules.
+    for path in scanner_paths:
+        change = [Change("modified", path)]
+        for direct_paths in ((), (path,)):
+            overlapping = replace(scanner_campaigns[0], paths=(path,),
+                                  direct_paths=direct_paths)
+            result = classify(change, 1, scanner_policy, (overlapping,))
+            assert result is not None and result["scanner_maintenance_only"] is False
+            assert result["affected_campaign_workflows"] == [overlapping.workflow]
+            assert result["direct_proof_campaign_workflows"] == (
+                [overlapping.workflow] if direct_paths else []
+            )
+            assert result["stale_only_campaign_workflows"] == (
+                [] if direct_paths else [overlapping.workflow]
+            )
+        for global_policy, requires_direct_proof in (
+            (replace(scanner_policy, global_campaign_paths=(path,)), False),
+            (replace(scanner_policy, global_direct_proof_paths=(path,)), True),
+        ):
+            result = classify(change, 1, global_policy, scanner_campaigns)
+            assert result is not None and result["scanner_maintenance_only"] is False
+            assert result["affected_campaign_workflows"] == [scanner_campaigns[0].workflow]
+            assert result["direct_proof_campaign_workflows"] == (
+                [scanner_campaigns[0].workflow] if requires_direct_proof else []
+            )
+            assert result["stale_only_campaign_workflows"] == (
+                [] if requires_direct_proof else [scanner_campaigns[0].workflow]
+            )
 
     docs = [Change("modified", "README.md")]
     result = classify(docs, 1, policy, campaigns)

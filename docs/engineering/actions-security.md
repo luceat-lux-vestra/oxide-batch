@@ -26,6 +26,18 @@ settings at preflight; JSON syntax alone is not a security proof.
 
 `dependency-review` is the sibling dependency-diff check in the same reusable workflow. Both checks feed the single PR DAG in `.github/workflows/pr-ci.yml`. The final ruleset authority is `Direct Merge Gate`, which fails closed unless the trusted scope classification and every applicable Rust, dependency, evidence, supply-chain, and M5 conformance job completes with the expected result.
 
+A scanner-maintenance-only PR may skip the Rust product/DB DAG only when the
+trusted base classifies every change as a modification of an existing exact
+scanner configuration or manifest listed in `.github/pr-scope-policy.json`,
+there is no campaign impact, and an immutable base/head comparison confirms
+the same changed-file records. Dependency review, real Actions security,
+exact base-to-merge diff hygiene, supply-chain and evidence verification remain
+mandatory. Once a non-documentation PR is ready for review, the existing
+Actions security job checks diff hygiene; no Rust job is needed for that check. Mixed, added,
+removed, renamed, unknown, workflow, product and campaign changes retain the
+existing route. An older base or unconfirmed comparison runs full Rust CI.
+This does not establish a fast path for release or workflow changes.
+
 No separate `pull_request_target` merge authority, workflow-run polling layer, caller-run correlation protocol, or protected-workflow blob allowlist is part of the current design. Pull-request labels remain isolated in `.github/workflows/pr-labeler.yml` with job-scoped write permissions and do not participate in merge authorization.
 
 Ordinary pushes to `main` do not repeat pull-request validation. The exact final pull-request HEAD is the validation surface; scheduled/manual security and campaign workflows retain their independent responsibilities.

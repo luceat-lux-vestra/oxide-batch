@@ -24,6 +24,7 @@ jobs:
     outputs:
       classification_outcome: ${{ steps.classify.outcome }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      scanner_maintenance_only: ${{ steps.classify.outputs.scanner_maintenance_only }}
       supply_chain_impact: ${{ steps.classify.outputs.supply_chain_impact }}
       evidence_impact: ${{ steps.classify.outputs.evidence_impact }}
       direct_workflows: ${{ steps.classify.outputs.direct_workflows }}
@@ -53,6 +54,7 @@ jobs:
         run: |
           {
             echo 'docs_only=false'
+            echo 'scanner_maintenance_only=false'
             echo 'supply_chain_impact=true'
             echo 'evidence_impact=true'
             echo 'direct_workflows=[]'
@@ -95,7 +97,30 @@ jobs:
           evidence_impact="$(jq -r 'if .classification_valid == true and (.evidence_impact | type) == "boolean" then .evidence_impact else error("invalid evidence_impact") end' <<<"$classification")"
           direct_workflows="$(jq -cer 'if .classification_valid == true and (.direct_proof_campaign_workflows | type) == "array" and all(.direct_proof_campaign_workflows[]; type == "string") and ((.direct_proof_campaign_workflows | unique | length) == (.direct_proof_campaign_workflows | length)) then .direct_proof_campaign_workflows else error("invalid direct-proof campaign output") end' <<<"$classification")"
 
+          # Bootstrap from an older trusted base cannot authorize the new route.
+          scanner_maintenance_only=false
+          if jq -e '.scanner_maintenance_only == true' <<<"$classification" >/dev/null; then
+            # A mutable PR files listing alone must not authorize a new skip.
+            # Confirm the exact base/head comparison; any unavailable/truncated
+            # or inconsistent comparison conservatively retains the full Rust DAG.
+            if comparison="$(gh api -H 'Accept: application/vnd.github+json' \
+                "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}")" \
+              && jq -e --arg base "$BASE_SHA" --arg head "$HEAD_SHA" --argjson count "$expected_count" \
+                '.base_commit.sha == $base and .commits[-1].sha == $head and
+                 (.files | type == "array") and (.files | length == $count)' \
+                <<<"$comparison" >/dev/null \
+              && expected_records="$(LC_ALL=C sort "$changed_file_records")" \
+              && observed_records="$(jq -r '.files[] | [.status, .filename, (.previous_filename // "")] | @tsv' \
+                <<<"$comparison" | LC_ALL=C sort)" \
+              && [ "$expected_records" = "$observed_records" ]; then
+              scanner_maintenance_only=true
+            else
+              echo "::warning::Scanner-only scope was not confirmed by immutable comparison; running full Rust CI."
+            fi
+          fi
+
           {
+            echo "scanner_maintenance_only=$scanner_maintenance_only"
             echo "docs_only=$docs_only"
             echo "supply_chain_impact=$supply_chain_impact"
             echo "evidence_impact=$evidence_impact"
@@ -141,7 +166,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
   rust:
     needs: scope
-    if: ${{ (needs.scope.outputs.classification_outcome != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    if: ${{ (needs.scope.outputs.classification_outcome != 'success' || (needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.scanner_maintenance_only != 'true')) }}
     uses: $/.github/workflows/ci.yml
     permissions:
       actions: read # Reuse canonical exact-SHA Fast evidence in the called Rust authority.
@@ -323,6 +348,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           CLASSIFICATION_OUTCOME: ${{ needs.scope.outputs.classification_outcome }}
           DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+          SCANNER_MAINTENANCE_ONLY: ${{ needs.scope.outputs.scanner_maintenance_only }}
           EVIDENCE_IMPACT: ${{ needs.scope.outputs.evidence_impact }}
           SUPPLY_IMPACT: ${{ needs.scope.outputs.supply_chain_impact }}
           DIRECT_WORKFLOWS: ${{ needs.scope.outputs.direct_workflows }}
@@ -418,13 +444,29 @@ jobs:
           require_campaign ".github/workflows/m6-conformance.yml" "$CAMPAIGN_M6_CONFORMANCE_RESULT"
           require_campaign ".github/workflows/m5-resource-bounds.yml" "$CAMPAIGN_RESOURCE_BOUNDS_RESULT"
 
-          if [ "$DOCS_ONLY" = "true" ]; then
-            require_skipped rust "$RUST_RESULT"
-            require_skipped dependency "$DEPENDENCY_RESULT"
-          else
-            require_success rust "$RUST_RESULT"
-            require_success dependency "$DEPENDENCY_RESULT"
-          fi
+          case "$SCANNER_MAINTENANCE_ONLY" in
+            true)
+              test "$DOCS_ONLY" = "false"
+              test "$EVIDENCE_IMPACT" = "true"
+              test "$SUPPLY_IMPACT" = "true"
+              test "$DIRECT_WORKFLOWS" = "[]"
+              require_skipped rust "$RUST_RESULT"
+              require_success dependency "$DEPENDENCY_RESULT"
+              ;;
+            false)
+              if [ "$DOCS_ONLY" = "true" ]; then
+                require_skipped rust "$RUST_RESULT"
+                require_skipped dependency "$DEPENDENCY_RESULT"
+              else
+                require_success rust "$RUST_RESULT"
+                require_success dependency "$DEPENDENCY_RESULT"
+              fi
+              ;;
+            *)
+              echo "::error::Invalid scanner maintenance classification."
+              exit 1
+              ;;
+          esac
 
           if [ "$EVIDENCE_IMPACT" = "false" ]; then
             require_skipped evidence "$EVIDENCE_RESULT"
