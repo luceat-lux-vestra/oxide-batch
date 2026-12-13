@@ -69,6 +69,14 @@ Before creating a **new** v* tag, public GitHub Release, or publishing crates:
 ## Publish
 
 - [ ] Merge the reviewed release PR.
+- [ ] Before creating the tag or making any new publication, perform the
+      [live settings preflight](../governance/repository-policy.md#live-settings-preflight)
+      using authorized read-only access. Compare the applicable live main and
+      release-tag rulesets against the checked-in settings inventory, including
+      active enforcement, tag coverage, deletion/update protection, required
+      main controls and explicit empty bypass lists. Record the candidate SHA,
+      intended tag, ruleset IDs, readback time and evidence. Stop on drift or
+      missing required fields; repeat if candidate or applicable settings change.
 - [ ] Create the protected, signed `v<version>` tag from the reviewed commit.
 - [ ] Review the tag-generated draft Release, `.crate`, checksum, SBOM, and
       package attestations.

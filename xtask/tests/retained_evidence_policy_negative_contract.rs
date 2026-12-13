@@ -77,75 +77,58 @@ impl Drop for Fixture {
     }
 }
 
-fn rejected(output: &Output, expected: &str) {
+fn rejection_failure(output: &Output, expected: &str) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "broken retained-evidence policy unexpectedly passed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains(expected),
-        "rejection did not prove the intended retained-evidence drift {expected:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    if output.status.success() || !stderr.contains(expected) {
+        Some(format!(
+            "expected rejection {expected:?}; status={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        ))
+    } else {
+        None
+    }
 }
 
 #[test]
-fn rejects_canonical_verdict_authority_drift() {
+fn rejects_retained_evidence_policy_drift() {
+    // Git worktree add/remove mutate shared repository metadata. Use one
+    // isolated checkout and restore the policy between cases rather than
+    // racing four worktree lifecycles in the Rust test harness.
     let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"canonical_verdict\": \"violations\"",
-        "\"canonical_verdict\": \"producer-passed\"",
-    );
+    let relative = "docs/engineering/retained-evidence-policy.json";
+    let path = fixture.root.join(relative);
+    let original = fs::read_to_string(&path).expect("fixture policy must be readable");
 
-    rejected(
-        &fixture.run_policy_check(),
-        "canonical verdict must remain the violations collection",
-    );
-}
-
-#[test]
-fn rejects_integrity_authority_drift() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"integrity_authority\": \"cargo xtask evidence\"",
-        "\"integrity_authority\": \"cargo xtask evidence-freshness\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "retained evidence integrity authority must remain cargo xtask evidence",
-    );
-}
-
-#[test]
-fn rejects_freshness_merge_policy_drift() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"freshness_merge_policy\": \"semantic-impact\"",
-        "\"freshness_merge_policy\": \"always-required\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "retained-evidence freshness merge policy must remain semantic-impact",
-    );
-}
-
-#[test]
-fn rejects_codeql_release_security_classification_downgrade() {
-    let fixture = Fixture::new();
-    fixture.replace_once(
-        "docs/engineering/retained-evidence-policy.json",
-        "\"classification\": \"release-security\"",
-        "\"classification\": \"informational\"",
-    );
-
-    rejected(
-        &fixture.run_policy_check(),
-        "must be classified release-security",
-    );
+    let mut failures = Vec::new();
+    for (from, to, expected) in [
+        (
+            "\"canonical_verdict\": \"violations\"",
+            "\"canonical_verdict\": \"producer-passed\"",
+            "canonical verdict must remain the violations collection",
+        ),
+        (
+            "\"integrity_authority\": \"cargo xtask evidence\"",
+            "\"integrity_authority\": \"cargo xtask evidence-freshness\"",
+            "retained evidence integrity authority must remain cargo xtask evidence",
+        ),
+        (
+            "\"freshness_merge_policy\": \"semantic-impact\"",
+            "\"freshness_merge_policy\": \"always-required\"",
+            "retained-evidence freshness merge policy must remain semantic-impact",
+        ),
+        (
+            "\"classification\": \"release-security\"",
+            "\"classification\": \"informational\"",
+            "must be classified release-security",
+        ),
+    ] {
+        fixture.replace_once(relative, from, to);
+        let output = fixture.run_policy_check();
+        fs::write(&path, &original).expect("fixture policy must be restored");
+        if let Some(failure) = rejection_failure(&output, expected) {
+            failures.push(failure);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
