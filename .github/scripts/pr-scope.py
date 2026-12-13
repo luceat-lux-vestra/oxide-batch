@@ -695,13 +695,22 @@ def self_test(
             assert result["direct_proof_campaign_workflows"] == (
                 [overlapping.workflow] if direct_paths else []
             )
-        for global_policy in (
-            replace(scanner_policy, global_campaign_paths=(path,)),
-            replace(scanner_policy, global_direct_proof_paths=(path,)),
+            assert result["stale_only_campaign_workflows"] == (
+                [] if direct_paths else [overlapping.workflow]
+            )
+        for global_policy, requires_direct_proof in (
+            (replace(scanner_policy, global_campaign_paths=(path,)), False),
+            (replace(scanner_policy, global_direct_proof_paths=(path,)), True),
         ):
             result = classify(change, 1, global_policy, scanner_campaigns)
             assert result is not None and result["scanner_maintenance_only"] is False
             assert result["affected_campaign_workflows"] == [scanner_campaigns[0].workflow]
+            assert result["direct_proof_campaign_workflows"] == (
+                [scanner_campaigns[0].workflow] if requires_direct_proof else []
+            )
+            assert result["stale_only_campaign_workflows"] == (
+                [] if requires_direct_proof else [scanner_campaigns[0].workflow]
+            )
 
     docs = [Change("modified", "README.md")]
     result = classify(docs, 1, policy, campaigns)
