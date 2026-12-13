@@ -1607,7 +1607,11 @@ fn writer_unknown_after_known_retry_survives_retry_completion_failure() {
 
     assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
     assert_eq!(trace.count("writer"), 2);
-    assert_eq!(trace.count("rollback"), 1, "only the known timeout rolls back");
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
     assert_eq!(trace.count("commit"), 0);
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.skip_counts().write(), 0);
@@ -1632,7 +1636,10 @@ async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
         chunk_size(1),
         Reader::new([1], trace.clone()),
         Processor::new(trace.clone()),
-        writer.failing(9, WriterError::with_category(FailureCategory::UnknownCommit)),
+        writer.failing(
+            9,
+            WriterError::with_category(FailureCategory::UnknownCommit),
+        ),
         Arc::new(Transactions::new(trace.clone())),
         Arc::new(Completion),
     )
