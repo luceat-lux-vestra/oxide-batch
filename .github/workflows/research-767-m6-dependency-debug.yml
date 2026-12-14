@@ -1,0 +1,113 @@
+name: Research - M6 dependency debug profile screen (767)
+on:
+  push:
+    branches: ['exp/767-m6-x64-cache-screen']
+    paths: ['.github/workflows/research-767-m6-dependency-debug.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    name: PG18 shard0 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["18"]
+        variant: [baseline, dependency-debug-zero]
+    services:
+      postgres:
+        # matrix.postgres is a checked-in 15/18 allowlist. The matching official
+        # multi-arch image digests are immutable; an unsupported value resolves
+        # to a deliberately invalid digest and fails before campaign execution.
+        image: postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }} # zizmor: ignore[unpinned-images]
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oxide_batch_m6_conformance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname oxide_batch_m6_conformance"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      OXIDEBATCH_CAMPAIGN_DIR: target/m6-campaigns
+      OXIDEBATCH_CAMPAIGN_MATRIX: postgres-${{ matrix.postgres }}
+      OXIDEBATCH_POSTGRES_ADMIN_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve stable and verify original contract
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          bash .github/scripts/ensure-stable-rust.sh
+          ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
+          git status --porcelain
+          nproc
+          free -b
+      - name: Run unchanged PG18 shard0 campaign
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          test ! -e target
+          # A job-local CARGO_HOME config changes dependency debug information
+          # only. The workspace config, workspace debug level, feature flags,
+          # commands, fixture environment and checked-out tree remain unchanged.
+          if [[ "$VARIANT" == dependency-debug-zero ]]; then
+            test ! -f "$CARGO_HOME/config"
+            test ! -f "$CARGO_HOME/config.toml"
+            cat > "$CARGO_HOME/config.toml" <<'TOML'
+          [profile.dev.package."*"]
+          debug = 0
+          [profile.test.package."*"]
+          debug = 0
+          TOML
+            cat "$CARGO_HOME/config.toml"
+          fi
+          begin="$(date +%s%N)"
+          ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2
+          echo "CAMPAIGN_MS=$((($(date +%s%N)-begin)/1000000))"
+          # Check actual compiler fingerprint profile settings for representative
+          # dependency and workspace units; reject missing evidence.
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          for crate in ("serde", "oxide-batch"):
+              files = list(Path("target/debug/.fingerprint").glob(f"{crate}-*/lib-{crate.replace('-', '_')}.json"))
+              assert files, crate
+              profiles = sorted({str(json.loads(p.read_text())["profile"]) for p in files})
+              print("PROFILE_FINGERPRINT", os.environ["VARIANT"], crate, profiles)
+          PY
+          du -sb target
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          report = json.loads(Path("target/m6-campaigns/m6-conformance-shard-0.json").read_text())
+          assert report["passed"] and not report["violations"]
+          targets = report["targets"]
+          assert len(targets) == 23 and len({(t["package"],t["target"]) for t in targets}) == 23
+          assert all(t["succeeded"] and t["ignored"] == 0 and t["tests"] == len(t["results"]) > 0 and all(x == "ok" for x in t["results"].values()) for t in targets)
+          proof = sorted(targets, key=lambda t: (t["package"], t["target"]))
+          print("SHARD_PROOF", len(targets), sum(t["tests"] for t in targets), hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest())
+          PY
+          test -z "$(git status --porcelain)"
+      - name: Retain research shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: research-m6-debug-pg18-shard0-${{ matrix.variant }}
+          path: target/m6-campaigns/m6-conformance-shard-0.json
+          if-no-files-found: warn
+          retention-days: 7
