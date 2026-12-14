@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BackoffSleeper, BoxFuture, ChunkDeliveryMode, ChunkTransactionContext, ClassifierRevision,
-    FailureCategory, FaultPhase, FaultPolicy, RetryLimit, RetryOrdinal, RetryStateLimit,
-    SkipCounts, StepName,
+    BatchStatus, ExecutionVersion, FailureCategory, FaultPhase, FaultPolicy, JobExecutionId,
+    RetryLimit, RetryOrdinal, RetryStateLimit, SkipCounts, StepExecutionId, StepName,
 };
 
 /// The domain separator that keeps retry keys distinct from other digests.
@@ -703,6 +703,45 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
+/// Exact evidence for retiring one custom-leaf retry reservation.
+///
+/// A prepared record has no terminal status. A sealed record names the
+/// intended terminal status and version, which must be verified against the
+/// repository before retirement. The checkpoint key is opaque and redacted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CustomLeafRetirement {
+    /// Original reserved key, not a key derived from the new checkpoint.
+    pub key: RetryKey,
+    /// Job execution owning the step that will supersede this reservation.
+    pub job_execution_id: JobExecutionId,
+    /// Exact step attempt producing the retirement evidence.
+    pub step_execution_id: StepExecutionId,
+    /// Expected terminal optimistic version.
+    pub terminal_version: ExecutionVersion,
+    /// Key derived from the expected context persisted on this step.
+    pub checkpoint_key: RetryKey,
+    /// Intended known terminal status; absent before the terminal decision.
+    pub terminal_status: Option<BatchStatus>,
+}
+
+impl CustomLeafRetirement {
+    fn is_sealed(self) -> bool {
+        matches!(
+            self.terminal_status,
+            Some(BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped)
+        )
+    }
+
+    fn can_seal(self, next: Self) -> bool {
+        self.terminal_status.is_none()
+            && next.is_sealed()
+            && Self {
+                terminal_status: next.terminal_status,
+                ..self
+            } == next
+    }
+}
+
 /// Durable, bounded retry-reservation state for one step execution.
 ///
 /// Implementations perform a compare-and-swap: a reservation is accepted only
@@ -776,7 +815,48 @@ pub trait FaultStateStore: Send + Sync {
         Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
     }
 
-    /// Retires only the specified owner's known-complete reservation.
+    /// Reads the sole unresolved retirement intent for this owner.
+    ///
+    /// Unsupported stores must fail closed, including before completed-step
+    /// reuse. A persistent implementation must retain this evidence across
+    /// restart, not reconstruct it from an unrelated checkpoint.
+    fn pending_custom_leaf_retirement(
+        &self,
+        _scope: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<CustomLeafRetirement>, FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
+    /// Attaches evidence to an existing reservation without releasing capacity.
+    ///
+    /// Returns false when the exact key has no reservation. An identical
+    /// request is idempotent; a prepared record may only be sealed for the
+    /// same execution, version and context. No second intent for this owner.
+    fn prepare_custom_leaf_retirement(
+        &self,
+        _scope: RetryKey,
+        _proof: CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
+    /// Atomically removes the exact sealed reservation and its intent.
+    ///
+    /// The caller must independently verify the committed terminal evidence.
+    /// Absence is idempotent; a different or unsealed record must not be
+    /// removed. Never acknowledge retirement before the removal is committed.
+    fn retire_custom_leaf(
+        &self,
+        _scope: RetryKey,
+        _proof: CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
+    /// Retires only the specified owner's independently reconciled reservation.
+    ///
+    /// This explicit reconciliation operation is not the automatic runtime
+    /// retirement protocol. Its caller must establish the key's disposition.
     fn complete_custom_leaf(
         &self,
         _scope: RetryKey,
@@ -792,6 +872,13 @@ struct RetryEntry {
     resolved: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CustomLeafRetryEntry {
+    owner: RetryKey,
+    ordinal: RetryOrdinal,
+    retirement: Option<CustomLeafRetirement>,
+}
+
 /// A bounded, process-local [`FaultStateStore`].
 ///
 /// This implementation makes the reservation ordering executable without a
@@ -803,7 +890,7 @@ pub struct InMemoryFaultState {
     limit: RetryStateLimit,
     entries: Mutex<BTreeMap<RetryKey, RetryEntry>>,
     custom_leaf_total_limit: Option<RetryStateLimit>,
-    custom_leaf_entries: Mutex<BTreeMap<RetryKey, (RetryKey, RetryOrdinal)>>,
+    custom_leaf_entries: Mutex<BTreeMap<RetryKey, CustomLeafRetryEntry>>,
 }
 
 impl InMemoryFaultState {
@@ -834,7 +921,7 @@ impl InMemoryFaultState {
     fn with_custom_leaf_entries<T>(
         &self,
         body: impl FnOnce(
-            &mut BTreeMap<RetryKey, (RetryKey, RetryOrdinal)>,
+            &mut BTreeMap<RetryKey, CustomLeafRetryEntry>,
             RetryStateLimit,
         ) -> Result<T, FaultStateError>,
     ) -> Result<T, FaultStateError> {
@@ -884,8 +971,14 @@ impl FaultStateStore for InMemoryFaultState {
             if entries.contains_key(&legacy_key) {
                 return Err(FaultStateError::Unavailable);
             }
+            if entries
+                .values()
+                .any(|entry| entry.owner == scope && entry.retirement.is_some())
+            {
+                return Err(FaultStateError::Unavailable);
+            }
             match entries.get(&key) {
-                Some((owner, ordinal)) if *owner == scope => Ok(Some(*ordinal)),
+                Some(entry) if entry.owner == scope => Ok(Some(entry.ordinal)),
                 Some(_) => Err(FaultStateError::StaleReservation),
                 None => Ok(None),
             }
@@ -899,9 +992,15 @@ impl FaultStateStore for InMemoryFaultState {
         reservation: RetryReservation,
     ) -> BoxFuture<'_, Result<(), FaultStateError>> {
         let result = self.with_custom_leaf_entries(|entries, total| {
+            if entries
+                .values()
+                .any(|entry| entry.owner == scope && entry.retirement.is_some())
+            {
+                return Err(FaultStateError::Unavailable);
+            }
             let prior = entries.get(&reservation.key());
             let ordinal = match prior {
-                Some((owner, ordinal)) if *owner == scope => *ordinal,
+                Some(entry) if entry.owner == scope => entry.ordinal,
                 Some(_) => return Err(FaultStateError::StaleReservation),
                 None => RetryOrdinal::INITIAL,
             };
@@ -917,7 +1016,7 @@ impl FaultStateStore for InMemoryFaultState {
             if prior.is_none() {
                 let owned = entries
                     .values()
-                    .filter(|(owner, _)| *owner == scope)
+                    .filter(|entry| entry.owner == scope)
                     .count();
 
                 if owned >= self.limit.get() as usize {
@@ -931,7 +1030,84 @@ impl FaultStateStore for InMemoryFaultState {
                 }
             }
 
-            entries.insert(reservation.key(), (scope, reservation.ordinal()));
+            entries.insert(
+                reservation.key(),
+                CustomLeafRetryEntry {
+                    owner: scope,
+                    ordinal: reservation.ordinal(),
+                    retirement: None,
+                },
+            );
+            Ok(())
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn pending_custom_leaf_retirement(
+        &self,
+        scope: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<CustomLeafRetirement>, FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            let mut pending = entries
+                .values()
+                .filter(|entry| entry.owner == scope)
+                .filter_map(|entry| entry.retirement);
+            let first = pending.next();
+            if pending.next().is_some() {
+                return Err(FaultStateError::StaleReservation);
+            }
+            Ok(first)
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn prepare_custom_leaf_retirement(
+        &self,
+        scope: RetryKey,
+        proof: CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            if proof.terminal_status.is_some() && !proof.is_sealed() {
+                return Err(FaultStateError::StaleReservation);
+            }
+            if entries.iter().any(|(key, entry)| {
+                *key != proof.key && entry.owner == scope && entry.retirement.is_some()
+            }) {
+                return Err(FaultStateError::StaleReservation);
+            }
+            let Some(entry) = entries.get_mut(&proof.key) else {
+                return Ok(false);
+            };
+            if entry.owner != scope {
+                return Err(FaultStateError::StaleReservation);
+            }
+            if let Some(prior) = entry.retirement
+                && prior != proof
+                && !prior.can_seal(proof)
+            {
+                return Err(FaultStateError::StaleReservation);
+            }
+            entry.retirement = Some(proof);
+            Ok(true)
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn retire_custom_leaf(
+        &self,
+        scope: RetryKey,
+        proof: CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            if !proof.is_sealed() {
+                return Err(FaultStateError::StaleReservation);
+            }
+            if let Some(entry) = entries.get(&proof.key)
+                && (entry.owner != scope || entry.retirement != Some(proof))
+            {
+                return Err(FaultStateError::StaleReservation);
+            }
+            entries.remove(&proof.key);
             Ok(())
         });
         Box::pin(std::future::ready(result))
@@ -943,7 +1119,7 @@ impl FaultStateStore for InMemoryFaultState {
         key: RetryKey,
     ) -> BoxFuture<'_, Result<(), FaultStateError>> {
         let result = self.with_custom_leaf_entries(|entries, _| {
-            if entries.get(&key).is_some_and(|(owner, _)| *owner != scope) {
+            if entries.get(&key).is_some_and(|entry| entry.owner != scope) {
                 return Err(FaultStateError::StaleReservation);
             }
             entries.remove(&key);

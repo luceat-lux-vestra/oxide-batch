@@ -1101,6 +1101,35 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         self.inner.reserve_custom_leaf(scope, reservation)
     }
 
+    fn pending_custom_leaf_retirement(
+        &self,
+        scope: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::CustomLeafRetirement>, oxide_batch::FaultStateError>>
+    {
+        self.inner.pending_custom_leaf_retirement(scope)
+    }
+
+    fn prepare_custom_leaf_retirement(
+        &self,
+        scope: oxide_batch::RetryKey,
+        proof: oxide_batch::CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<bool, oxide_batch::FaultStateError>> {
+        self.inner.prepare_custom_leaf_retirement(scope, proof)
+    }
+
+    fn retire_custom_leaf(
+        &self,
+        scope: oxide_batch::RetryKey,
+        proof: oxide_batch::CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        Box::pin(async move {
+            if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(oxide_batch::FaultStateError::Unavailable);
+            }
+            self.inner.retire_custom_leaf(scope, proof).await
+        })
+    }
+
     fn complete_custom_leaf(
         &self,
         scope: oxide_batch::RetryKey,
