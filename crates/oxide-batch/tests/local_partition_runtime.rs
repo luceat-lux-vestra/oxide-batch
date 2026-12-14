@@ -467,6 +467,22 @@ async fn partition_worker_retry_obeys_stable_partition_start_limit() -> Result<(
         }) if node.as_str().starts_with("__ob_partition_worker_") && *exhausted == limit
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let parent = second.step_executions().last().ok_or("missing parent")?;
+    assert_eq!(
+        parent
+            .metadata()
+            .failure()
+            .map(oxide_batch::FailureSummary::category),
+        Some(oxide_batch::FailureCategory::IllegalTransition)
+    );
+    assert_eq!(
+        second
+            .job_execution()
+            .metadata()
+            .failure()
+            .map(oxide_batch::FailureSummary::category),
+        Some(oxide_batch::FailureCategory::IllegalTransition)
+    );
     Ok(())
 }
 

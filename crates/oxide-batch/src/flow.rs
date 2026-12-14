@@ -3000,6 +3000,9 @@ impl<'a> FlowLauncher<'a> {
                                     listener_failures,
                                 ));
                             }
+                            if let Some(failure) = run.parent.metadata().failure() {
+                                source_failure_category = failure.category();
+                            }
                             let state = self.latest_step(instance_id, &node_id).await?.ok_or(
                                 FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
                             )?;
