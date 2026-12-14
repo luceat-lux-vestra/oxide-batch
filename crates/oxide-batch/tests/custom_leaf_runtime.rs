@@ -942,12 +942,12 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
     let (name, id, plan) = node("custom-leaf-legacy-admission", None, Some(policy.clone()))?;
     // Reproduce the exact legacy key format with no prior checkpoint. The
     // explicit fixture owner is not an inferred owner of legacy production data.
-    let step = StepName::new("custom-step")?;
+    let step_name = StepName::new("custom-step")?;
     let mut hash = Sha256::new();
     hash.update(b"oxide-batch/retry-key/1");
     hash.update(plan.fingerprint());
-    hash.update((step.as_str().len() as u64).to_be_bytes());
-    hash.update(step.as_str().as_bytes());
+    hash.update((step_name.as_str().len() as u64).to_be_bytes());
+    hash.update(step_name.as_str().as_bytes());
     hash.update(FaultPhase::Process.as_str().as_bytes());
     hash.update([0]);
     hash.update([0_u8; 32]);
@@ -1006,8 +1006,8 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         first.job_execution().metadata().status(),
         BatchStatus::Failed
     );
-    assert!(first.step_executions().is_empty());
-    assert!(first.decisions().is_empty());
+    assert_eq!(first.step_executions(), []);
+    assert_eq!(first.decisions(), []);
     assert_eq!(handler.0.load(Ordering::SeqCst), 0);
     assert_eq!(store.unresolved().await?, 1);
     let mut unit = repository.begin().await?;
@@ -1025,7 +1025,7 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         second.job_execution().metadata().status(),
         BatchStatus::Failed
     );
-    assert!(second.step_executions().is_empty());
+    assert_eq!(second.step_executions(), []);
     assert_eq!(handler.0.load(Ordering::SeqCst), 0);
     assert_eq!(store.unresolved().await?, 1);
 
