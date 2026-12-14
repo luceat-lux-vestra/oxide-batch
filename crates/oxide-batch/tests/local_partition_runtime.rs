@@ -1046,7 +1046,10 @@ async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Erro
             FlowRuntimeError::UnresolvedPartitionOutcome { .. }
         ));
     }
-    assert_eq!(sink.parent_events.load(Ordering::SeqCst), usize::from(!reject));
+    assert_eq!(
+        sink.parent_events.load(Ordering::SeqCst),
+        usize::from(!reject)
+    );
 
     let key = oxide_batch::JobInstanceKey::new(name, &parameters);
     let mut unit = repository.begin().await?;
@@ -1137,7 +1140,10 @@ async fn terminal_commit_fixtures_cover_partition_aggregation() -> Result<(), Bo
         }
         let key = oxide_batch::JobInstanceKey::new(name, &parameters);
         let mut unit = repository.begin().await?;
-        let instance = unit.find_job_instance(&key).await?.ok_or("instance missing")?;
+        let instance = unit
+            .find_job_instance(&key)
+            .await?
+            .ok_or("instance missing")?;
         let parent = unit
             .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
             .await?

@@ -1069,7 +1069,10 @@ fn exercise_stop_during_backoff(fail: bool) {
     let report = block_on(step.execute(&correlation(), &stop));
 
     if fail {
-        assert_eq!(report.original_outcome(), Some(ChunkExecutionOutcome::Stopped));
+        assert_eq!(
+            report.original_outcome(),
+            Some(ChunkExecutionOutcome::Stopped)
+        );
         assert_eq!(report.item_listener_failures().len(), 1);
         assert!(matches!(report.outcome(), ChunkExecutionOutcome::Failed(_)));
     } else {

@@ -1808,13 +1808,9 @@ where
 
         match result {
             AttemptResult::Committed { counts, receipt } => {
-                let retry_failure = close_pending_retry(
-                    components,
-                    retry_context,
-                    &mut buffer.retry,
-                    &mut state,
-                )
-                .await;
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 let Ok(next_counts) = state.committed_counts.checked_add(counts) else {
                     return finish_failed_attempt(
                         listeners,
@@ -1937,18 +1933,16 @@ where
                         &mut state,
                     )
                     .await;
-                    report.item_listener_failures.append(&mut state.item_listener_failures);
+                    report
+                        .item_listener_failures
+                        .append(&mut state.item_listener_failures);
                     return *report;
                 }
             }
             AttemptResult::RolledBack(ChunkExecutionOutcome::Completed) => {
-                let retry_failure = close_pending_retry(
-                    components,
-                    retry_context,
-                    &mut buffer.retry,
-                    &mut state,
-                )
-                .await;
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 // The final chunk read nothing, so its unused transaction rolls
                 // back without counting as a rolled-back attempt.
                 emit(ChunkRuntimeEvent::RolledBack(sequence));
@@ -1979,13 +1973,9 @@ where
                 return state.report(ChunkExecutionOutcome::Completed, None);
             }
             AttemptResult::RolledBack(outcome) => {
-                let retry_failure = close_pending_retry(
-                    components,
-                    retry_context,
-                    &mut buffer.retry,
-                    &mut state,
-                )
-                .await;
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 state.rollback_count = state.rollback_count.saturating_add(1);
                 state.terminal_rollback = true;
                 state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
@@ -2002,9 +1992,8 @@ where
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
-                let superseding_failure = retry_failure.filter(|_| {
-                    outcome == ChunkExecutionOutcome::Stopped
-                });
+                let superseding_failure =
+                    retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped);
                 let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,
@@ -2020,13 +2009,9 @@ where
                 return report;
             }
             AttemptResult::RollbackFailed(original) => {
-                let _ = close_pending_retry(
-                    components,
-                    retry_context,
-                    &mut buffer.retry,
-                    &mut state,
-                )
-                .await;
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 // Rollback failure must never suppress a policy lifecycle
                 // this attempt already began: the transaction's fate is no
                 // longer knowable, so `end_chunk` observes `Unknown` rather
@@ -2047,13 +2032,9 @@ where
                 );
             }
             AttemptResult::Unknown => {
-                let _ = close_pending_retry(
-                    components,
-                    retry_context,
-                    &mut buffer.retry,
-                    &mut state,
-                )
-                .await;
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 emit(ChunkRuntimeEvent::Unknown(sequence));
                 return finish_failed_attempt(
                     listeners,

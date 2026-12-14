@@ -1577,7 +1577,10 @@ async fn ordinary_terminal_failure_uses_reserved_job_id_with_untaken_fault_leaf(
         ))
     };
     let plan = FlowGraph::new(prepare.clone())
-        .with_node(FlowNode::custom_leaf(make_node(prepare.clone(), "prepare-step")?))
+        .with_node(FlowNode::custom_leaf(make_node(
+            prepare.clone(),
+            "prepare-step",
+        )?))
         .with_node(FlowNode::custom_leaf(
             make_node(leaf.clone(), "custom-step")?.with_fault_policy(policy.clone()),
         ))

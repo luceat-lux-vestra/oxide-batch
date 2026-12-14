@@ -1087,8 +1087,7 @@ fn nested_job_existing_link_rejects_parameter_drift_without_duplicate_child()
 }
 
 #[test]
-fn terminal_step_commit_fixtures_cover_recovery_and_abandonment()
--> Result<(), Box<dyn Error>> {
+fn terminal_step_commit_fixtures_cover_recovery_and_abandonment() -> Result<(), Box<dyn Error>> {
     for recovery in [false, true] {
         let (repository, clock) = repository(time(100))?;
         let mut unit = block_on(repository.begin())?;
@@ -1150,8 +1149,7 @@ fn terminal_step_commit_fixtures_cover_recovery_and_abandonment()
                 })
             );
             let mut inspect = block_on(repository.begin())?;
-            let actual = block_on(inspect.get_step_execution(step.id()))?
-                .ok_or("missing step")?;
+            let actual = block_on(inspect.get_step_execution(step.id()))?.ok_or("missing step")?;
             if reject {
                 assert_eq!(actual, step);
             } else {
