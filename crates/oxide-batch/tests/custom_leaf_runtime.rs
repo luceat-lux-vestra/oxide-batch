@@ -1682,8 +1682,7 @@ impl oxide_batch::Tasklet for CompleteSplitTasklet {
 }
 
 #[tokio::test]
-async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<(), Box<dyn Error>>
-{
+async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<(), Box<dyn Error>> {
     use oxide_batch::{
         ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch,
         SplitBudget, SplitNode, StepComponents, StepNode, TaskletStep, TaskletStepFactory,
@@ -1724,8 +1723,13 @@ async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<()
             custom(leaf.clone(), "custom-step")?.with_fault_policy(policy.clone()),
         ))
         .with_node(FlowNode::split(
-            SplitNode::new(split.clone(), branches, join.clone(), SplitBudget::new(1, 2)?)
-                .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+            SplitNode::new(
+                split.clone(),
+                branches,
+                join.clone(),
+                SplitBudget::new(1, 2)?,
+            )
+            .with_failure_policy(LocalFailurePolicy::DrainSiblings),
         ))
         .with_node(FlowNode::join(JoinNode::new(join.clone())))
         .with_transition(FlowTransition::new(
