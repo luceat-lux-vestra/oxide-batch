@@ -57,8 +57,9 @@ enforcement under the pull-request contract above. Do not require an
 administrator-only settings inventory or a human-run readback solely because
 a PR, commit, or workflow file changed.
 
-Verify the affected administrator-only controls at initial adoption, when
-changing a setting or materially changing the trust boundary it protects,
+Verify every affected control using its appropriate evidence method, whether
+publicly readable or administrator-only, at initial adoption, when changing
+a setting or materially changing the trust boundary it protects,
 on concrete relevant drift or incident/recovery evidence, or when an explicit
 release or external obligation requires it. Changes to required contexts,
 bypass rights, privileged events or tokens, untrusted-code access, or
@@ -67,10 +68,11 @@ A source-only change inside an existing trusted workflow with those
 boundaries unchanged is not by itself a trigger. Scope the readback to the
 affected controls, not the entire inventory.
 
-Use authorized targeted read-only access when required, and record the
-relevant candidate, ruleset IDs, readback time, observed values and evidence
-briefly in the owning work item. Missing or inaccessible fields remain unverified, never
-PASS. Unrelated unreadable administrator fields do not block ordinary merges;
+Use authorized targeted read-only access; require administrator readback only
+when ordinary authorized access cannot verify an affected required control.
+Record the relevant candidate, ruleset IDs where applicable, readback time,
+observed values and evidence briefly in the owning work item. Missing or
+inaccessible fields remain unverified, never PASS. Unrelated unreadable administrator fields do not block ordinary merges;
 material known relevant drift or an unverified triggered required control
 blocks the affected operation. Do not bypass native enforcement or weaken
 actual security, product, supply-chain or release obligations.
@@ -85,7 +87,7 @@ Arbitrary out-of-band settings drift may not be detected immediately.
 
 This local policy adopts the scoped verification contract from
 [EG #59](https://github.com/luceat-lux-vestra/engineering-governance/issues/59);
-the [central revision](https://github.com/luceat-lux-vestra/engineering-governance/blob/08f34d7c414bb47e780b6793d61b1b65e4f47a2d/docs/engineering/ci-policy.md)
+the [central revision](https://github.com/luceat-lux-vestra/engineering-governance/blob/e9adde756f4eb183e14f8c5b89e5f7b7fad1ce3e/docs/engineering/ci-policy.md)
 is decision provenance, not a runtime dependency.
 
 The initial repository commit is the sole bootstrap exception because the
