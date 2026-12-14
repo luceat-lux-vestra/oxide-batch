@@ -1,0 +1,276 @@
+name: Research - M6 native grouped execution (767)
+on:
+  push:
+    branches: ['exp/767-m6-x64-cache-screen']
+    paths: ['.github/workflows/research-767-m6-grouped-execution.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    name: PG18 shard0 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["18"]
+        variant: [baseline, grouped-execution]
+    services:
+      postgres:
+        # matrix.postgres is a checked-in 15/18 allowlist. The matching official
+        # multi-arch image digests are immutable; an unsupported value resolves
+        # to a deliberately invalid digest and fails before campaign execution.
+        image: postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }} # zizmor: ignore[unpinned-images]
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oxide_batch_m6_conformance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname oxide_batch_m6_conformance"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      OXIDEBATCH_CAMPAIGN_DIR: target/m6-campaigns
+      OXIDEBATCH_CAMPAIGN_MATRIX: postgres-${{ matrix.postgres }}
+      OXIDEBATCH_POSTGRES_ADMIN_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve stable and verify original contract
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          bash .github/scripts/ensure-stable-rust.sh
+          ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
+          git status --porcelain
+          nproc
+          free -b
+      - name: Validate runner and compare exact target execution
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          test ! -e target
+          test "$(rustc -Vv | sed -n 's/^commit-hash: //p')" = 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+          test "$(rustc -Vv | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
+          export M6_RESEARCH_DIR="$RUNNER_TEMP/m6-grouped-execution"
+          mkdir -p "$M6_RESEARCH_DIR"
+          cat > "$M6_RESEARCH_DIR/runner" <<'PY'
+          #!/usr/bin/env python3
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+
+          assert len(sys.argv) == 4 and sys.argv[2:] == ["--test-threads", "1"], sys.argv
+          executable = str(Path(sys.argv[1]).resolve(strict=True))
+          folder = Path(os.environ["M6_RESEARCH_INVOCATION"])
+          records = folder / "runner.jsonl"
+          assert not os.environ.get("M6_RESEARCH_ACTIVE"), "recursive instrumentation"
+          # Cargo supplies the real test environment. Do not allow our runner
+          # setting to leak to any nested Cargo calls made by tests.
+          child_env = {k: v for k, v in os.environ.items()
+                       if not k.startswith("M6_RESEARCH_")
+                       and k != "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"}
+          begin = time.monotonic_ns()
+          result = subprocess.run([executable, *sys.argv[2:]], env=child_env, stdout=subprocess.PIPE)
+          end = time.monotonic_ns()
+          stdout_path = folder / f"{begin}.stdout"
+          stdout_path.write_bytes(result.stdout)
+          record = {"exe": executable, "args": sys.argv[2:], "cwd": os.getcwd(),
+                    "manifest_dir": os.environ.get("CARGO_MANIFEST_DIR"),
+                    "package_name": os.environ.get("CARGO_PKG_NAME"),
+                    "start_ns": begin, "end_ns": end, "status": result.returncode,
+                    "stdout": stdout_path.name}
+          with records.open("a", encoding="utf-8") as stream:
+              stream.write(json.dumps(record) + "\n")
+          # Keep actual libtest output in logs; Cargo JSON stays on stdout.
+          sys.stderr.buffer.write(result.stdout)
+          sys.stderr.buffer.flush()
+          sys.exit(result.returncode if result.returncode >= 0 else 128-result.returncode)
+          PY
+          chmod +x "$M6_RESEARCH_DIR/runner"
+          cat > "$M6_RESEARCH_DIR/experiment.py" <<'PY'
+          import hashlib, json, os, re, subprocess, time
+          from pathlib import Path
+
+          root = Path.cwd()
+          research = Path(os.environ["M6_RESEARCH_DIR"])
+          variant = os.environ["VARIANT"]
+          runner_key = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+          assert runner_key not in os.environ and "RUSTC_WRAPPER" not in os.environ
+          assert variant in ("baseline", "grouped-execution")
+          expected_digest = "cde25123645050541049235813be8a273062b77969c5cf0bd3289b2887cc7a3c"
+
+          def package_ids(workspace):
+              raw = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=workspace)
+              return {p["name"]: (p["id"], str(Path(p["manifest_path"]).parent.resolve()))
+                      for p in json.loads(raw)["packages"]}
+
+          def outcomes(output):
+              # Mirror the original suite::Attribution pending-name semantics,
+              # including a child process that leaves an unfinished prefix.
+              results, pending = {}, None
+              for line in output.splitlines():
+                  if line.startswith("test ") and " ... " in line:
+                      name, tail = line[5:].rsplit(" ... ", 1)
+                      if " " in name:
+                          continue
+                      words = tail.split()
+                      if not words:
+                          pending = name
+                          continue
+                      status = words[0].rstrip(",.")
+                      if status in ("ok", "FAILED", "ignored"):
+                          if pending == name:
+                              pending = None
+                          results[name] = status.lower()
+                  elif line.strip().rstrip(",.") in ("ok", "FAILED", "ignored") and pending is not None:
+                      results[pending] = line.strip().rstrip(",.").lower()
+                      pending = None
+              return results
+
+          def invoke(workspace, ids, package, names, label, fixture=False):
+              folder = research / label
+              folder.mkdir()
+              args = ["cargo", "test", "--package", package, "--all-features",
+                      "--no-fail-fast", "--message-format=json"]
+              for name in names:
+                  args.extend(["--lib"] if name == "__lib" else ["--test", name])
+              args.extend(["--", "--test-threads", "1"])
+              env = os.environ.copy()
+              env[runner_key] = str(research / "runner")
+              env["M6_RESEARCH_INVOCATION"] = str(folder)
+              if fixture:
+                  env["CARGO_TARGET_DIR"] = str(research / "fixture-target")
+              begin = time.monotonic()
+              result = subprocess.run(args, cwd=workspace, env=env, stdout=subprocess.PIPE)
+              elapsed = round((time.monotonic()-begin)*1000)
+              (folder / "cargo.jsonl").write_bytes(result.stdout)
+              (folder / "exit.json").write_text(json.dumps({"status":result.returncode,"elapsed_ms":elapsed,"args":args}))
+              artifacts, units, selected = {}, [], set()
+              pid, manifest_dir = ids[package]
+              for line in result.stdout.decode("utf-8").splitlines():
+                  if not line.startswith("{"):
+                      raise RuntimeError(f"unexpected Cargo JSON stream line: {line!r}")
+                  obj = json.loads(line)
+                  if obj.get("reason") == "compiler-message":
+                      print(obj["message"].get("rendered") or obj["message"]["message"], flush=True)
+                  if obj.get("reason") != "compiler-artifact":
+                      continue
+                  units.append({"package":obj["package_id"],"target":obj["target"]["name"],
+                                "kind":obj["target"]["kind"],"features":obj["features"],
+                                "profile":obj["profile"],"fresh":obj["fresh"]})
+                  if obj["package_id"] != pid or not obj.get("executable") or not obj["profile"]["test"]:
+                      continue
+                  kind = obj["target"]["kind"]
+                  name = "__lib" if "lib" in kind else obj["target"]["name"]
+                  if name not in names or (name != "__lib" and "test" not in kind):
+                      raise RuntimeError(f"unexpected test artifact {obj['target']}")
+                  exe = str(Path(obj["executable"]).resolve(strict=True))
+                  assert name not in selected and exe not in artifacts, (name, exe)
+                  selected.add(name)
+                  artifacts[exe] = name
+              assert selected == set(names), (selected, names)
+              records = [json.loads(line) for line in (folder/"runner.jsonl").read_text().splitlines()]
+              actual = [artifacts[rec["exe"]] for rec in records]
+              assert actual == names, ("execution order or coverage mismatch", actual, names)
+              assert all(a["end_ns"] <= b["start_ns"] for a,b in zip(records, records[1:])), "overlapping targets"
+              reports = []
+              for name, rec in zip(actual, records):
+                  assert rec["args"] == ["--test-threads", "1"], rec
+                  assert Path(rec["cwd"]).resolve() == Path(manifest_dir), rec
+                  output = (folder/rec["stdout"]).read_text()
+                  parsed = outcomes(output)
+                  assert parsed, (package, name)
+                  summaries = re.findall(r"(?m)^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out", output)
+                  assert summaries, (package,name)
+                  # The outer libtest summary is last, after any child harness.
+                  passed, failed, ignored, measured, filtered = map(int,summaries[-1])
+                  assert measured == filtered == 0, (package,name,summaries[-1])
+                  assert passed + failed + ignored == len(parsed), (package,name,summaries[-1],len(parsed))
+                  assert passed == list(parsed.values()).count("ok")
+                  assert failed == list(parsed.values()).count("failed")
+                  assert ignored == list(parsed.values()).count("ignored")
+                  reports.append({"package":package,"target":name,
+                                  "selector":["--lib"] if name=="__lib" else ["--test",name],
+                                  "succeeded":rec["status"]==0,"tests":len(parsed),
+                                  "ignored":ignored,"results":parsed})
+              assert (result.returncode == 0) == all(x["succeeded"] for x in reports), label
+              print("NATIVE_GROUP", label, "targets", actual, "status", result.returncode,
+                    "elapsed_ms", elapsed, "compiler_artifacts", len(units),
+                    "nonfresh", sum(not u["fresh"] for u in units), flush=True)
+              (folder/"units.json").write_text(json.dumps(units,sort_keys=True))
+              return reports
+
+          # Actual native Cargo control: same-name tests in different targets,
+          # intentional failure in first, continuation into the next target.
+          fixture = research / "fixture"
+          (fixture/"tests").mkdir(parents=True)
+          (fixture/"Cargo.toml").write_text('[package]\nname="runner-control"\nversion="0.0.0"\nedition="2024"\n')
+          (fixture/"tests/a_fail.rs").write_text('#[test] fn same_name(){panic!("intentional research failure");}\n')
+          (fixture/"tests/z_pass.rs").write_text('#[test] fn same_name(){assert!(true);}\n')
+          ids = package_ids(fixture)
+          control = invoke(fixture, ids, "runner-control", ["a_fail","z_pass"], "control", fixture=True)
+          assert control[0]["results"] == {"same_name":"failed"} and not control[0]["succeeded"]
+          assert control[1]["results"] == {"same_name":"ok"} and control[1]["succeeded"]
+          print("RUNNER_FAILURE_CONTINUATION_PROOF=PASS", flush=True)
+          assert not (root/"target").exists()
+
+          source = (root/"xtask/src/m6_conformance.rs").read_text()
+          block = source.split("const TARGETS: &[(&str, &str)] = &[",1)[1].split("];",1)[0]
+          targets = re.findall(r'\("([^"]+)", "([^"]+)"\)', block)
+          assert len(targets) == len(set(targets)) == 45
+          expected = targets[::2]
+          assert len(expected)==23
+          groups = []
+          for package,name in expected:
+              if (variant == "grouped-execution" and name != "__lib" and groups
+                  and groups[-1][0] == package and groups[-1][1] != ["__lib"]):
+                  groups[-1][1].append(name)
+              else:
+                  groups.append((package,[name]))
+          # Both arms use the same real Cargo runner and the same JSON
+          # instrumentation. This measures execution core, not xtask startup.
+          ids = package_ids(root)
+          env = os.environ
+          env["OXIDEBATCH_M6_CONFORMANCE_SHARD_INDEX"] = "0"
+          env["OXIDEBATCH_M6_CONFORMANCE_SHARD_COUNT"] = "2"
+          env.pop("OXIDEBATCH_M6_CONFORMANCE_MERGE_DIR",None)
+          begin = time.monotonic()
+          reports = []
+          for index,(package,names) in enumerate(groups):
+              reports.extend(invoke(root,ids,package,names,f"group-{index:02d}"))
+          elapsed = round((time.monotonic()-begin)*1000)
+          assert [(r["package"],r["target"]) for r in reports] == expected
+          assert all(r["succeeded"] and r["ignored"]==0 and all(v=="ok" for v in r["results"].values()) for r in reports)
+          digest=hashlib.sha256(json.dumps(sorted(reports,key=lambda t:(t["package"],t["target"])),sort_keys=True).encode()).hexdigest()
+          total=sum(r["tests"] for r in reports)
+          (research/"research-report.json").write_text(json.dumps({"variant":variant,"groups":groups,"elapsed_ms":elapsed,"targets":reports,"digest":digest},indent=2))
+          print("GROUPED_EXECUTION_MS",elapsed,"CARGO_TEST_CALLS",len(groups),flush=True)
+          print("SHARD_PROOF",len(reports),total,digest,flush=True)
+          assert total==300 and digest==expected_digest, "original campaign outcome mismatch"
+          PY
+          python3 "$M6_RESEARCH_DIR/experiment.py"
+          du -sb target
+          test -z "$(git status --porcelain)"
+      - name: Retain native runner research evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: research-m6-grouped-execution-pg18-shard0-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/m6-grouped-execution/control
+            ${{ runner.temp }}/m6-grouped-execution/group-*
+            ${{ runner.temp }}/m6-grouped-execution/research-report.json
+          if-no-files-found: error
+          retention-days: 7
