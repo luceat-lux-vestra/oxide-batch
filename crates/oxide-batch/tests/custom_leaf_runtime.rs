@@ -1237,7 +1237,7 @@ impl oxide_batch::IdGenerator for LimitedFailureIds<'_> {
 
     fn next_failure_id(&self) -> Result<oxide_batch::FailureId, oxide_batch::IdGenerationError> {
         self.remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 count.checked_sub(1)
             })
             .map_err(|_| oxide_batch::IdGenerationError::Exhausted {
