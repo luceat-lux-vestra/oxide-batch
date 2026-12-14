@@ -1,0 +1,166 @@
+name: Research - M6 existing x64 cache cross-major qualification (767)
+on:
+  push:
+    branches: ['exp/767-m6-x64-cache-screen']
+    paths: ['.github/workflows/research-767-m6-x64-cache-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    name: PG${{ matrix.postgres }} shard1 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "18"]
+        variant: [baseline, restored]
+    services:
+      postgres:
+        # matrix.postgres is a checked-in 15/18 allowlist. The matching official
+        # multi-arch image digests are immutable; an unsupported value resolves
+        # to a deliberately invalid digest and fails before campaign execution.
+        image: postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }} # zizmor: ignore[unpinned-images]
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oxide_batch_m6_conformance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname oxide_batch_m6_conformance"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      OXIDEBATCH_CAMPAIGN_DIR: target/m6-campaigns
+      OXIDEBATCH_CAMPAIGN_MATRIX: postgres-${{ matrix.postgres }}
+      OXIDEBATCH_POSTGRES_ADMIN_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve stable and verify original contract
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          bash .github/scripts/ensure-stable-rust.sh
+          test "$(rustc -Vv | sed -n 's/^commit-hash: //p')" = 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+          ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
+          git status --porcelain
+          nproc
+          free -b
+      - name: Resolve existing protected-main cache identity
+        if: matrix.variant == 'restored'
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain_hash="$(bash .github/scripts/rust-cache-identity.sh)"
+          lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --field version)"
+          [[ "$toolchain_hash" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$lock_hash" =~ ^[0-9a-f]{64}$ ]]
+          family="oxide-fast-sccache-linux-x64-sccache-$version-$toolchain_hash"
+          lock_prefix="$family-$lock_hash-"
+          key="$lock_prefix$(git rev-parse HEAD)"
+          printf 'family=%s\nlock_prefix=%s\nkey=%s\n' "$family" "$lock_prefix" "$key" >> "$GITHUB_OUTPUT"
+          echo "REQUESTED=$key"
+      - name: Restore existing protected-main x64 cache only
+        if: matrix.variant == 'restored'
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/oxide-fast-sccache
+          key: ${{ steps.identity.outputs.key }}
+          restore-keys: |
+            ${{ steps.identity.outputs.lock_prefix }}
+            ${{ steps.identity.outputs.family }}-
+      - name: Verify cache match and install pinned compiler wrapper
+        if: matrix.variant == 'restored'
+        shell: bash
+        env:
+          MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+          FAMILY: ${{ steps.identity.outputs.family }}
+        run: |
+          set -euo pipefail
+          echo "MATCHED=$MATCHED"
+          [[ "$MATCHED" == "$FAMILY-"* ]] || { echo 'CACHE_SCREEN=NO_COMPATIBLE_CACHE'; exit 1; }
+          test "$MATCHED" = oxide-fast-sccache-linux-x64-sccache-0.20.1-a448a7ab3f3321a1b1c110151e5ca76cf7d22a1ce5e049e5f0eca3bd549e167e-b3513d94b0f48749fb7b1e4714422cdabf174c7c9f7780805d97fe9e36cb120b-60c01b14a0b09f7d89e7f34f8188c2c5aa31a47a
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --field version)"
+          triple=x86_64-unknown-linux-musl
+          url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --artifact "$triple" --field url)"
+          digest="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --artifact "$triple" --field sha256)"
+          archive="$RUNNER_TEMP/sccache.tar.gz"
+          dir="$RUNNER_TEMP/sccache-install"
+          curl --fail --location --retry 3 "$url" --output "$archive"
+          echo "$digest  $archive" | sha256sum --check --strict
+          mkdir "$dir"
+          tar -xzf "$archive" -C "$dir" --strip-components=1
+          test "$("$dir/sccache" --version)" = "sccache $version"
+          echo "$dir" >> "$GITHUB_PATH"
+          {
+            echo "SCCACHE_DIR=$RUNNER_TEMP/oxide-fast-sccache"
+            echo "SCCACHE_CACHE_SIZE=768M"
+            echo "SCCACHE_LOCAL_RW_MODE=READ_ONLY"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=never"
+          } >> "$GITHUB_ENV"
+          du -sb "$RUNNER_TEMP/oxide-fast-sccache"
+      - name: Run unchanged PostgreSQL shard1 campaign
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          test ! -e target
+          if [[ "$VARIANT" == restored ]]; then
+            sccache --show-stats --stats-format=json > "$RUNNER_TEMP/cache-initial.json"
+            python3 - "$RUNNER_TEMP/cache-initial.json" "$SCCACHE_DIR" <<'PY'
+          import json, sys
+          assert json.load(open(sys.argv[1]))["cache_location"] == f'Local disk: "{sys.argv[2]}"'
+          PY
+            sccache --zero-stats
+          fi
+          begin="$(date +%s%N)"
+          ./tests/fixtures/m6-conformance/run-ci-campaign.sh 1 2
+          echo "CAMPAIGN_MS=$((($(date +%s%N)-begin)/1000000))"
+          if [[ "$VARIANT" == restored ]]; then
+            sccache --show-stats --stats-format=json | tee "$RUNNER_TEMP/cache-final.json"
+            python3 - "$RUNNER_TEMP/cache-final.json" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))["stats"]
+          assert s.get("cache_read_errors", 0) == 0 and s.get("cache_writes", 0) == 0, s
+          print("RUST_HITS", s.get("cache_hits", {}).get("counts", {}).get("Rust", 0))
+          print("RUST_MISSES", s.get("cache_misses", {}).get("counts", {}).get("Rust", 0))
+          print("READ_ONLY_WRITE_ERRORS", s.get("cache_write_errors", 0))
+          PY
+          fi
+          du -sb target
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          report = json.loads(Path("target/m6-campaigns/m6-conformance-shard-1.json").read_text())
+          assert report["passed"] and not report["violations"]
+          targets = report["targets"]
+          assert len(targets) == 22 and len({(t["package"],t["target"]) for t in targets}) == 22
+          assert all(t["succeeded"] and t["ignored"] == 0 and t["tests"] == len(t["results"]) > 0 and all(x == "ok" for x in t["results"].values()) for t in targets)
+          proof = sorted(targets, key=lambda t: (t["package"], t["target"]))
+          print("SHARD_PROOF", len(targets), sum(t["tests"] for t in targets), hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest())
+          PY
+          test -z "$(git status --porcelain)"
+      - name: Retain research shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: research-m6-pg${{ matrix.postgres }}-shard1-${{ matrix.variant }}
+          path: target/m6-campaigns/m6-conformance-shard-1.json
+          if-no-files-found: warn
+          retention-days: 7
