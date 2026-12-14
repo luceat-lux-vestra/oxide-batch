@@ -1182,31 +1182,78 @@ impl CustomLeafHandler for RetryThenCheckpointLeaf {
 #[tokio::test]
 async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery()
 -> Result<(), Box<dyn Error>> {
-    exercise_retirement_recovery(false, false, false).await
+    exercise_retirement_recovery(RetirementFault::Removal).await
 }
 
 #[tokio::test]
 async fn custom_leaf_retirement_lost_ack_does_not_replay_handler() -> Result<(), Box<dyn Error>> {
-    exercise_retirement_recovery(true, false, false).await
+    exercise_retirement_recovery(RetirementFault::RemovalAck).await
 }
 
 #[tokio::test]
 async fn custom_leaf_retirement_terminal_commit_lost_ack_is_inspected() -> Result<(), Box<dyn Error>>
 {
-    exercise_retirement_recovery(false, false, true).await
+    exercise_retirement_recovery(RetirementFault::TerminalAck).await
 }
 
 #[tokio::test]
 async fn custom_leaf_retirement_terminal_commit_failure_retains_reservation()
 -> Result<(), Box<dyn Error>> {
-    exercise_retirement_recovery(false, true, false).await
+    exercise_retirement_recovery(RetirementFault::TerminalCommit).await
 }
 
-async fn exercise_retirement_recovery(
-    lose_ack: bool,
-    fail_terminal: bool,
-    lose_terminal_ack: bool,
-) -> Result<(), Box<dyn Error>> {
+#[derive(Clone, Copy)]
+enum RetirementFault {
+    Removal,
+    RemovalAck,
+    TerminalAck,
+    TerminalCommit,
+    DiagnosticExhaustion,
+}
+
+struct LimitedFailureIds<'a> {
+    delegate: &'a dyn oxide_batch::IdGenerator,
+    remaining: AtomicUsize,
+}
+
+impl oxide_batch::IdGenerator for LimitedFailureIds<'_> {
+    fn next_job_instance_id(
+        &self,
+    ) -> Result<oxide_batch::JobInstanceId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_instance_id()
+    }
+
+    fn next_job_execution_id(
+        &self,
+    ) -> Result<oxide_batch::JobExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_execution_id()
+    }
+
+    fn next_step_execution_id(
+        &self,
+    ) -> Result<oxide_batch::StepExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_step_execution_id()
+    }
+
+    fn next_failure_id(&self) -> Result<oxide_batch::FailureId, oxide_batch::IdGenerationError> {
+        self.remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .map_err(|_| oxide_batch::IdGenerationError::Exhausted {
+                kind: oxide_batch::IdentifierKind::Failure,
+            })?;
+        self.delegate.next_failure_id()
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_retry_boundary_has_preallocated_failure_id() -> Result<(), Box<dyn Error>> {
+    exercise_retirement_recovery(RetirementFault::DiagnosticExhaustion).await
+}
+
+async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<dyn Error>> {
+    let lose_ack = matches!(fault, RetirementFault::RemovalAck);
     let policy = retry_policy()?;
     let (name, id, plan) = node(
         "custom-leaf-retirement-recovery",
@@ -1243,14 +1290,40 @@ async fn exercise_retirement_recovery(
     let parameters = JobParameters::new();
     let (_, stop) = StopSource::new();
 
-    if fail_terminal {
+    let limited = LimitedFailureIds {
+        delegate: ids.as_ref(),
+        remaining: AtomicUsize::new(2),
+    };
+    let launch_ids: &dyn oxide_batch::IdGenerator =
+        if matches!(fault, RetirementFault::DiagnosticExhaustion) {
+            // The job-summary identifier must exist before the attempt.
+            let unavailable = failure_ids::WithoutFailureIds(ids.as_ref());
+            assert!(matches!(
+                FlowLauncher::new(&repository, clock.as_ref(), &unavailable)
+                    .launch(&job, &parameters, &stop)
+                    .await,
+                Err(oxide_batch::FlowRuntimeError::Repository(
+                    oxide_batch::RepositoryError::Identifier(_)
+                ))
+            ));
+            assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+            &limited
+        } else {
+            ids.as_ref()
+        };
+    if matches!(fault, RetirementFault::TerminalCommit) {
         repository.inject_next_step_terminal_commit_failure();
     }
-    if lose_terminal_ack {
+    if matches!(fault, RetirementFault::TerminalAck) {
         repository.inject_next_step_terminal_commit_unknown();
     }
-    let first = launcher.launch(&job, &parameters, &stop).await;
-    if fail_terminal {
+    let first = FlowLauncher::new(&repository, clock.as_ref(), launch_ids)
+        .launch(&job, &parameters, &stop)
+        .await;
+    if matches!(fault, RetirementFault::DiagnosticExhaustion) {
+        assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+    }
+    if matches!(fault, RetirementFault::TerminalCommit) {
         assert!(matches!(
             first,
             Err(oxide_batch::FlowRuntimeError::Repository(
@@ -1337,8 +1410,8 @@ async fn exercise_retirement_recovery(
 #[tokio::test]
 async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), Box<dyn Error>> {
     use oxide_batch::{
-        ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch, SplitBudget,
-        SplitNode,
+        ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch,
+        SplitBudget, SplitNode,
     };
 
     let policy = retry_policy()?;

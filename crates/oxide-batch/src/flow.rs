@@ -2034,6 +2034,23 @@ impl<'a> FlowLauncher<'a> {
             }
         }
         let split_tasklets = job.materialize_split_tasklets()?;
+        // Reserve one real job-failure identifier before creating an attempt
+        // that may need to reject custom-leaf admission or retirement. Only
+        // the selected terminal scope persists this summary; it is never
+        // reused for individual step or listener diagnostics.
+        let retry_boundary_id = if job
+            .custom_leaves
+            .values()
+            .any(|registration| registration.fault_runtime().is_some())
+        {
+            Some(
+                self.ids
+                    .next_failure_id()
+                    .map_err(RepositoryError::Identifier)?,
+            )
+        } else {
+            None
+        };
         let key = JobInstanceKey::new(job.name.clone(), parameters);
         let (instance, mut execution, attempt) = self
             .create_job_execution(&key, &job.plan, parameters, upgrade)
@@ -2090,6 +2107,7 @@ impl<'a> FlowLauncher<'a> {
                 stop_token,
                 job_scope.as_ref(),
                 0,
+                retry_boundary_id,
             )
             .await;
         let job_cleanup = match job_scope.as_mut() {
@@ -2178,6 +2196,7 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &'b StopToken,
         job_scope: Option<&'b crate::scope_live::LiveScope>,
         ordinal_base: usize,
+        retry_boundary_id: Option<crate::FailureId>,
     ) -> BoxFuture<'b, Result<ScopeRun, FlowRuntimeError>> {
         Box::pin(async move {
             let mut node_id = scope.entry().clone();
@@ -2432,7 +2451,7 @@ impl<'a> FlowLauncher<'a> {
                                     ));
                                 }
                                 let failure =
-                                    self.next_failure_summary(fault_state_category(error))?;
+                                    retry_boundary_summary(error, retry_boundary_id)?;
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -2534,6 +2553,7 @@ impl<'a> FlowLauncher<'a> {
                                     stop_token,
                                     job_scope,
                                     &correlation,
+                                    retry_boundary_id,
                                 )
                                 .await?;
                             listener_failures.extend(run.listener_failures);
@@ -2795,6 +2815,7 @@ impl<'a> FlowLauncher<'a> {
                                 stop_token,
                                 job_scope,
                                 ordinal_base.saturating_add(steps.len()),
+                                retry_boundary_id,
                             )
                             .await?;
                         steps.extend(run.step_executions);
@@ -3354,6 +3375,7 @@ impl<'a> FlowLauncher<'a> {
         parent_stop: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation_base: usize,
+        retry_boundary_id: Option<crate::FailureId>,
     ) -> Result<SplitRun, FlowRuntimeError> {
         let (split_stop_source, split_stop) = crate::StopSource::new();
         if parent_stop.is_stop_requested() {
@@ -3389,6 +3411,7 @@ impl<'a> FlowLauncher<'a> {
                         parameters,
                         &split_stop,
                         job_scope,
+                        retry_boundary_id,
                     )
                     .await
                 }
@@ -3473,7 +3496,11 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .filter(|branch| branch.status == aggregate_status)
             .find(|branch| blocks_flow_transition(branch.flow_failure.as_ref()))
-            .or_else(|| joined.iter().find(|branch| branch.status == aggregate_status))
+            .or_else(|| {
+                joined
+                    .iter()
+                    .find(|branch| branch.status == aggregate_status)
+            })
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
@@ -3520,6 +3547,7 @@ impl<'a> FlowLauncher<'a> {
         parameters: &JobParameters,
         stop: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
+        retry_boundary_id: Option<crate::FailureId>,
     ) -> Result<SplitBranchRun, FlowRuntimeError> {
         if let Some(scope) = scope.as_ref() {
             let run = self
@@ -3534,6 +3562,7 @@ impl<'a> FlowLauncher<'a> {
                     stop,
                     job_scope,
                     ordinal_base,
+                    retry_boundary_id,
                 )
                 .await?;
             return Ok(SplitBranchRun {
@@ -4976,6 +5005,7 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation: &ExecutionCorrelation,
+        retry_boundary_id: Option<crate::FailureId>,
     ) -> Result<StepRun, FlowRuntimeError> {
         let context = ListenerContext::new(correlation, parameters, stop_token);
         for (index, (_, listener)) in registration.listeners().iter().enumerate() {
@@ -5354,7 +5384,7 @@ impl<'a> FlowLauncher<'a> {
                 // The step is already committed. Fail the parent without a
                 // flow transition; admission can recover the exact intent
                 // before reusing this step or running a new handler.
-                let summary = self.next_failure_summary(fault_state_category(error))?;
+                let summary = retry_boundary_summary(error, retry_boundary_id)?;
                 return Ok(StepRun {
                     execution,
                     outcome,
@@ -6162,6 +6192,16 @@ fn custom_leaf_retry_keys(
         0,
     );
     Ok((crate::RetryKey::from_bytes(scope_digest), key, legacy_key))
+}
+
+fn retry_boundary_summary(
+    error: crate::FaultStateError,
+    reserved: Option<crate::FailureId>,
+) -> Result<FailureSummary, FlowRuntimeError> {
+    Ok(FailureSummary::new(
+        fault_state_category(error),
+        reserved.ok_or(RepositoryError::FlowStateCorrupt)?,
+    ))
 }
 
 fn fault_state_category(error: crate::FaultStateError) -> FailureCategory {

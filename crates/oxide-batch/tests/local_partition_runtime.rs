@@ -1006,8 +1006,8 @@ async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
     )?;
     let (clock, ids, repository) = infrastructure();
     let sink = RejectUnknownParentCommit(&repository);
-    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
-        .with_event_sink(&sink);
+    let launcher =
+        FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref()).with_event_sink(&sink);
     let (_, stop) = StopSource::new();
     let parameters = JobParameters::new();
     let error = launcher

@@ -112,7 +112,13 @@ terminal version, checkpoint key and known terminal status before committing
 the terminal step. No capacity is released by preparation or sealing.
 After the terminal commit, retirement uses compare-and-swap on that exact
 sealed intent. A failure blocks transition selection and finalizes the parent
-as FAILED without rewriting the committed step. On a later admissible launch,
+as FAILED without rewriting the committed step. Before creating an attempt
+with a fault-enabled custom leaf, the launcher reserves one genuine job-level
+failure identifier. Admission or retirement rejection uses that identifier
+for the selected terminal job summary, not a new allocation after work
+has started. Step and listener diagnostics retain their independent IDs.
+An unavailable identifier source at this admission boundary rejects the
+launch before creating an attempt. On a later admissible launch,
 recovery must verify the latest logical-step snapshot and matching checkpoint
 before completed-step reuse or a new invocation. A missing, unsealed,
 mismatched or UNKNOWN terminal proof never authorizes deletion. If the
