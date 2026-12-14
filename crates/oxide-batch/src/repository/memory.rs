@@ -189,7 +189,7 @@ impl JobRepository for InMemoryJobRepository {
                 upgrade_override: None,
                 created_partition_plans: BTreeSet::new(),
                 aggregated_partition_parent: false,
-                terminal_step: false,
+                terminal_step: TerminalStepWrite::Absent,
                 committed_repeat_iteration: false,
                 created_fork_lineage: false,
             }) as Box<dyn RepositoryUnitOfWork + 'a>)
@@ -593,6 +593,12 @@ struct MemoryUpgradeNodeSeed {
     scope: Vec<MemoryScopeSeed>,
 }
 
+#[derive(Clone, Copy)]
+enum TerminalStepWrite {
+    Absent,
+    Staged,
+}
+
 struct InMemoryUnitOfWork<'repository> {
     repository: &'repository InMemoryJobRepository,
     base_revision: u64,
@@ -601,7 +607,7 @@ struct InMemoryUnitOfWork<'repository> {
     upgrade_override: Option<DefinitionUpgradeExecution>,
     created_partition_plans: BTreeSet<StepExecutionId>,
     aggregated_partition_parent: bool,
-    terminal_step: bool,
+    terminal_step: TerminalStepWrite,
     committed_repeat_iteration: bool,
     created_fork_lineage: bool,
 }
@@ -2500,13 +2506,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .get_mut(&id)
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
-            self.terminal_step |= matches!(
+            if matches!(
                 transition.target(),
                 BatchStatus::Completed
                     | BatchStatus::Failed
                     | BatchStatus::Stopped
                     | BatchStatus::Unknown
-            );
+            ) {
+                self.terminal_step = TerminalStepWrite::Staged;
+            }
             Ok(execution.clone())
         })
     }
@@ -4157,7 +4165,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             if current.revision != self.base_revision {
                 return Err(RepositoryError::ConcurrentModification);
             }
-            if self.terminal_step
+            if matches!(self.terminal_step, TerminalStepWrite::Staged)
                 && self
                     .repository
                     .fail_next_step_terminal_commit
@@ -4186,7 +4194,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .fail_next_fork_commit
                     .swap(false, Ordering::AcqRel);
-            let terminal_unknown = self.terminal_step
+            let terminal_unknown = matches!(self.terminal_step, TerminalStepWrite::Staged)
                 && self
                     .repository
                     .lose_next_step_terminal_ack
