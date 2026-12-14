@@ -40,29 +40,53 @@ Allowed branch prefixes are `feat/`, `fix/`, `docs/`, `refactor/`, `test/`,
 - The live main ruleset has **no bypass actors**. Do not assume owner/admin
   bypass authority; read live enforcement before a consequential merge action.
 
-The checked-in `.github/repository-settings-policy.json` records these
-desired repository controls. Live rulesets establish enforceable requirements
-and descriptive readback; neither substitutes for normative policy or user
-authorization. If the checked-in policy and GitHub diverge, fail closed and
-reconcile the drift rather than choosing the more convenient state. The recurring repository hardening drift audit and automated issue reporter are retired under #745. Read relevant live settings directly when changed and at merge/release preflight; missing privileged fields remain unverified (#740, #742). The existing Actions security, supply-chain, release and retained-evidence checks continue to own their respective obligations. Review SECURITY.md and CODE_OF_CONDUCT.md reporting paths when either changes; no scheduled text scan.
+The checked-in `.github/repository-settings-policy.json` records desired
+repository controls, not proof of live enforcement. Reconcile known material
+drift affecting the operation rather than choosing the more convenient state.
+The recurring repository hardening drift audit and automated issue reporter
+remain retired under #745. Existing Actions security, supply-chain, release
+and retained-evidence checks continue to own their respective obligations.
+Review SECURITY.md and CODE_OF_CONDUCT.md reporting paths when either changes;
+no scheduled text scan.
 
 ### Live settings preflight
 
-The settings inventory is the reference for direct live readback, not proof of
-live enforcement. Administration-only controls (repository merge settings,
-Actions allowlist, SHA pinning, default token permissions and fork approval,
-Dependabot and secret scanning, CodeQL default setup and languages) require
-authorized manual readback and are no longer continuously monitored. Verify
-applicable controls when settings change and at merge/release preflight.
-Record the candidate and relevant ruleset IDs, timestamp, observed values and
-evidence. Missing or omitted fields are unverified, never inferred to match.
-In particular, [run 48000471885](https://github.com/luceat-lux-vestra/oxide-batch/actions/runs/48000471885)
-left `main-ruleset.bypass_actors` and
-`release-tag-ruleset.bypass_actors` unverified (#742). Before a consequential
-merge or new release, stop if applicable required controls cannot be verified
-or differ from the inventory. For releases see the
-[release checklist](../release/release-checklist.md#publish). No dedicated
-credential or scheduled audit is required by this procedure.
+For ordinary PRs, use current native mergeability, the required check and
+its producer, applicable review evidence, and readable live branch/ruleset
+enforcement under the pull-request contract above. Do not require an
+administrator-only settings inventory or a human-run readback solely because
+a PR, commit, or workflow file changed.
+
+Verify the affected administrator-only controls at initial adoption, when
+changing a setting or materially changing the trust boundary it protects,
+on concrete relevant drift or incident/recovery evidence, or when an explicit
+release or external obligation requires it. Changes to required contexts,
+bypass rights, privileged events or tokens, untrusted-code access, or
+cache/artifact publication authority are examples of such triggers.
+A source-only change inside an existing trusted workflow with those
+boundaries unchanged is not by itself a trigger. Scope the readback to the
+affected controls, not the entire inventory.
+
+Use authorized targeted read-only access when required, and record the
+relevant candidate, ruleset IDs, readback time, observed values and evidence
+briefly in the owning work item. Missing or inaccessible fields remain unverified, never
+PASS. Unrelated unreadable administrator fields do not block ordinary merges;
+material known relevant drift or an unverified triggered required control
+blocks the affected operation. Do not bypass native enforcement or weaken
+actual security, product, supply-chain or release obligations.
+
+Before creating a release tag or new publication, retain the explicit
+[release checklist](../release/release-checklist.md#publish) and its applicable
+live main/tag ruleset readback. Historical readback gaps (#740, #742) are not
+proof of drift or of compliance. Do not revive retired audit execution to
+resolve them. No recurring or blanket manual audit, replacement checker,
+new required status context or dedicated privileged credential is needed.
+Arbitrary out-of-band settings drift may not be detected immediately.
+
+This local policy adopts the scoped verification contract from
+[EG #59](https://github.com/luceat-lux-vestra/engineering-governance/issues/59);
+the [central revision](https://github.com/luceat-lux-vestra/engineering-governance/blob/08f34d7c414bb47e780b6793d61b1b65e4f47a2d/docs/engineering/ci-policy.md)
+is decision provenance, not a runtime dependency.
 
 The initial repository commit is the sole bootstrap exception because the
 ruleset cannot exist until the repository and its default branch exist.
