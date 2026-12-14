@@ -68,8 +68,8 @@ boundaries unchanged is not by itself a trigger. Scope the readback to the
 affected controls, not the entire inventory.
 
 Use authorized targeted read-only access when required, and record the
-relevant candidate, ruleset IDs, observed values and evidence briefly in the
-owning work item. Missing or inaccessible fields remain unverified, never
+relevant candidate, ruleset IDs, readback time, observed values and evidence
+briefly in the owning work item. Missing or inaccessible fields remain unverified, never
 PASS. Unrelated unreadable administrator fields do not block ordinary merges;
 material known relevant drift or an unverified triggered required control
 blocks the affected operation. Do not bypass native enforcement or weaken
