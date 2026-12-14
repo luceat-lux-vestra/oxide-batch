@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 #[path = "support/clock.rs"]
 mod clock;
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
 #[allow(dead_code)]
 #[path = "support/ids.rs"]
 mod ids;
@@ -622,5 +624,93 @@ async fn event_sink_panic_cannot_fail_execution() -> Result<(), Box<dyn Error>> 
 
     assert_eq!(report.outcome(), TaskletExecutionOutcome::Completed);
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+struct UnknownTasklet;
+
+impl Tasklet for UnknownTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        Box::pin(async { Ok(TaskletOutcome::CommitOutcomeUnknown) })
+    }
+}
+
+#[tokio::test]
+async fn unknown_survives_standalone_listener_id_exhaustion() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let sink = CapturingSink::default();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let unavailable = failure_ids::WithoutFailureIds(&fixture.ids);
+
+    let definition = job(
+        Arc::new(UnknownTasklet),
+        [
+            step_listener("a", &calls, Behavior::Pass, Behavior::Pass),
+            step_listener("b", &calls, Behavior::Pass, Behavior::Error),
+        ],
+        [
+            job_listener("a", &calls, Behavior::Pass, Behavior::Pass),
+            job_listener("b", &calls, Behavior::Pass, Behavior::Error),
+        ],
+    )?;
+
+    let (_, stop) = StopSource::new();
+    let launcher =
+        JobLauncher::new(&fixture.repository, &fixture.clock, &unavailable).with_event_sink(&sink);
+
+    let report = launcher
+        .launch(&definition, &parameters("2026-07-29")?, &stop)
+        .await?;
+
+    assert_eq!(report.outcome(), TaskletExecutionOutcome::Unknown);
+    assert_eq!(
+        report.job_execution().metadata().status(),
+        BatchStatus::Unknown
+    );
+    assert_eq!(
+        report.step_execution().metadata().status(),
+        BatchStatus::Unknown
+    );
+
+    assert_eq!(
+        *calls.lock().unwrap_or_else(PoisonError::into_inner),
+        [
+            "job.before.a",
+            "job.before.b",
+            "step.before.a",
+            "step.before.b",
+            "step.after.b.other",
+            "step.after.a.other",
+            "job.after.b.other",
+            "job.after.a.other",
+        ]
+    );
+
+    let events = sink.snapshot();
+    for kind in [
+        LifecycleEventKind::StepAfterListenerFailed,
+        LifecycleEventKind::JobAfterListenerFailed,
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind() == kind && event.failure().is_none())
+        );
+    }
+
+    assert!(matches!(
+        launcher
+            .launch(&definition, &parameters("2026-07-29")?, &stop)
+            .await,
+        Err(oxide_batch::LaunchError::Repository(
+            oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown,
+                ..
+            }
+        ))
+    ));
     Ok(())
 }

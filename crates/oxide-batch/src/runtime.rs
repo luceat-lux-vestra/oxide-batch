@@ -1651,12 +1651,17 @@ impl<'a> JobLauncher<'a> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_job(listener.as_ref(), context, outcome).await {
-                failures.push(self.listener_failure(
-                    ListenerPhase::AfterJob,
-                    index,
-                    kind,
-                    context,
-                )?);
+                match self.listener_failure(ListenerPhase::AfterJob, index, kind, context) {
+                    Ok(failure) => failures.push(failure),
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                        self.emit_event(
+                            LifecycleEventKind::JobAfterListenerFailed,
+                            context.correlation(),
+                            None,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(failures)
@@ -1671,12 +1676,17 @@ impl<'a> JobLauncher<'a> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
-                failures.push(self.listener_failure(
-                    ListenerPhase::AfterStep,
-                    index,
-                    kind,
-                    context,
-                )?);
+                match self.listener_failure(ListenerPhase::AfterStep, index, kind, context) {
+                    Ok(failure) => failures.push(failure),
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                        self.emit_event(
+                            LifecycleEventKind::StepAfterListenerFailed,
+                            context.correlation(),
+                            None,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(failures)

@@ -2,6 +2,9 @@
 
 #![allow(clippy::panic)]
 
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
+
 use std::error::Error;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -965,5 +968,82 @@ async fn repeated_split_runs_leave_no_active_branch() -> Result<(), Box<dyn Erro
     for _ in 0..32 {
         assert_eq!(normalized_success("split-repeat", 4).await?, baseline);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<dyn Error>> {
+    for first_unknown in [false, true] {
+        let name = JobName::new("split-unknown-sibling-error")?;
+        let plan = split_plan_with(
+            &name,
+            &["first", "second"],
+            1,
+            LocalFailurePolicy::DrainSiblings,
+        )?;
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let job = FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                NodeId::new("prepare")?,
+                concrete_step("prepare", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("first")?,
+                factory(
+                    "first",
+                    Arc::clone(&first_calls),
+                    if first_unknown {
+                        Outcome::Unknown
+                    } else {
+                        Outcome::Complete
+                    },
+                )?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("second")?,
+                factory("second", Arc::clone(&second_calls), Outcome::FailOnce)?,
+            )?;
+
+        let (clock, ids, repository) = infrastructure();
+        let unavailable = failure_ids::WithoutFailureIds(ids.as_ref());
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), &unavailable);
+        let (_, stop) = StopSource::new();
+
+        let result = launcher.launch(&job, &JobParameters::new(), &stop).await;
+
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+        if first_unknown {
+            assert!(matches!(
+                result,
+                Err(FlowRuntimeError::SplitSiblingUnknown { sibling })
+                    if matches!(
+                        sibling.as_ref(),
+                        FlowRuntimeError::Repository(RepositoryError::Identifier(_))
+                    )
+            ));
+
+            assert!(matches!(
+                launcher.launch(&job, &JobParameters::new(), &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Unknown,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(FlowRuntimeError::Repository(RepositoryError::Identifier(_)))
+            ));
+        }
+    }
+
     Ok(())
 }

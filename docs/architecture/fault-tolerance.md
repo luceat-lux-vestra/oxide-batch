@@ -89,6 +89,27 @@ step logical ID, failure phase, committed checkpoint identity, and stable
 reader/output ordinal supplied by the component contract. It contains no item
 value. `RetryStateLimit` bounds unresolved keys to `1..=256` per step; the
 definition must choose a value and compilation rejects a larger or zero bound.
+Custom-leaf retry state requires an explicitly scoped store.
+`InMemoryFaultState::new_custom_leaf` bounds reservations independently
+per logical job instance and leaf, with a separate finite total bound.
+UNKNOWN reservations remain unresolved; another instance cannot retire
+them. Exhausting the total bound fails closed rather than discarding
+unresolved evidence. The built-in scoped store is process-local only.
+Legacy or unsupported stores are rejected rather than silently resetting
+retry ordinals. Existing reservations require reconciliation before
+changing storage modes.
+
+Scoped custom-leaf state must belong to one repository identity namespace.
+The built-in implementation does not provide cross-process durability.
+A stop or failure without a new committed checkpoint does not retire its
+reservation. UNKNOWN retains its reservation even when a valid new state
+is committed. Retirement targets only the original owner and key.
+
+When a flow step is UNKNOWN and a secondary after-listener failure cannot
+obtain a diagnostic identifier, the framework emits one bounded
+`step.after_listener.failed` observation after the terminal step commit.
+The remaining listeners still unwind, and UNKNOWN remains authoritative.
+
 Keys sort by digest in durable state. Exhausting this capacity fails before
 reserving another retry. A new key starts a new budget; an identical key
 resumes the persisted ordinal.

@@ -1701,6 +1701,13 @@ where
                 .await;
             }
             Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                let _ = finish_unknown(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 return finish_failed_attempt(
                     listeners,
                     CompletionPolicyAttempt::not_begun(components.completion_policy),
@@ -1937,6 +1944,13 @@ where
                 );
             }
             AttemptResult::Unknown => {
+                let _ = finish_unknown(
+                    components,
+                    scope.listener_context(),
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 emit(ChunkRuntimeEvent::Unknown(sequence));
                 return finish_failed_attempt(
                     listeners,
@@ -2995,6 +3009,22 @@ where
     }
     if scope.stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
+    }
+
+    // A replay can fail at a different operation. End its previously
+    // entered retry callback scope before opening another one.
+    if let Some(key) = buffer.retry.as_ref().map(|pending| pending.key)
+        && let Some(outcome) = complete_retry(
+            components,
+            scope.listener_context(),
+            &mut buffer.retry,
+            state,
+            key,
+            RetryOutcome::Failed,
+        )
+        .await
+    {
+        return AttemptResult::RolledBack(outcome);
     }
 
     let reservation = RetryReservation::new(

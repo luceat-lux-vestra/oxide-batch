@@ -1355,6 +1355,9 @@ pub enum FlowEventKind {
     CompletedStepReused,
     /// The instance-wide logical-step start limit rejected another start.
     StartLimitExceeded,
+    /// An UNKNOWN step had a secondary after-listener failure
+    /// for which no diagnostic identifier could be allocated.
+    StepAfterListenerFailed,
 }
 
 impl FlowEventKind {
@@ -1366,6 +1369,7 @@ impl FlowEventKind {
             Self::DecisionCommitted => crate::TelemetryEventKind::FlowDecisionCommitted,
             Self::CompletedStepReused => crate::TelemetryEventKind::FlowCompletedStepReused,
             Self::StartLimitExceeded => crate::TelemetryEventKind::StepStartLimitExceeded,
+            Self::StepAfterListenerFailed => crate::TelemetryEventKind::StepAfterListenerFailed,
         }
     }
 
@@ -1377,6 +1381,7 @@ impl FlowEventKind {
             Self::DecisionCommitted => "flow.decision_committed",
             Self::CompletedStepReused => "flow.completed_step_reused",
             Self::StartLimitExceeded => "step.start_limit_exceeded",
+            Self::StepAfterListenerFailed => "step.after_listener.failed",
         }
     }
 }
@@ -1545,6 +1550,14 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
+    /// A split observed a durable UNKNOWN branch and a sibling error.
+    ///
+    /// The job must be finalized as UNKNOWN rather than reporting a
+    /// complete split aggregate.
+    SplitSiblingUnknown {
+        /// Original error from the sibling execution.
+        sibling: Box<FlowRuntimeError>,
+    },
     /// The decision sequence exceeded `u64`.
     DecisionSequenceExhausted,
     /// A facade count could not be represented safely.
@@ -1618,6 +1631,12 @@ impl fmt::Display for FlowRuntimeError {
             }
             Self::Repository(error) => {
                 write!(formatter, "flow repository operation failed: {error}")
+            }
+            Self::SplitSiblingUnknown { sibling } => {
+                write!(
+                    formatter,
+                    "split contains an UNKNOWN branch and a sibling error: {sibling}"
+                )
             }
             Self::DecisionSequenceExhausted => {
                 formatter.write_str("flow decision sequence is exhausted")
@@ -1700,6 +1719,7 @@ impl Error for FlowRuntimeError {
             Self::Job(error) => Some(error),
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
+            Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
             Self::DecisionSequenceExhausted
             | Self::CountExhausted
             | Self::ShuttingDown
@@ -1966,6 +1986,14 @@ impl<'a> FlowLauncher<'a> {
         job.validate()?;
         self.validate_repository_capabilities(job.compiled_plan())?;
         self.validate_repository_capacity(job.compiled_plan())?;
+        for registration in job.custom_leaves.values() {
+            if let Some(fault) = registration.fault_runtime() {
+                fault
+                    .state()
+                    .validate_custom_leaf(fault.policy().retry_state_limit())
+                    .map_err(|_| RepositoryError::Unavailable)?;
+            }
+        }
         let split_tasklets = job.materialize_split_tasklets()?;
         let key = JobInstanceKey::new(job.name.clone(), parameters);
         let (instance, mut execution, attempt) = self
@@ -2032,6 +2060,11 @@ impl<'a> FlowLauncher<'a> {
 
         let mut run = match run_result {
             Ok(run) => run,
+            Err(error @ FlowRuntimeError::SplitSiblingUnknown { .. }) => {
+                self.finish_job(&execution, BatchStatus::Unknown, None)
+                    .await?;
+                return Err(error);
+            }
             Err(
                 error @ FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
                     ..
@@ -2339,6 +2372,19 @@ impl<'a> FlowLauncher<'a> {
                                         node: node_id.clone(),
                                     })
                                 })?;
+                            if let Some(fault) = registration.fault_runtime() {
+                                let (scope, key, legacy_key) = custom_leaf_retry_keys(
+                                    job.plan.fingerprint(),
+                                    instance_id,
+                                    compiled,
+                                    previous_state,
+                                )?;
+                                fault
+                                    .state()
+                                    .custom_leaf_ordinal(scope, key, legacy_key)
+                                    .await
+                                    .map_err(|_| RepositoryError::Unavailable)?;
+                            }
                             let created = match self
                                 .create_step(
                                     execution_id,
@@ -3255,7 +3301,10 @@ impl<'a> FlowLauncher<'a> {
                         }
                         Err(error) => {
                             split_stop_source.request_stop();
-                            if first_error.is_none() {
+                            if first_error.as_ref().is_none_or(|prior| {
+                                !matches!(prior, FlowRuntimeError::SplitSiblingUnknown { .. })
+                                    && matches!(&error, FlowRuntimeError::SplitSiblingUnknown { .. })
+                            }) {
                                 first_error = Some(error);
                             }
                         }
@@ -3268,6 +3317,17 @@ impl<'a> FlowLauncher<'a> {
             }
         }
         if let Some(error) = first_error {
+            if matches!(&error, FlowRuntimeError::SplitSiblingUnknown { .. }) {
+                return Err(error);
+            }
+            if joined
+                .iter()
+                .any(|branch| branch.status == BatchStatus::Unknown)
+            {
+                return Err(FlowRuntimeError::SplitSiblingUnknown {
+                    sibling: Box::new(error),
+                });
+            }
             return Err(error);
         }
         Self::finish_split_run(job, split, joined)
@@ -4575,7 +4635,7 @@ impl<'a> FlowLauncher<'a> {
                 )
                 .await;
         };
-        let key = custom_leaf_retry_key(
+        let (scope, key, legacy_key) = custom_leaf_retry_keys(
             fingerprint,
             tasklet_context.correlation().job_instance_id(),
             compiled,
@@ -4584,7 +4644,7 @@ impl<'a> FlowLauncher<'a> {
         loop {
             let retry_ordinal = fault
                 .state()
-                .reserved_ordinal(key)
+                .custom_leaf_ordinal(scope, key, legacy_key)
                 .await
                 .map_err(|_| RepositoryError::Unavailable)?
                 .unwrap_or(RetryOrdinal::INITIAL);
@@ -4598,23 +4658,9 @@ impl<'a> FlowLauncher<'a> {
                 )
                 .await?;
             match invoked {
-                Ok(result) => {
-                    if matches!(result.outcome(), TaskletOutcome::CommitOutcomeUnknown) {
-                        // Reconciliation, not success cleanup, owns unresolved retry state.
-                        return Ok(Ok(result));
-                    }
-                    fault
-                        .state()
-                        .resolve(key)
-                        .await
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    fault
-                        .state()
-                        .clear_resolved()
-                        .await
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    return Ok(Ok(result));
-                }
+                // Only durable lifecycle completion or a committed new
+                // checkpoint generation may retire this owner's reservation.
+                Ok(result) => return Ok(Ok(result)),
                 Err(failure) => {
                     let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
                     let descriptor = FaultDescriptor::new(
@@ -4629,12 +4675,15 @@ impl<'a> FlowLauncher<'a> {
                         FaultDecision::Retry { ordinal, delay } => {
                             fault
                                 .state()
-                                .reserve(RetryReservation::new(
-                                    key,
-                                    FaultPhase::Process,
-                                    FailureCategory::UserComponent,
-                                    ordinal,
-                                ))
+                                .reserve_custom_leaf(
+                                    scope,
+                                    RetryReservation::new(
+                                        key,
+                                        FaultPhase::Process,
+                                        FailureCategory::UserComponent,
+                                        ordinal,
+                                    ),
+                                )
                                 .await
                                 .map_err(|_| RepositoryError::Unavailable)?;
                             match fault.sleeper().sleep(delay, stop).await {
@@ -4905,13 +4954,17 @@ impl<'a> FlowLauncher<'a> {
         }
 
         let mut failures = Vec::new();
+        let mut missing_listener_diagnostic = false;
         for (index, (_, listener)) in registration.listeners().iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
                     // Do not fabricate a diagnostic identifier or abandon durable
                     // UNKNOWN because a secondary diagnostic cannot be allocated.
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => continue,
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                        missing_listener_diagnostic = true;
+                        continue;
+                    }
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -4975,6 +5028,39 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
+        if outcome != TaskletExecutionOutcome::Unknown
+            && (outcome == TaskletExecutionOutcome::Completed
+                || candidate_state
+                    .as_ref()
+                    .is_some_and(|state| Some(state) != previous_state))
+            && let Some(fault) = registration.fault_runtime()
+        {
+            let (scope, key, _) = custom_leaf_retry_keys(
+                fingerprint,
+                correlation.job_instance_id(),
+                compiled,
+                previous_state,
+            )?;
+            fault
+                .state()
+                .complete_custom_leaf(scope, key)
+                .await
+                .map_err(|_| RepositoryError::Unavailable)?;
+        }
+
+        if missing_listener_diagnostic {
+            self.emit_flow_event(&FlowEvent::new(
+                FlowEventKind::StepAfterListenerFailed,
+                correlation.job_name().clone(),
+                correlation.job_instance_id(),
+                correlation.job_execution_id(),
+                correlation.job_attempt(),
+                compiled.id().clone(),
+                Some(execution.id()),
+                None,
+                self.clock.now(),
+            ));
+        }
         let flow_failure = if state_failure && outcome == TaskletExecutionOutcome::Unknown {
             Some(FlowFailure::CustomLeafState {
                 node: compiled.id().clone(),
@@ -5203,13 +5289,17 @@ impl<'a> FlowLauncher<'a> {
             }
         };
         let mut failures = Vec::new();
+        let mut missing_listener_diagnostic = false;
         for (index, listener) in step.listeners().iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
                     // Do not fabricate a diagnostic identifier or abandon durable
                     // UNKNOWN because a secondary diagnostic cannot be allocated.
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => continue,
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                        missing_listener_diagnostic = true;
+                        continue;
+                    }
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -5274,6 +5364,19 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
+        if missing_listener_diagnostic {
+            self.emit_flow_event(&FlowEvent::new(
+                FlowEventKind::StepAfterListenerFailed,
+                correlation.job_name().clone(),
+                correlation.job_instance_id(),
+                correlation.job_execution_id(),
+                correlation.job_attempt(),
+                node_id.clone(),
+                Some(execution.id()),
+                None,
+                self.clock.now(),
+            ));
+        }
         Ok(StepRun {
             execution,
             outcome,
@@ -5700,12 +5803,12 @@ fn custom_leaf_state_matches(
         .is_some()
 }
 
-fn custom_leaf_retry_key(
+fn custom_leaf_retry_keys(
     fingerprint: &[u8; 32],
     instance_id: JobInstanceId,
     compiled: &crate::CustomLeafNode,
     previous_state: Option<&crate::ExecutionContext>,
-) -> Result<crate::RetryKey, FlowRuntimeError> {
+) -> Result<(crate::RetryKey, crate::RetryKey, crate::RetryKey), FlowRuntimeError> {
     let state_digest = match previous_state {
         Some(state) => {
             let bytes = state
@@ -5723,13 +5826,21 @@ fn custom_leaf_retry_key(
     scope.update(instance_id.get().to_be_bytes());
     hash_field(&mut scope, compiled.id().as_str().as_bytes());
     let scope_digest: [u8; 32] = scope.finalize().into();
-    Ok(crate::RetryKey::derive(
+    let key = crate::RetryKey::derive(
         &scope_digest,
         compiled.step_name(),
         FaultPhase::Process,
         &state_digest,
         0,
-    ))
+    );
+    let legacy_key = crate::RetryKey::derive(
+        fingerprint,
+        compiled.step_name(),
+        FaultPhase::Process,
+        &state_digest,
+        0,
+    );
+    Ok((crate::RetryKey::from_bytes(scope_digest), key, legacy_key))
 }
 
 fn partition_worker_identity(

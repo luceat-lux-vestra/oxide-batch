@@ -1705,6 +1705,170 @@ fn replay_unknown_closes_pending_retry_at_different_key() {
     assert_redacted(&report);
 }
 
+struct ReplaySwitchProcessor {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for ReplaySwitchProcessor {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        self.trace.record(format!("processor:{item}"));
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(ProcessOutcome::Item(item * 10)),
+            1 => Err(ProcessorError::with_category(FailureCategory::Timeout)),
+            _ => Err(ProcessorError::with_category(
+                FailureCategory::UnknownCommit,
+            )),
+        }
+    }
+}
+
+#[test]
+fn replay_switching_retry_keys_completes_both_scopes() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 3);
+    assert_eq!(
+        trace.count("rollback"),
+        2,
+        "only the two known timeouts roll back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 2);
+    assert_eq!(trace.count("after_retry:Failed"), 2);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures(), []);
+    assert_redacted(&report);
+}
+
+struct BeginUnknownOnReplay {
+    inner: Transactions,
+    calls: AtomicUsize,
+}
+
+impl ChunkTransactionManager for BeginUnknownOnReplay {
+    fn begin(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn ChunkTransaction + '_>, ChunkTransactionError>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.inner.begin()
+        } else {
+            Box::pin(async { Err(ChunkTransactionError::CommitOutcomeUnknown) })
+        }
+    }
+}
+
+#[test]
+fn replay_begin_unknown_closes_pending_retry() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(FailingRetryCompletion {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(BeginUnknownOnReplay {
+            inner: Transactions::new(trace.clone()),
+            calls: AtomicUsize::new(0),
+        }),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 1);
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures().len(), 1);
+    assert_redacted(&report);
+}
+
 #[tokio::test]
 async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
     let trace = Trace::default();
@@ -1965,6 +2129,29 @@ fn unknown_repeat_registration(
     )
 }
 
+#[derive(Default)]
+struct UnknownDiagnosticSink(std::sync::Mutex<Vec<oxide_batch::FlowEventKind>>);
+
+impl oxide_batch::FlowEventSink for UnknownDiagnosticSink {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.kind());
+    }
+}
+
+impl UnknownDiagnosticSink {
+    fn missing_diagnostic_events(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|kind| **kind == oxide_batch::FlowEventKind::StepAfterListenerFailed)
+            .count()
+    }
+}
+
 #[tokio::test]
 async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
     for (repeat, step_listener, diagnostic_ids_available) in [
@@ -2038,7 +2225,8 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         } else {
             &unavailable
         };
-        let launcher = FlowLauncher::new(&repository, &clock, launch_ids);
+        let events = UnknownDiagnosticSink::default();
+        let launcher = FlowLauncher::new(&repository, &clock, launch_ids).with_event_sink(&events);
         let (_source, stop) = StopSource::new();
         let parameters = JobParameters::new();
         let report = launcher
@@ -2056,6 +2244,10 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
             oxide_batch::BatchStatus::Unknown
         );
         assert_eq!(report.decisions(), []);
+        assert_eq!(
+            events.missing_diagnostic_events(),
+            usize::from(step_listener && !diagnostic_ids_available)
+        );
         assert_eq!(
             trace.count("after_step:Unknown"),
             usize::from(step_listener)

@@ -428,6 +428,29 @@ impl CustomLeafHandler for UncertainLeaf {
     }
 }
 
+#[derive(Default)]
+struct UnknownDiagnosticSink(std::sync::Mutex<Vec<oxide_batch::FlowEventKind>>);
+
+impl oxide_batch::FlowEventSink for UnknownDiagnosticSink {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.kind());
+    }
+}
+
+impl UnknownDiagnosticSink {
+    fn missing_diagnostic_events(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|kind| **kind == oxide_batch::FlowEventKind::StepAfterListenerFailed)
+            .count()
+    }
+}
+
 #[tokio::test]
 async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
 -> Result<(), Box<dyn Error>> {
@@ -469,7 +492,9 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
             } else {
                 &unavailable
             };
-            let launcher = FlowLauncher::new(&repository, clock.as_ref(), launch_ids);
+            let events = UnknownDiagnosticSink::default();
+            let launcher =
+                FlowLauncher::new(&repository, clock.as_ref(), launch_ids).with_event_sink(&events);
             let (_, stop) = StopSource::new();
             let parameters = JobParameters::new();
             let report = launcher.launch(&job, &parameters, &stop).await?;
@@ -485,6 +510,10 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
             assert_eq!(
                 report.listener_failures().len(),
                 usize::from(listener_fails && diagnostic_ids_available)
+            );
+            assert_eq!(
+                events.missing_diagnostic_events(),
+                usize::from(listener_fails && !diagnostic_ids_available)
             );
             assert_eq!(report.decisions(), []);
             if wrong_state {
@@ -560,7 +589,7 @@ fn retry_policy() -> Result<FaultPolicy, Box<dyn Error>> {
             )?],
         )?,
         RetryLimit::new(1)?,
-        RetryStateLimit::new(8)?,
+        RetryStateLimit::new(1)?,
         SkipLimit::NONE,
         BackoffPolicy::fixed(Duration::from_millis(1))?,
     )?)
@@ -574,7 +603,10 @@ async fn custom_leaf_uses_the_framework_fault_port_for_retry() -> Result<(), Box
     let runtime = FaultRuntime::new(
         policy.clone(),
         Arc::new(ImmediateSleeper),
-        Arc::new(InMemoryFaultState::new(policy.retry_state_limit())),
+        Arc::new(InMemoryFaultState::new_custom_leaf(
+            policy.retry_state_limit(),
+            RetryStateLimit::new(8)?,
+        )),
         ChunkDeliveryMode::AtLeastOnce,
     )?;
     let registration = CustomLeafRegistration::new(
@@ -611,7 +643,8 @@ impl CustomLeafHandler for RetryThenUncertainLeaf {
         Box::pin(async move {
             match self.0.fetch_add(1, Ordering::SeqCst) {
                 0 | 2 => Err(TaskletError::new()),
-                1 => Ok(CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown)),
+                1 => Ok(CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown)
+                    .with_state(context("example.state", 1, 7).expect("valid checkpoint fixture"))),
                 _ => Ok(CustomLeafResult::new(TaskletOutcome::Completed)),
             }
         })
@@ -624,8 +657,9 @@ async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<
     let policy = retry_policy()?;
     let (name, id, plan) = node("custom-leaf-uncertain-retry", None, Some(policy.clone()))?;
     let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
-    let state: Arc<dyn oxide_batch::FaultStateStore> =
-        Arc::new(InMemoryFaultState::new(policy.retry_state_limit()));
+    let state: Arc<dyn oxide_batch::FaultStateStore> = Arc::new(
+        InMemoryFaultState::new_custom_leaf(policy.retry_state_limit(), RetryStateLimit::new(8)?),
+    );
     let runtime = FaultRuntime::new(
         policy,
         Arc::new(ImmediateSleeper),
@@ -682,5 +716,218 @@ async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<
     assert_eq!(handler.0.load(Ordering::SeqCst), 4);
     // The second instance consumed and cleared its own retry, not the first's.
     assert_eq!(state.unresolved().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_leaf_store_enforces_scope_and_total_limits() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FaultStateError, FaultStateStore, RetryKey, RetryOrdinal, RetryReservation};
+
+    let store =
+        InMemoryFaultState::new_custom_leaf(RetryStateLimit::new(1)?, RetryStateLimit::new(2)?);
+    let owner_a = RetryKey::from_bytes([1; 32]);
+    let owner_b = RetryKey::from_bytes([2; 32]);
+    let owner_c = RetryKey::from_bytes([3; 32]);
+    let key_a = RetryKey::from_bytes([4; 32]);
+    let key_b = RetryKey::from_bytes([5; 32]);
+    let key_c = RetryKey::from_bytes([6; 32]);
+    let legacy = RetryKey::from_bytes([7; 32]);
+
+    let ordinal = RetryOrdinal::new(1)?;
+    let reservation = |key| {
+        RetryReservation::new(
+            key,
+            FaultPhase::Process,
+            FailureCategory::UserComponent,
+            ordinal,
+        )
+    };
+
+    store
+        .reserve_custom_leaf(owner_a, reservation(key_a))
+        .await?;
+    assert_eq!(
+        store.reserve_custom_leaf(owner_a, reservation(key_b)).await,
+        Err(FaultStateError::CapacityExhausted { max: 1 }),
+    );
+
+    store
+        .reserve_custom_leaf(owner_b, reservation(key_b))
+        .await?;
+    assert_eq!(store.unresolved().await?, 2);
+
+    assert_eq!(
+        store.reserve_custom_leaf(owner_c, reservation(key_c)).await,
+        Err(FaultStateError::CapacityExhausted { max: 2 }),
+    );
+    assert_eq!(
+        store.reserve_custom_leaf(owner_a, reservation(key_a)).await,
+        Err(FaultStateError::StaleReservation),
+    );
+    assert_eq!(
+        store.complete_custom_leaf(owner_b, key_a).await,
+        Err(FaultStateError::StaleReservation),
+    );
+    assert_eq!(
+        store.custom_leaf_ordinal(owner_a, key_a, legacy).await?,
+        Some(ordinal),
+    );
+    assert_eq!(
+        store.custom_leaf_ordinal(owner_b, key_b, key_a).await,
+        Err(FaultStateError::Unavailable),
+    );
+
+    store.complete_custom_leaf(owner_b, key_b).await?;
+    store
+        .reserve_custom_leaf(owner_c, reservation(key_c))
+        .await?;
+
+    assert_eq!(store.unresolved().await?, 2);
+    assert_eq!(
+        store.custom_leaf_ordinal(owner_a, key_a, legacy).await?,
+        Some(ordinal),
+    );
+    assert_eq!(
+        store.reserve(reservation(key_b)).await,
+        Err(FaultStateError::Unavailable),
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_leaf_rejects_unscoped_store_before_handler() -> Result<(), Box<dyn Error>> {
+    let policy = retry_policy()?;
+    let (name, id, plan) = node("custom-leaf-legacy-store", None, Some(policy.clone()))?;
+    let handler = Arc::new(FailOnceHandler(AtomicUsize::new(0)));
+    let runtime = FaultRuntime::new(
+        policy.clone(),
+        Arc::new(ImmediateSleeper),
+        Arc::new(InMemoryFaultState::new(policy.retry_state_limit())),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        handler.clone(),
+    )
+    .with_fault_runtime(runtime);
+
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id, registration)?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+
+    assert!(matches!(
+        launcher.launch(&job, &JobParameters::new(), &stop).await,
+        Err(oxide_batch::FlowRuntimeError::Repository(
+            oxide_batch::RepositoryError::Unavailable
+        ))
+    ));
+    assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+
+    Ok(())
+}
+
+struct StopAndFailLeaf {
+    calls: AtomicUsize,
+    stop_after_retry: bool,
+}
+
+impl CustomLeafHandler for StopAndFailLeaf {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.stop_after_retry && call == 1 {
+                Ok(CustomLeafResult::new(TaskletOutcome::Stopped))
+            } else {
+                Err(TaskletError::new())
+            }
+        })
+    }
+}
+
+struct StopOnceSleeper(AtomicUsize);
+
+impl BackoffSleeper for StopOnceSleeper {
+    fn sleep<'a>(&'a self, _delay: Duration, stop: &'a StopToken) -> BoxFuture<'a, BackoffOutcome> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 || stop.is_stop_requested() {
+                BackoffOutcome::Stopped
+            } else {
+                BackoffOutcome::Elapsed
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_stop_restart_preserves_reserved_retry_budget() -> Result<(), Box<dyn Error>> {
+    for stop_after_retry in [false, true] {
+        let policy = retry_policy()?;
+        let (name, id, plan) = node(
+            "custom-leaf-stop-restart-budget",
+            None,
+            Some(policy.clone()),
+        )?;
+        let handler = Arc::new(StopAndFailLeaf {
+            calls: AtomicUsize::new(0),
+            stop_after_retry,
+        });
+        let sleeper: Arc<dyn BackoffSleeper> = if stop_after_retry {
+            Arc::new(ImmediateSleeper)
+        } else {
+            Arc::new(StopOnceSleeper(AtomicUsize::new(0)))
+        };
+        let state: Arc<dyn oxide_batch::FaultStateStore> =
+            Arc::new(InMemoryFaultState::new_custom_leaf(
+                policy.retry_state_limit(),
+                RetryStateLimit::new(8)?,
+            ));
+        let runtime = FaultRuntime::new(
+            policy,
+            sleeper,
+            Arc::clone(&state),
+            ChunkDeliveryMode::AtLeastOnce,
+        )?;
+        let registration = CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            handler.clone(),
+        )
+        .with_fault_runtime(runtime);
+
+        let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id, registration)?;
+        let (clock, ids, repository) = infrastructure();
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let parameters = JobParameters::new();
+        let (_, first_stop) = StopSource::new();
+
+        let first = launcher.launch(&job, &parameters, &first_stop).await?;
+        assert_eq!(first.outcome(), &FlowExecutionOutcome::Stopped);
+        let first_calls = if stop_after_retry { 2 } else { 1 };
+        assert_eq!(handler.calls.load(Ordering::SeqCst), first_calls);
+        assert_eq!(state.unresolved().await?, 1);
+
+        let (_, restart_stop) = StopSource::new();
+        let second = launcher.launch(&job, &parameters, &restart_stop).await?;
+
+        assert_eq!(first.instance().id(), second.instance().id());
+        assert!(matches!(second.outcome(), FlowExecutionOutcome::Failed(_)));
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            first_calls + 1,
+            "the consumed retry budget must not be reset"
+        );
+        assert_eq!(state.unresolved().await?, 1);
+    }
+
     Ok(())
 }

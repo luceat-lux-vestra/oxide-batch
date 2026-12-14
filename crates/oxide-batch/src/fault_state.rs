@@ -741,6 +741,49 @@ pub trait FaultStateStore: Send + Sync {
 
     /// Returns the number of retained unresolved keys.
     fn unresolved(&self) -> BoxFuture<'_, Result<u32, FaultStateError>>;
+
+    /// Validates support for isolated custom-leaf retry state.
+    ///
+    /// Legacy and unsupported stores fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FaultStateError::Unavailable`] when scoped custom-leaf
+    /// storage is unsupported or its configured capacity does not match
+    /// the requested limit.
+    fn validate_custom_leaf(&self, _limit: RetryStateLimit) -> Result<(), FaultStateError> {
+        Err(FaultStateError::Unavailable)
+    }
+
+    /// Reads a reservation within its logical custom-leaf owner.
+    ///
+    /// A retained legacy key must prevent admission.
+    fn custom_leaf_ordinal(
+        &self,
+        _scope: RetryKey,
+        _key: RetryKey,
+        _legacy_key: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
+    /// Reserves an ordinal against the owning custom-leaf scope.
+    fn reserve_custom_leaf(
+        &self,
+        _scope: RetryKey,
+        _reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
+    /// Retires only the specified owner's known-complete reservation.
+    fn complete_custom_leaf(
+        &self,
+        _scope: RetryKey,
+        _key: RetryKey,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -759,6 +802,8 @@ struct RetryEntry {
 pub struct InMemoryFaultState {
     limit: RetryStateLimit,
     entries: Mutex<BTreeMap<RetryKey, RetryEntry>>,
+    custom_leaf_total_limit: Option<RetryStateLimit>,
+    custom_leaf_entries: Mutex<BTreeMap<RetryKey, (RetryKey, RetryOrdinal)>>,
 }
 
 impl InMemoryFaultState {
@@ -768,7 +813,39 @@ impl InMemoryFaultState {
         Self {
             limit,
             entries: Mutex::new(BTreeMap::new()),
+            custom_leaf_total_limit: None,
+            custom_leaf_entries: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Constructs explicitly scoped, process-local custom-leaf retry state.
+    ///
+    /// `limit` bounds each logical instance/node owner independently.
+    /// `total_limit` bounds all retained reservations, including UNKNOWN.
+    /// This mode does not support chunk reservation operations.
+    #[must_use]
+    pub fn new_custom_leaf(limit: RetryStateLimit, total_limit: RetryStateLimit) -> Self {
+        Self {
+            custom_leaf_total_limit: Some(total_limit),
+            ..Self::new(limit)
+        }
+    }
+
+    fn with_custom_leaf_entries<T>(
+        &self,
+        body: impl FnOnce(
+            &mut BTreeMap<RetryKey, (RetryKey, RetryOrdinal)>,
+            RetryStateLimit,
+        ) -> Result<T, FaultStateError>,
+    ) -> Result<T, FaultStateError> {
+        let total = self
+            .custom_leaf_total_limit
+            .ok_or(FaultStateError::Unavailable)?;
+        let mut entries = self
+            .custom_leaf_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        body(&mut entries, total)
     }
 
     fn with_entries<T>(&self, body: impl FnOnce(&mut BTreeMap<RetryKey, RetryEntry>) -> T) -> T {
@@ -778,15 +855,118 @@ impl InMemoryFaultState {
 }
 
 impl FaultStateStore for InMemoryFaultState {
+    fn bind(
+        &self,
+        _context: ChunkTransactionContext,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        let result = if self.custom_leaf_total_limit.is_some() {
+            Err(FaultStateError::Unavailable)
+        } else {
+            Ok(())
+        };
+        Box::pin(std::future::ready(result))
+    }
+
+    fn validate_custom_leaf(&self, limit: RetryStateLimit) -> Result<(), FaultStateError> {
+        if self.custom_leaf_total_limit.is_none() || self.limit != limit {
+            return Err(FaultStateError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn custom_leaf_ordinal(
+        &self,
+        scope: RetryKey,
+        key: RetryKey,
+        legacy_key: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            if entries.contains_key(&legacy_key) {
+                return Err(FaultStateError::Unavailable);
+            }
+            match entries.get(&key) {
+                Some((owner, ordinal)) if *owner == scope => Ok(Some(*ordinal)),
+                Some(_) => Err(FaultStateError::StaleReservation),
+                None => Ok(None),
+            }
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn reserve_custom_leaf(
+        &self,
+        scope: RetryKey,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, total| {
+            let prior = entries.get(&reservation.key());
+            let ordinal = match prior {
+                Some((owner, ordinal)) if *owner == scope => *ordinal,
+                Some(_) => return Err(FaultStateError::StaleReservation),
+                None => RetryOrdinal::INITIAL,
+            };
+
+            let expected = ordinal
+                .checked_next()
+                .map_err(|_| FaultStateError::StaleReservation)?;
+
+            if expected != reservation.ordinal() {
+                return Err(FaultStateError::StaleReservation);
+            }
+
+            if prior.is_none() {
+                let owned = entries
+                    .values()
+                    .filter(|(owner, _)| *owner == scope)
+                    .count();
+
+                if owned >= self.limit.get() as usize {
+                    return Err(FaultStateError::CapacityExhausted {
+                        max: self.limit.get(),
+                    });
+                }
+
+                if entries.len() >= total.get() as usize {
+                    return Err(FaultStateError::CapacityExhausted { max: total.get() });
+                }
+            }
+
+            entries.insert(reservation.key(), (scope, reservation.ordinal()));
+            Ok(())
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn complete_custom_leaf(
+        &self,
+        scope: RetryKey,
+        key: RetryKey,
+    ) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            if entries.get(&key).is_some_and(|(owner, _)| *owner != scope) {
+                return Err(FaultStateError::StaleReservation);
+            }
+            entries.remove(&key);
+            Ok(())
+        });
+        Box::pin(std::future::ready(result))
+    }
+
     fn reserved_ordinal(
         &self,
         key: RetryKey,
     ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>> {
+        if self.custom_leaf_total_limit.is_some() {
+            return Box::pin(std::future::ready(Err(FaultStateError::Unavailable)));
+        }
         let result = self.with_entries(|entries| entries.get(&key).map(|entry| entry.ordinal));
         Box::pin(std::future::ready(Ok(result)))
     }
 
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        if self.custom_leaf_total_limit.is_some() {
+            return Box::pin(std::future::ready(Err(FaultStateError::Unavailable)));
+        }
         let limit = self.limit;
         let result = self.with_entries(|entries| {
             let expected = entries
@@ -815,6 +995,9 @@ impl FaultStateStore for InMemoryFaultState {
     }
 
     fn resolve(&self, key: RetryKey) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        if self.custom_leaf_total_limit.is_some() {
+            return Box::pin(std::future::ready(Err(FaultStateError::Unavailable)));
+        }
         self.with_entries(|entries| {
             if let Some(entry) = entries.get_mut(&key) {
                 entry.resolved = true;
@@ -824,11 +1007,20 @@ impl FaultStateStore for InMemoryFaultState {
     }
 
     fn clear_resolved(&self) -> BoxFuture<'_, Result<(), FaultStateError>> {
+        if self.custom_leaf_total_limit.is_some() {
+            return Box::pin(std::future::ready(Err(FaultStateError::Unavailable)));
+        }
         self.with_entries(|entries| entries.retain(|_, entry| !entry.resolved));
         Box::pin(std::future::ready(Ok(())))
     }
 
     fn unresolved(&self) -> BoxFuture<'_, Result<u32, FaultStateError>> {
+        if self.custom_leaf_total_limit.is_some() {
+            let result = self.with_custom_leaf_entries(|entries, _| {
+                u32::try_from(entries.len()).map_err(|_| FaultStateError::Unavailable)
+            });
+            return Box::pin(std::future::ready(result));
+        }
         let count = self.with_entries(|entries| entries.values().filter(|e| !e.resolved).count());
         let result = u32::try_from(count).map_err(|_| FaultStateError::Unavailable);
         Box::pin(std::future::ready(result))
