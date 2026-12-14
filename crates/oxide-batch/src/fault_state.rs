@@ -22,8 +22,8 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BackoffSleeper, BoxFuture, ChunkDeliveryMode, ChunkTransactionContext, ClassifierRevision,
-    BatchStatus, ExecutionVersion, FailureCategory, FaultPhase, FaultPolicy, JobExecutionId,
+    BackoffSleeper, BatchStatus, BoxFuture, ChunkDeliveryMode, ChunkTransactionContext,
+    ClassifierRevision, ExecutionVersion, FailureCategory, FaultPhase, FaultPolicy, JobExecutionId,
     RetryLimit, RetryOrdinal, RetryStateLimit, SkipCounts, StepExecutionId, StepName,
 };
 

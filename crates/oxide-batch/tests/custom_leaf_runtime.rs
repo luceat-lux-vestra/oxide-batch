@@ -1053,7 +1053,8 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
     fn reserved_ordinal(
         &self,
         key: oxide_batch::RetryKey,
-    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>> {
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>>
+    {
         self.inner.reserved_ordinal(key)
     }
 
@@ -1091,7 +1092,8 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         scope: oxide_batch::RetryKey,
         key: oxide_batch::RetryKey,
         legacy_key: oxide_batch::RetryKey,
-    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>> {
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>>
+    {
         self.inner.custom_leaf_ordinal(scope, key, legacy_key)
     }
 
@@ -1106,8 +1108,10 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
     fn pending_custom_leaf_retirement(
         &self,
         scope: oxide_batch::RetryKey,
-    ) -> BoxFuture<'_, Result<Option<oxide_batch::CustomLeafRetirement>, oxide_batch::FaultStateError>>
-    {
+    ) -> BoxFuture<
+        '_,
+        Result<Option<oxide_batch::CustomLeafRetirement>, oxide_batch::FaultStateError>,
+    > {
         Box::pin(async move {
             let pending = self.inner.pending_custom_leaf_retirement(scope).await?;
             Ok(pending.map(|mut proof| {
@@ -1187,8 +1191,8 @@ async fn custom_leaf_retirement_lost_ack_does_not_replay_handler() -> Result<(),
 }
 
 #[tokio::test]
-async fn custom_leaf_retirement_terminal_commit_lost_ack_is_inspected()
--> Result<(), Box<dyn Error>> {
+async fn custom_leaf_retirement_terminal_commit_lost_ack_is_inspected() -> Result<(), Box<dyn Error>>
+{
     exercise_retirement_recovery(false, false, true).await
 }
 
@@ -1204,7 +1208,11 @@ async fn exercise_retirement_recovery(
     lose_terminal_ack: bool,
 ) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
-    let (name, id, plan) = node("custom-leaf-retirement-recovery", None, Some(policy.clone()))?;
+    let (name, id, plan) = node(
+        "custom-leaf-retirement-recovery",
+        None,
+        Some(policy.clone()),
+    )?;
     let store = Arc::new(RetirementFailureStore {
         inner: InMemoryFaultState::new_custom_leaf(
             policy.retry_state_limit(),

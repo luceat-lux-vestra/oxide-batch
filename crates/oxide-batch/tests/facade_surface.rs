@@ -57,6 +57,7 @@ mod resolves {
         ComponentStatePayload, ComponentStreamIdentity, CompositeCompletionPolicy, CompositeMode,
         ContentIdentity, Cursor, CursorError, CursorKey, CustomLeafContext, CustomLeafHandler,
         CustomLeafKind, CustomLeafNode, CustomLeafRegistration, CustomLeafResult,
+        CustomLeafRetirement,
         DEFAULT_DROP_REPORT_WINDOW, DEFAULT_EXPORT_QUEUE_RECORDS, DEFAULT_MAX_CLOCK_SKEW,
         DEFAULT_PAGE_SIZE, DEFAULT_PURGE_AGE, DEFAULT_RETAINED_EVENT_CAPACITY,
         DEFAULT_RETAINED_EVENTS_PER_EXECUTION, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_STALE_THRESHOLD,

@@ -2400,7 +2400,10 @@ impl<'a> FlowLauncher<'a> {
                                 )
                                 .await?;
                                 if !reuse {
-                                    fault.state().custom_leaf_ordinal(scope, key, legacy_key).await?;
+                                    fault
+                                        .state()
+                                        .custom_leaf_ordinal(scope, key, legacy_key)
+                                        .await?;
                                 }
                                 Ok::<(), crate::FaultStateError>(())
                             }
@@ -2424,7 +2427,8 @@ impl<'a> FlowLauncher<'a> {
                                         listener_failures,
                                     ));
                                 }
-                                let failure = self.next_failure_summary(fault_state_category(error))?;
+                                let failure =
+                                    self.next_failure_summary(fault_state_category(error))?;
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -5128,7 +5132,11 @@ impl<'a> FlowLauncher<'a> {
                 true,
                 None,
             )?;
-            match fault.state().prepare_custom_leaf_retirement(scope, proof).await {
+            match fault
+                .state()
+                .prepare_custom_leaf_retirement(scope, proof)
+                .await
+            {
                 Ok(true) => prepared = Some((scope, proof)),
                 Ok(false) => {}
                 Err(_) => {

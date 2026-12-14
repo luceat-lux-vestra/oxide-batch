@@ -812,8 +812,8 @@ async fn partition_committed_unknown_survives_sibling_error() -> Result<(), Box<
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn unknown_worker_publication_failure_preserves_parent_unknown()
--> Result<(), Box<dyn Error>> {
+async fn unknown_worker_publication_failure_preserves_parent_unknown() -> Result<(), Box<dyn Error>>
+{
     let name = JobName::new("partition-unknown-publication-failure")?;
     let calls = Arc::new(AtomicUsize::new(0));
     let job = FlowJob::new(name.clone(), plan(&name, 1, 1)?)?.with_partitioned_tasklet(
@@ -833,7 +833,9 @@ async fn unknown_worker_publication_failure_preserves_parent_unknown()
         .err()
         .ok_or("unknown publication produced a report")?;
     assert!(matches!(
-        error.source().and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+        error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
         Some(FlowRuntimeError::Repository(RepositoryError::Unavailable))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -849,7 +851,10 @@ async fn unknown_worker_publication_failure_preserves_parent_unknown()
 
     let key = oxide_batch::JobInstanceKey::new(name, &parameters);
     let mut unit = repository.begin().await?;
-    let instance = unit.find_job_instance(&key).await?.ok_or("instance missing")?;
+    let instance = unit
+        .find_job_instance(&key)
+        .await?
+        .ok_or("instance missing")?;
     let parent = unit
         .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
         .await?
@@ -857,8 +862,13 @@ async fn unknown_worker_publication_failure_preserves_parent_unknown()
     assert_eq!(parent.execution().metadata().status(), BatchStatus::Unknown);
     let partitions = unit.step_partition_plan(parent.execution().id()).await?;
     let partition = partitions.first().ok_or("partition missing")?;
-    let worker_id = partition.worker_step_execution_id().ok_or("worker missing")?;
-    let worker = unit.get_step_execution(worker_id).await?.ok_or("worker missing")?;
+    let worker_id = partition
+        .worker_step_execution_id()
+        .ok_or("worker missing")?;
+    let worker = unit
+        .get_step_execution(worker_id)
+        .await?
+        .ok_or("worker missing")?;
     assert_eq!(worker.metadata().status(), BatchStatus::Unknown);
     assert_eq!(partition.status(), BatchStatus::Started);
     unit.rollback().await?;
@@ -895,8 +905,8 @@ async fn partition_unknown_outranks_sibling_start_limit() -> Result<(), Box<dyn 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn partition_known_completion_keeps_sibling_start_limit_failure()
--> Result<(), Box<dyn Error>> {
+async fn partition_known_completion_keeps_sibling_start_limit_failure() -> Result<(), Box<dyn Error>>
+{
     exercise_sibling_start_limit(false).await
 }
 
@@ -941,8 +951,12 @@ async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error
     if unknown {
         let error = result.err().ok_or("UNKNOWN lost to start limit")?;
         assert!(matches!(
-            error.source().and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
-            Some(FlowRuntimeError::Repository(RepositoryError::StartLimitExceeded { .. }))
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+            Some(FlowRuntimeError::Repository(
+                RepositoryError::StartLimitExceeded { .. }
+            ))
         ));
         assert!(matches!(
             launcher.launch(&job, &parameters, &stop).await,
@@ -959,7 +973,10 @@ async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error
             report.outcome(),
             FlowExecutionOutcome::Failed(FlowFailure::StartLimitExceeded { .. })
         ));
-        assert_eq!(report.job_execution().metadata().status(), BatchStatus::Failed);
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())

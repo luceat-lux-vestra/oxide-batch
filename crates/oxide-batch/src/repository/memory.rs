@@ -2336,8 +2336,12 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 })
                 .filter(|step_id| self.staged.step_logical_ids.get(step_id) == Some(node_id))
                 .count();
-            if self.repository.reject_next_flow_step_start.swap(false, Ordering::AcqRel)
-                || u64::try_from(historical_starts).unwrap_or(u64::MAX) >= u64::from(start_limit.get())
+            if self
+                .repository
+                .reject_next_flow_step_start
+                .swap(false, Ordering::AcqRel)
+                || u64::try_from(historical_starts).unwrap_or(u64::MAX)
+                    >= u64::from(start_limit.get())
             {
                 return Err(RepositoryError::StartLimitExceeded {
                     instance_id,
@@ -2498,7 +2502,10 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             execution.transition(expected_version, transition)?;
             self.terminal_step |= matches!(
                 transition.target(),
-                BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped | BatchStatus::Unknown
+                BatchStatus::Completed
+                    | BatchStatus::Failed
+                    | BatchStatus::Stopped
+                    | BatchStatus::Unknown
             );
             Ok(execution.clone())
         })
@@ -4151,7 +4158,10 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 return Err(RepositoryError::ConcurrentModification);
             }
             if self.terminal_step
-                && self.repository.fail_next_step_terminal_commit.swap(false, Ordering::AcqRel)
+                && self
+                    .repository
+                    .fail_next_step_terminal_commit
+                    .swap(false, Ordering::AcqRel)
             {
                 return Err(RepositoryError::Unavailable);
             }
@@ -4177,7 +4187,10 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .fail_next_fork_commit
                     .swap(false, Ordering::AcqRel);
             let terminal_unknown = self.terminal_step
-                && self.repository.lose_next_step_terminal_ack.swap(false, Ordering::AcqRel);
+                && self
+                    .repository
+                    .lose_next_step_terminal_ack
+                    .swap(false, Ordering::AcqRel);
             if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown {
                 return Err(RepositoryError::CommitOutcomeUnknown);
             }

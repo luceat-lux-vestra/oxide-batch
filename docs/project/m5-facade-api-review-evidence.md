@@ -527,3 +527,15 @@ This review is bounded to the additive #646 Explorer baseline. It does not
 promote MongoDB support, approve operator/retention/definition-registry
 capabilities, claim backup/restore or crash evidence, or change the repository
 SPI.
+
+## M8 #752 custom-leaf retirement facade review
+
+`CustomLeafRetirement` adds one always-available fault-state protocol value to
+carry the exact original retry key, execution IDs, terminal version, checkpoint
+key and terminal status. The `fault_state` group increases from 11 to 12; the
+snapshot increases from 634 to 635 names. Existing optional adapter exports are
+unchanged. Keys remain opaque and debug-redacted; no application state, driver
+or runtime handle enters the public signature. The new fault-store operations
+are fail-closed by default and require an explicitly scoped implementation.
+This additive preview API is subject to exact-candidate tests and review; it
+does not certify a durable adapter or promote support.

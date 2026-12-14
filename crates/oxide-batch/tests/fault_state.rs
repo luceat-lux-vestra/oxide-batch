@@ -326,8 +326,8 @@ fn durable_state_retains_only_reviewed_members() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent() -> Result<(), Box<dyn Error>>
-{
+async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
+-> Result<(), Box<dyn Error>> {
     use oxide_batch::{
         BatchStatus, CustomLeafRetirement, ExecutionVersion, FaultStateStore, InMemoryFaultState,
         JobExecutionId, RetryReservation, StepExecutionId,
@@ -358,28 +358,50 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent() -> Res
         ..prepared
     };
 
-    assert!(!store.prepare_custom_leaf_retirement(owner, prepared).await?);
+    assert!(
+        !store
+            .prepare_custom_leaf_retirement(owner, prepared)
+            .await?
+    );
     store.reserve_custom_leaf(owner, reservation).await?;
-    assert!(store.prepare_custom_leaf_retirement(owner, prepared).await?);
-    assert!(store.prepare_custom_leaf_retirement(owner, prepared).await?);
-    assert_eq!(store.pending_custom_leaf_retirement(owner).await?, Some(prepared));
-    assert_eq!(store.pending_custom_leaf_retirement(other_owner).await?, None);
+    assert!(
+        store
+            .prepare_custom_leaf_retirement(owner, prepared)
+            .await?
+    );
+    assert!(
+        store
+            .prepare_custom_leaf_retirement(owner, prepared)
+            .await?
+    );
+    assert_eq!(
+        store.pending_custom_leaf_retirement(owner).await?,
+        Some(prepared)
+    );
+    assert_eq!(
+        store.pending_custom_leaf_retirement(other_owner).await?,
+        None
+    );
     assert_eq!(
         store.retire_custom_leaf(owner, prepared).await,
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(
-        store.prepare_custom_leaf_retirement(other_owner, sealed).await,
+        store
+            .prepare_custom_leaf_retirement(other_owner, sealed)
+            .await,
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(
-        store.prepare_custom_leaf_retirement(
-            owner,
-            CustomLeafRetirement {
-                terminal_status: Some(BatchStatus::Unknown),
-                ..prepared
-            },
-        ).await,
+        store
+            .prepare_custom_leaf_retirement(
+                owner,
+                CustomLeafRetirement {
+                    terminal_status: Some(BatchStatus::Unknown),
+                    ..prepared
+                },
+            )
+            .await,
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(
@@ -387,28 +409,32 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent() -> Res
         Err(FaultStateError::Unavailable)
     );
     assert_eq!(
-        store.reserve_custom_leaf(
-            other_owner,
-            RetryReservation::new(
-                checkpoint,
-                FaultPhase::Process,
-                FailureCategory::UserComponent,
-                RetryOrdinal::new(1)?,
-            ),
-        ).await,
+        store
+            .reserve_custom_leaf(
+                other_owner,
+                RetryReservation::new(
+                    checkpoint,
+                    FaultPhase::Process,
+                    FailureCategory::UserComponent,
+                    RetryOrdinal::new(1)?,
+                ),
+            )
+            .await,
         Err(FaultStateError::CapacityExhausted { max: 1 })
     );
 
     assert!(store.prepare_custom_leaf_retirement(owner, sealed).await?);
     assert!(store.prepare_custom_leaf_retirement(owner, sealed).await?);
     assert_eq!(
-        store.retire_custom_leaf(
-            owner,
-            CustomLeafRetirement {
-                terminal_version: ExecutionVersion::new(5),
-                ..sealed
-            },
-        ).await,
+        store
+            .retire_custom_leaf(
+                owner,
+                CustomLeafRetirement {
+                    terminal_version: ExecutionVersion::new(5),
+                    ..sealed
+                },
+            )
+            .await,
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(
@@ -420,6 +446,9 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent() -> Res
     store.retire_custom_leaf(owner, sealed).await?;
     assert_eq!(store.pending_custom_leaf_retirement(owner).await?, None);
     assert_eq!(store.unresolved().await?, 0);
-    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, None);
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, original, legacy).await?,
+        None
+    );
     Ok(())
 }
