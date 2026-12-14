@@ -5228,7 +5228,7 @@ impl<'a> FlowLauncher<'a> {
                 correlation.job_instance_id(),
                 compiled,
                 previous_state,
-                candidate_state.as_ref(),
+                candidate_state.as_ref().or(previous_state),
                 &durable,
                 false,
                 Some(status_for_tasklet(outcome)),
@@ -5277,10 +5277,29 @@ impl<'a> FlowLauncher<'a> {
         if let Some((scope, proof)) = sealed
             && let Some(fault) = registration.fault_runtime()
         {
-            let result = if retirement_execution_matches(&execution, proof) {
-                fault.state().retire_custom_leaf(scope, proof).await
-            } else {
-                Err(crate::FaultStateError::StaleReservation)
+            // Re-read the durable context as well as the terminal version.
+            // An inherited checkpoint need not be rewritten by the handler.
+            let result = match self
+                .latest_step(correlation.job_instance_id(), compiled.id())
+                .await
+            {
+                Ok(Some(state)) => match custom_leaf_retry_keys(
+                    fingerprint,
+                    correlation.job_instance_id(),
+                    compiled,
+                    state.context(),
+                ) {
+                    Ok((_, checkpoint_key, _))
+                        if checkpoint_key == proof.checkpoint_key
+                            && retirement_execution_matches(state.execution(), proof)
+                            && state.execution() == &execution =>
+                    {
+                        fault.state().retire_custom_leaf(scope, proof).await
+                    }
+                    _ => Err(crate::FaultStateError::StaleReservation),
+                },
+                Ok(None) => Err(crate::FaultStateError::StaleReservation),
+                Err(_) => Err(crate::FaultStateError::Unavailable),
             };
             if let Err(error) = result {
                 // The step is already committed. Fail the parent without a

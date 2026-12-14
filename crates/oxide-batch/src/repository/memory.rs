@@ -51,6 +51,9 @@ pub struct InMemoryJobRepository {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     fail_next_partition_aggregate_commit: Arc<AtomicBool>,
+    fail_next_partition_publication: Arc<AtomicBool>,
+    fail_next_step_terminal_commit: Arc<AtomicBool>,
+    lose_next_step_terminal_ack: Arc<AtomicBool>,
     fail_next_repeat_commit: Arc<AtomicBool>,
     fail_next_fork_commit: Arc<AtomicBool>,
 }
@@ -64,6 +67,9 @@ impl InMemoryJobRepository {
             clock,
             ids,
             fail_next_partition_aggregate_commit: Arc::new(AtomicBool::new(false)),
+            fail_next_partition_publication: Arc::new(AtomicBool::new(false)),
+            fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
+            lose_next_step_terminal_ack: Arc::new(AtomicBool::new(false)),
             fail_next_repeat_commit: Arc::new(AtomicBool::new(false)),
             fail_next_fork_commit: Arc::new(AtomicBool::new(false)),
         }
@@ -75,6 +81,24 @@ impl InMemoryJobRepository {
     /// fresh-state inspection after an ambiguous repository commit.
     pub fn inject_next_partition_aggregate_commit_unknown(&self) {
         self.fail_next_partition_aggregate_commit
+            .store(true, Ordering::Release);
+    }
+
+    /// Rejects the next worker result publication before mutation.
+    pub fn inject_next_partition_publication_failure(&self) {
+        self.fail_next_partition_publication
+            .store(true, Ordering::Release);
+    }
+
+    /// Rejects the next terminal step commit before publishing its snapshot.
+    pub fn inject_next_step_terminal_commit_failure(&self) {
+        self.fail_next_step_terminal_commit
+            .store(true, Ordering::Release);
+    }
+
+    /// Publishes the next terminal step but loses the commit acknowledgment.
+    pub fn inject_next_step_terminal_commit_unknown(&self) {
+        self.lose_next_step_terminal_ack
             .store(true, Ordering::Release);
     }
 
@@ -154,6 +178,7 @@ impl JobRepository for InMemoryJobRepository {
                 upgrade_override: None,
                 created_partition_plans: BTreeSet::new(),
                 aggregated_partition_parent: false,
+                terminal_step: false,
                 committed_repeat_iteration: false,
                 created_fork_lineage: false,
             }) as Box<dyn RepositoryUnitOfWork + 'a>)
@@ -565,6 +590,7 @@ struct InMemoryUnitOfWork<'repository> {
     upgrade_override: Option<DefinitionUpgradeExecution>,
     created_partition_plans: BTreeSet<StepExecutionId>,
     aggregated_partition_parent: bool,
+    terminal_step: bool,
     committed_repeat_iteration: bool,
     created_fork_lineage: bool,
 }
@@ -2458,6 +2484,10 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .get_mut(&id)
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            self.terminal_step |= matches!(
+                transition.target(),
+                BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped | BatchStatus::Unknown
+            );
             Ok(execution.clone())
         })
     }
@@ -3524,6 +3554,13 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         worker_step_execution_id: StepExecutionId,
     ) -> BoxFuture<'_, Result<StepPartition, RepositoryError>> {
         Box::pin(async move {
+            if self
+                .repository
+                .fail_next_partition_publication
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(RepositoryError::Unavailable);
+            }
             let mut partition = self
                 .staged
                 .step_partitions
@@ -4101,6 +4138,11 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             if current.revision != self.base_revision {
                 return Err(RepositoryError::ConcurrentModification);
             }
+            if self.terminal_step
+                && self.repository.fail_next_step_terminal_commit.swap(false, Ordering::AcqRel)
+            {
+                return Err(RepositoryError::Unavailable);
+            }
             let mut staged = self.staged;
             staged.revision = current
                 .revision
@@ -4122,7 +4164,9 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .fail_next_fork_commit
                     .swap(false, Ordering::AcqRel);
-            if partition_unknown || repeat_unknown || fork_unknown {
+            let terminal_unknown = self.terminal_step
+                && self.repository.lose_next_step_terminal_ack.swap(false, Ordering::AcqRel);
+            if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown {
                 return Err(RepositoryError::CommitOutcomeUnknown);
             }
             Ok(())

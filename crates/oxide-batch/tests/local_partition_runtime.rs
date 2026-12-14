@@ -810,3 +810,58 @@ async fn partition_committed_unknown_survives_sibling_error() -> Result<(), Box<
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_worker_publication_failure_preserves_parent_unknown()
+-> Result<(), Box<dyn Error>> {
+    let name = JobName::new("partition-unknown-publication-failure")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let job = FlowJob::new(name.clone(), plan(&name, 1, 1)?)?.with_partitioned_tasklet(
+        NodeId::new("partitioned")?,
+        partition_plan_factory(&["alpha"])?,
+        worker_factory(Arc::clone(&calls), |_| WorkerOutcome::Unknown)?,
+    )?;
+    let (clock, ids, repository) = infrastructure();
+    repository.inject_next_partition_publication_failure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+
+    let error = launcher
+        .launch(&job, &parameters, &stop)
+        .await
+        .err()
+        .ok_or("unknown publication produced a report")?;
+    assert!(matches!(
+        error.source().and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+        Some(FlowRuntimeError::Repository(RepositoryError::Unavailable))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        launcher.launch(&job, &parameters, &stop).await,
+        Err(FlowRuntimeError::Repository(
+            RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown,
+                ..
+            }
+        ))
+    ));
+
+    let key = oxide_batch::JobInstanceKey::new(name, &parameters);
+    let mut unit = repository.begin().await?;
+    let instance = unit.find_job_instance(&key).await?.ok_or("instance missing")?;
+    let parent = unit
+        .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
+        .await?
+        .ok_or("parent missing")?;
+    assert_eq!(parent.execution().metadata().status(), BatchStatus::Unknown);
+    let partitions = unit.step_partition_plan(parent.execution().id()).await?;
+    let partition = partitions.first().ok_or("partition missing")?;
+    let worker_id = partition.worker_step_execution_id().ok_or("worker missing")?;
+    let worker = unit.get_step_execution(worker_id).await?.ok_or("worker missing")?;
+    assert_eq!(worker.metadata().status(), BatchStatus::Unknown);
+    assert_eq!(partition.status(), BatchStatus::Started);
+    unit.rollback().await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}

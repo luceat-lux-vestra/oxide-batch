@@ -1178,15 +1178,31 @@ impl CustomLeafHandler for RetryThenCheckpointLeaf {
 #[tokio::test]
 async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery()
 -> Result<(), Box<dyn Error>> {
-    exercise_retirement_recovery(false).await
+    exercise_retirement_recovery(false, false, false).await
 }
 
 #[tokio::test]
 async fn custom_leaf_retirement_lost_ack_does_not_replay_handler() -> Result<(), Box<dyn Error>> {
-    exercise_retirement_recovery(true).await
+    exercise_retirement_recovery(true, false, false).await
 }
 
-async fn exercise_retirement_recovery(lose_ack: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn custom_leaf_retirement_terminal_commit_lost_ack_is_inspected()
+-> Result<(), Box<dyn Error>> {
+    exercise_retirement_recovery(false, false, true).await
+}
+
+#[tokio::test]
+async fn custom_leaf_retirement_terminal_commit_failure_retains_reservation()
+-> Result<(), Box<dyn Error>> {
+    exercise_retirement_recovery(false, true, false).await
+}
+
+async fn exercise_retirement_recovery(
+    lose_ack: bool,
+    fail_terminal: bool,
+    lose_terminal_ack: bool,
+) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
     let (name, id, plan) = node("custom-leaf-retirement-recovery", None, Some(policy.clone()))?;
     let store = Arc::new(RetirementFailureStore {
@@ -1219,7 +1235,32 @@ async fn exercise_retirement_recovery(lose_ack: bool) -> Result<(), Box<dyn Erro
     let parameters = JobParameters::new();
     let (_, stop) = StopSource::new();
 
+    if fail_terminal {
+        repository.inject_next_step_terminal_commit_failure();
+    }
+    if lose_terminal_ack {
+        repository.inject_next_step_terminal_commit_unknown();
+    }
     let first = launcher.launch(&job, &parameters, &stop).await;
+    if fail_terminal {
+        assert!(matches!(
+            first,
+            Err(oxide_batch::FlowRuntimeError::Repository(
+                oxide_batch::RepositoryError::Unavailable
+            ))
+        ));
+        assert_eq!(store.unresolved().await?, 1);
+        assert_eq!(store.completion_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            launcher.launch(&job, &parameters, &stop).await,
+            Err(oxide_batch::FlowRuntimeError::Repository(
+                oxide_batch::RepositoryError::ExecutionAlreadyActive { .. }
+            ))
+        ));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        return Ok(());
+    }
     assert!(
         first.is_ok(),
         "known committed step must not leave an active parent: {:?}",
