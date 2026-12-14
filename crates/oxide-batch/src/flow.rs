@@ -2236,6 +2236,7 @@ impl<'a> FlowLauncher<'a> {
                         node: node_id.clone(),
                     })
                 })?;
+                let mut source_failure_category = FailureCategory::UserComponent;
                 let (
                     transition_node,
                     observed,
@@ -2873,6 +2874,12 @@ impl<'a> FlowLauncher<'a> {
                                 listener_failures,
                             ));
                         }
+                        if let Some(failure) = run.failure {
+                            source_failure_category = match failure {
+                                ScopeFailure::Deferred(category) => category,
+                                ScopeFailure::Allocated(summary) => summary.category(),
+                            };
+                        }
                         let reused = self
                             .reusable_decision(
                                 instance_id,
@@ -3108,7 +3115,7 @@ impl<'a> FlowLauncher<'a> {
                             ),
                         };
                         let failure = if terminal_status == BatchStatus::Failed {
-                            Some(ScopeFailure::Deferred(FailureCategory::UserComponent))
+                            Some(ScopeFailure::Deferred(source_failure_category))
                         } else {
                             None
                         };

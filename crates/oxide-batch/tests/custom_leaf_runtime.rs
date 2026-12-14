@@ -1821,7 +1821,14 @@ async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<()
         report.job_execution().metadata().status(),
         BatchStatus::Failed
     );
-    assert!(report.job_execution().metadata().failure().is_some());
+    assert_eq!(
+        report
+            .job_execution()
+            .metadata()
+            .failure()
+            .map(oxide_batch::FailureSummary::category),
+        Some(FailureCategory::IllegalTransition)
+    );
     assert_eq!(handler.0.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
@@ -1955,7 +1962,14 @@ async fn exercise_split_join_failure_budget(
                 report.job_execution().metadata().status(),
                 BatchStatus::Failed
             );
-            assert!(report.job_execution().metadata().failure().is_some());
+            assert_eq!(
+                report
+                    .job_execution()
+                    .metadata()
+                    .failure()
+                    .map(oxide_batch::FailureSummary::category),
+                Some(FailureCategory::IllegalTransition)
+            );
         }
         assert!(
             report
