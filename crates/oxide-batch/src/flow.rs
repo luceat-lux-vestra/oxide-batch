@@ -1766,6 +1766,10 @@ impl FlowRuntimeError {
             Self::SplitSiblingUnknown { .. }
                 | Self::ParallelChildUnknown { .. }
                 | Self::UnresolvedPartitionOutcome { .. }
+                | Self::Repository(RepositoryError::NestedJobChildUnresolved {
+                    status: BatchStatus::Unknown,
+                    ..
+                })
         )
     }
 }
@@ -2810,6 +2814,20 @@ impl<'a> FlowLauncher<'a> {
                                 listener_failures,
                             ));
                         }
+                        if run.status == BatchStatus::Failed
+                            && blocks_flow_transition(run.flow_failure.as_ref())
+                        {
+                            return Ok(ScopeRun::terminal(
+                                BatchStatus::Failed,
+                                ExitStatus::failed(),
+                                run.failure,
+                                run.flow_failure,
+                                steps,
+                                decisions,
+                                states,
+                                listener_failures,
+                            ));
+                        }
                         if run.status == BatchStatus::Stopped {
                             return Ok(ScopeRun::terminal(
                                 BatchStatus::Stopped,
@@ -3448,9 +3466,14 @@ impl<'a> FlowLauncher<'a> {
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
+        // A framework retry-state rejection is not a routable business
+        // failure. Preserve its precedence over ordinary FAILED branches,
+        // but never over UNKNOWN.
         let selected = joined
             .iter()
-            .find(|branch| branch.status == aggregate_status)
+            .filter(|branch| branch.status == aggregate_status)
+            .find(|branch| blocks_flow_transition(branch.flow_failure.as_ref()))
+            .or_else(|| joined.iter().find(|branch| branch.status == aggregate_status))
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
@@ -3749,14 +3772,20 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
-            self.finish_step(
-                &parent,
-                TaskletExecutionOutcome::Unknown,
-                &ExitStatus::unknown(),
-                None,
-                false,
-            )
-            .await?;
+            if let Err(cause) = self
+                .finish_step(
+                    &parent,
+                    TaskletExecutionOutcome::Unknown,
+                    &ExitStatus::unknown(),
+                    None,
+                    false,
+                )
+                .await
+            {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -3848,14 +3877,20 @@ impl<'a> FlowLauncher<'a> {
                 .is_some_and(FlowRuntimeError::carries_confirmed_unknown);
 
         if confirmed_unknown {
-            self.finish_step(
-                &parent,
-                TaskletExecutionOutcome::Unknown,
-                &ExitStatus::unknown(),
-                None,
-                false,
-            )
-            .await?;
+            if let Err(cause) = self
+                .finish_step(
+                    &parent,
+                    TaskletExecutionOutcome::Unknown,
+                    &ExitStatus::unknown(),
+                    None,
+                    false,
+                )
+                .await
+            {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
 
             if let Some(cause) = first_error {
                 if cause.carries_confirmed_unknown() {
@@ -3941,14 +3976,20 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
-            self.finish_step(
-                &parent,
-                TaskletExecutionOutcome::Unknown,
-                &ExitStatus::unknown(),
-                None,
-                false,
-            )
-            .await?;
+            if let Err(cause) = self
+                .finish_step(
+                    &parent,
+                    TaskletExecutionOutcome::Unknown,
+                    &ExitStatus::unknown(),
+                    None,
+                    false,
+                )
+                .await
+            {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -6342,6 +6383,16 @@ struct PartitionRun {
     flow_failure: Option<FlowFailure>,
     worker_executions: Vec<StepExecution>,
     listener_failures: Vec<ListenerFailure>,
+}
+
+fn blocks_flow_transition(failure: Option<&FlowFailure>) -> bool {
+    matches!(
+        failure,
+        Some(
+            FlowFailure::CustomLeafRetryAdmission { .. }
+                | FlowFailure::CustomLeafRetryRetirement { .. }
+        )
+    )
 }
 
 const fn split_status_severity(status: BatchStatus) -> u8 {

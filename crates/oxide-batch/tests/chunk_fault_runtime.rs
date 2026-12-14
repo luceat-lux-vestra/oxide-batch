@@ -1009,13 +1009,24 @@ fn stop_during_backoff_consumes_reservation_without_reinvoke() {
         ),
         Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
-    ));
+    ))
+    .with_item_listeners(
+        ItemListenerSet::new()
+            .with_retry_listener(Arc::new(RetryTracer {
+                trace: trace.clone(),
+            }))
+            .expect("registration is bounded"),
+    );
 
     let report = block_on(step.execute(&correlation(), &stop));
 
     assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
     // The reservation is consumed even though the component never ran again.
     assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.rollback_count(), 1);
+    assert_eq!(report.rolled_back_chunks().get(), 1);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
     assert_eq!(trace.count("writer"), 1);
     assert_eq!(sleeper.recorded(), [Duration::from_millis(20)]);
     assert_eq!(report.committed_chunks().get(), 0);

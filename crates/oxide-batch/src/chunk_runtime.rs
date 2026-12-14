@@ -1900,7 +1900,22 @@ where
                 }
                 return state.report(ChunkExecutionOutcome::Completed, None);
             }
-            AttemptResult::RolledBack(outcome) => {
+            AttemptResult::RolledBack(mut outcome) => {
+                // A retry may have entered its listeners before shutdown
+                // cancelled backoff. The transaction is already rolled back.
+                if let Some(key) = buffer.retry.as_ref().map(|pending| pending.key)
+                    && let Some(listener_outcome) = complete_retry(
+                        components,
+                        scope.listener_context(),
+                        &mut buffer.retry,
+                        &mut state,
+                        key,
+                        RetryOutcome::Failed,
+                    )
+                    .await
+                {
+                    outcome = listener_outcome;
+                }
                 state.rollback_count = state.rollback_count.saturating_add(1);
                 state.terminal_rollback = true;
                 state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
@@ -3069,7 +3084,6 @@ where
             ));
         }
     }
-    state.rollback_count = state.rollback_count.saturating_add(1);
     state.retry_counts = state.retry_counts.increment(request.phase);
     emit(ChunkRuntimeEvent::Fault(
         FaultRuntimeEvent::new(
@@ -3135,6 +3149,9 @@ where
     if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
+    // The terminal RolledBack path counts its own rollback. Only a replay
+    // accounts for the rollback here, so cancellation cannot count twice.
+    state.rollback_count = state.rollback_count.saturating_add(1);
     AttemptResult::Replay
 }
 
