@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use oxide_batch::FaultStateStore as _;
+
 use oxide_batch::{
     BackoffOutcome, BackoffPolicy, BackoffSleeper, BatchStatus, BoxFuture, ChunkDeliveryMode,
     ClassifierRevision, Clock, ComponentRevision, CustomLeafContext, CustomLeafHandler,
@@ -1033,6 +1035,170 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
     // The runtime does not migrate, clear, or infer ownership of legacy keys.
     store.complete_custom_leaf(fixture_owner, legacy).await?;
     let recovered = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(recovered.instance().id(), first.instance().id());
+    assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(store.unresolved().await?, 0);
+    Ok(())
+}
+
+struct RetirementFailureStore {
+    inner: InMemoryFaultState,
+    completion_calls: AtomicUsize,
+}
+
+impl oxide_batch::FaultStateStore for RetirementFailureStore {
+    fn reserved_ordinal(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.reserved_ordinal(key)
+    }
+
+    fn reserve(
+        &self,
+        reservation: oxide_batch::RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.reserve(reservation)
+    }
+
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
+    }
+
+    fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.clear_resolved()
+    }
+
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
+    }
+
+    fn validate_custom_leaf(
+        &self,
+        limit: RetryStateLimit,
+    ) -> Result<(), oxide_batch::FaultStateError> {
+        self.inner.validate_custom_leaf(limit)
+    }
+
+    fn custom_leaf_ordinal(
+        &self,
+        scope: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
+        legacy_key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.custom_leaf_ordinal(scope, key, legacy_key)
+    }
+
+    fn reserve_custom_leaf(
+        &self,
+        scope: oxide_batch::RetryKey,
+        reservation: oxide_batch::RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.reserve_custom_leaf(scope, reservation)
+    }
+
+    fn complete_custom_leaf(
+        &self,
+        scope: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        Box::pin(async move {
+            if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(oxide_batch::FaultStateError::Unavailable);
+            }
+            self.inner.complete_custom_leaf(scope, key).await
+        })
+    }
+}
+
+struct RetryThenCheckpointLeaf(AtomicUsize);
+
+impl CustomLeafHandler for RetryThenCheckpointLeaf {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(TaskletError::new())
+            } else {
+                Ok(CustomLeafResult::new(TaskletOutcome::Completed)
+                    .with_state(crate_context(1).map_err(TaskletError::from_error)?))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery()
+-> Result<(), Box<dyn Error>> {
+    let policy = retry_policy()?;
+    let (name, id, plan) = node("custom-leaf-retirement-recovery", None, Some(policy.clone()))?;
+    let store = Arc::new(RetirementFailureStore {
+        inner: InMemoryFaultState::new_custom_leaf(
+            policy.retry_state_limit(),
+            RetryStateLimit::new(1)?,
+        ),
+        completion_calls: AtomicUsize::new(0),
+    });
+    let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store.clone(),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        handler.clone(),
+    )
+    .with_fault_runtime(runtime);
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let parameters = JobParameters::new();
+    let (_, stop) = StopSource::new();
+
+    let first = launcher.launch(&job, &parameters, &stop).await;
+    assert!(
+        first.is_ok(),
+        "known committed step must not leave an active parent: {:?}",
+        first.as_ref().err()
+    );
+    let first = first?;
+    assert!(matches!(first.outcome(), FlowExecutionOutcome::Failed(_)));
+    assert_eq!(
+        first.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert_eq!(first.decisions(), []);
+    assert_eq!(store.unresolved().await?, 1);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+
+    let mut unit = repository.begin().await?;
+    let committed = unit
+        .latest_flow_step(first.instance().id(), &id)
+        .await?
+        .ok_or("missing committed step")?;
+    assert_eq!(
+        committed.execution().metadata().status(),
+        BatchStatus::Completed
+    );
+    assert_eq!(committed.context().and_then(context_value), Some(1));
+    unit.rollback().await?;
+
+    // A fresh launcher must retire only the original known-complete key,
+    // before reusing the completed step; no component replay is authorized.
+    let recovered = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
+        .launch(&job, &parameters, &stop)
+        .await?;
     assert_eq!(recovered.instance().id(), first.instance().id());
     assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
     assert_eq!(handler.0.load(Ordering::SeqCst), 2);
