@@ -7,7 +7,7 @@ mod failure_ids;
 
 use std::error::Error;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1045,6 +1045,8 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
 struct RetirementFailureStore {
     inner: InMemoryFaultState,
     completion_calls: AtomicUsize,
+    lose_ack: bool,
+    tamper_recovery: AtomicBool,
 }
 
 impl oxide_batch::FaultStateStore for RetirementFailureStore {
@@ -1106,7 +1108,15 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         scope: oxide_batch::RetryKey,
     ) -> BoxFuture<'_, Result<Option<oxide_batch::CustomLeafRetirement>, oxide_batch::FaultStateError>>
     {
-        self.inner.pending_custom_leaf_retirement(scope)
+        Box::pin(async move {
+            let pending = self.inner.pending_custom_leaf_retirement(scope).await?;
+            Ok(pending.map(|mut proof| {
+                if self.tamper_recovery.load(Ordering::SeqCst) {
+                    proof.checkpoint_key = oxide_batch::RetryKey::from_bytes([99; 32]);
+                }
+                proof
+            }))
+        })
     }
 
     fn prepare_custom_leaf_retirement(
@@ -1124,6 +1134,9 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         Box::pin(async move {
             if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.lose_ack {
+                    self.inner.retire_custom_leaf(scope, proof).await?;
+                }
                 return Err(oxide_batch::FaultStateError::Unavailable);
             }
             self.inner.retire_custom_leaf(scope, proof).await
@@ -1165,6 +1178,15 @@ impl CustomLeafHandler for RetryThenCheckpointLeaf {
 #[tokio::test]
 async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery()
 -> Result<(), Box<dyn Error>> {
+    exercise_retirement_recovery(false).await
+}
+
+#[tokio::test]
+async fn custom_leaf_retirement_lost_ack_does_not_replay_handler() -> Result<(), Box<dyn Error>> {
+    exercise_retirement_recovery(true).await
+}
+
+async fn exercise_retirement_recovery(lose_ack: bool) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
     let (name, id, plan) = node("custom-leaf-retirement-recovery", None, Some(policy.clone()))?;
     let store = Arc::new(RetirementFailureStore {
@@ -1173,6 +1195,8 @@ async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery
             RetryStateLimit::new(1)?,
         ),
         completion_calls: AtomicUsize::new(0),
+        lose_ack,
+        tamper_recovery: AtomicBool::new(false),
     });
     let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
     let runtime = FaultRuntime::new(
@@ -1202,13 +1226,19 @@ async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery
         first.as_ref().err()
     );
     let first = first?;
-    assert!(matches!(first.outcome(), FlowExecutionOutcome::Failed(_)));
+    assert!(matches!(
+        first.outcome(),
+        FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryRetirement {
+            error: oxide_batch::FaultStateError::Unavailable,
+            ..
+        })
+    ));
     assert_eq!(
         first.job_execution().metadata().status(),
         BatchStatus::Failed
     );
     assert_eq!(first.decisions(), []);
-    assert_eq!(store.unresolved().await?, 1);
+    assert_eq!(store.unresolved().await?, u32::from(!lose_ack));
     assert_eq!(handler.0.load(Ordering::SeqCst), 2);
 
     let mut unit = repository.begin().await?;
@@ -1223,6 +1253,22 @@ async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery
     assert_eq!(committed.context().and_then(context_value), Some(1));
     unit.rollback().await?;
 
+    if !lose_ack {
+        // A mismatched context proof must not release capacity or re-run
+        // the handler, even though the previously committed step is complete.
+        store.tamper_recovery.store(true, Ordering::SeqCst);
+        let blocked = launcher.launch(&job, &parameters, &stop).await?;
+        assert!(matches!(
+            blocked.outcome(),
+            FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryAdmission { .. })
+        ));
+        assert_eq!(blocked.decisions(), []);
+        assert_eq!(blocked.step_executions(), []);
+        assert_eq!(store.unresolved().await?, 1);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        store.tamper_recovery.store(false, Ordering::SeqCst);
+    }
+
     // A fresh launcher must retire only the original known-complete key,
     // before reusing the completed step; no component replay is authorized.
     let recovered = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
@@ -1232,5 +1278,9 @@ async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery
     assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
     assert_eq!(handler.0.load(Ordering::SeqCst), 2);
     assert_eq!(store.unresolved().await?, 0);
+    assert_eq!(
+        store.completion_calls.load(Ordering::SeqCst),
+        if lose_ack { 1 } else { 2 }
+    );
     Ok(())
 }

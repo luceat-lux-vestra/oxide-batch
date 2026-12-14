@@ -324,3 +324,102 @@ fn durable_state_retains_only_reviewed_members() -> Result<(), Box<dyn Error>> {
     assert!(format!("{:?}", envelope.entries()[0].key()).contains("redacted"));
     Ok(())
 }
+
+#[tokio::test]
+async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent() -> Result<(), Box<dyn Error>>
+{
+    use oxide_batch::{
+        BatchStatus, CustomLeafRetirement, ExecutionVersion, FaultStateStore, InMemoryFaultState,
+        JobExecutionId, RetryReservation, StepExecutionId,
+    };
+
+    let store = InMemoryFaultState::new_custom_leaf(state_limit(1), state_limit(1));
+    let owner = key(1);
+    let other_owner = key(2);
+    let original = key(3);
+    let checkpoint = key(4);
+    let legacy = key(5);
+    let reservation = RetryReservation::new(
+        original,
+        FaultPhase::Process,
+        FailureCategory::UserComponent,
+        RetryOrdinal::new(1)?,
+    );
+    let prepared = CustomLeafRetirement {
+        key: original,
+        job_execution_id: JobExecutionId::new(1)?,
+        step_execution_id: StepExecutionId::new(2)?,
+        terminal_version: ExecutionVersion::new(4),
+        checkpoint_key: checkpoint,
+        terminal_status: None,
+    };
+    let sealed = CustomLeafRetirement {
+        terminal_status: Some(BatchStatus::Completed),
+        ..prepared
+    };
+
+    assert!(!store.prepare_custom_leaf_retirement(owner, prepared).await?);
+    store.reserve_custom_leaf(owner, reservation).await?;
+    assert!(store.prepare_custom_leaf_retirement(owner, prepared).await?);
+    assert!(store.prepare_custom_leaf_retirement(owner, prepared).await?);
+    assert_eq!(store.pending_custom_leaf_retirement(owner).await?, Some(prepared));
+    assert_eq!(store.pending_custom_leaf_retirement(other_owner).await?, None);
+    assert_eq!(
+        store.retire_custom_leaf(owner, prepared).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.prepare_custom_leaf_retirement(other_owner, sealed).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.prepare_custom_leaf_retirement(
+            owner,
+            CustomLeafRetirement {
+                terminal_status: Some(BatchStatus::Unknown),
+                ..prepared
+            },
+        ).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, checkpoint, legacy).await,
+        Err(FaultStateError::Unavailable)
+    );
+    assert_eq!(
+        store.reserve_custom_leaf(
+            other_owner,
+            RetryReservation::new(
+                checkpoint,
+                FaultPhase::Process,
+                FailureCategory::UserComponent,
+                RetryOrdinal::new(1)?,
+            ),
+        ).await,
+        Err(FaultStateError::CapacityExhausted { max: 1 })
+    );
+
+    assert!(store.prepare_custom_leaf_retirement(owner, sealed).await?);
+    assert!(store.prepare_custom_leaf_retirement(owner, sealed).await?);
+    assert_eq!(
+        store.retire_custom_leaf(
+            owner,
+            CustomLeafRetirement {
+                terminal_version: ExecutionVersion::new(5),
+                ..sealed
+            },
+        ).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.retire_custom_leaf(other_owner, sealed).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(store.unresolved().await?, 1);
+    store.retire_custom_leaf(owner, sealed).await?;
+    store.retire_custom_leaf(owner, sealed).await?;
+    assert_eq!(store.pending_custom_leaf_retirement(owner).await?, None);
+    assert_eq!(store.unresolved().await?, 0);
+    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, None);
+    Ok(())
+}
