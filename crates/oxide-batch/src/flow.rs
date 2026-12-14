@@ -1301,6 +1301,13 @@ pub enum FlowFailure {
         /// Logical nested-job node.
         node: NodeId,
     },
+    /// A custom leaf could not safely read its retry state before step admission.
+    CustomLeafRetryAdmission {
+        /// Logical custom-leaf node.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
     /// A custom leaf produced or inherited state outside its declared schema.
     CustomLeafState {
         /// Logical custom-leaf node.
@@ -1558,6 +1565,12 @@ pub enum FlowRuntimeError {
         /// Original error from the sibling execution.
         sibling: Box<FlowRuntimeError>,
     },
+    /// A durable UNKNOWN child was observed before a secondary
+    /// parallel execution or state-reload error.
+    ParallelChildUnknown {
+        /// The secondary error, without a fabricated aggregate result.
+        cause: Box<FlowRuntimeError>,
+    },
     /// The decision sequence exceeded `u64`.
     DecisionSequenceExhausted,
     /// A facade count could not be represented safely.
@@ -1592,7 +1605,7 @@ pub enum FlowRuntimeError {
     },
     /// A durable ambiguous child blocks assignment and parent aggregation.
     UnresolvedPartitionOutcome {
-        /// Parent partitioned step execution left non-terminal.
+        /// Parent partitioned step execution blocked by uncertainty.
         step_execution_id: StepExecutionId,
     },
     /// The application partitioner failed before a complete plan committed.
@@ -1637,6 +1650,9 @@ impl fmt::Display for FlowRuntimeError {
                     formatter,
                     "split contains an UNKNOWN branch and a sibling error: {sibling}"
                 )
+            }
+            Self::ParallelChildUnknown { cause } => {
+                write!(formatter, "parallel child is UNKNOWN: {cause}")
             }
             Self::DecisionSequenceExhausted => {
                 formatter.write_str("flow decision sequence is exhausted")
@@ -1720,6 +1736,7 @@ impl Error for FlowRuntimeError {
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
             Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
+            Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::DecisionSequenceExhausted
             | Self::CountExhausted
             | Self::ShuttingDown
@@ -1732,6 +1749,17 @@ impl Error for FlowRuntimeError {
             | Self::ScopeResolution { .. }
             | Self::ScopeConstruction { .. } => None,
         }
+    }
+}
+
+impl FlowRuntimeError {
+    fn carries_confirmed_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::SplitSiblingUnknown { .. }
+                | Self::ParallelChildUnknown { .. }
+                | Self::UnresolvedPartitionOutcome { .. }
+        )
     }
 }
 
@@ -2060,7 +2088,7 @@ impl<'a> FlowLauncher<'a> {
 
         let mut run = match run_result {
             Ok(run) => run,
-            Err(error @ FlowRuntimeError::SplitSiblingUnknown { .. }) => {
+            Err(error) if error.carries_confirmed_unknown() => {
                 self.finish_job(&execution, BatchStatus::Unknown, None)
                     .await?;
                 return Err(error);
@@ -2379,11 +2407,44 @@ impl<'a> FlowLauncher<'a> {
                                     compiled,
                                     previous_state,
                                 )?;
-                                fault
+                                if let Err(error) = fault
                                     .state()
                                     .custom_leaf_ordinal(scope, key, legacy_key)
                                     .await
-                                    .map_err(|_| RepositoryError::Unavailable)?;
+                                {
+                                    // This attempt has not created or invoked a step.
+                                    // Report a known admission failure without spending,
+                                    // retiring, or guessing ownership of retry state.
+                                    let category = match error {
+                                        crate::FaultStateError::Corrupt(_) => {
+                                            FailureCategory::Serialization
+                                        }
+                                        crate::FaultStateError::StaleReservation => {
+                                            FailureCategory::OptimisticConflict
+                                        }
+                                        crate::FaultStateError::Unbound => {
+                                            FailureCategory::Invariant
+                                        }
+                                        crate::FaultStateError::Unavailable
+                                        | crate::FaultStateError::CapacityExhausted { .. } => {
+                                            FailureCategory::TransientInfrastructure
+                                        }
+                                    };
+                                    let failure = self.next_failure_summary(category)?;
+                                    return Ok(ScopeRun::terminal(
+                                        BatchStatus::Failed,
+                                        ExitStatus::failed(),
+                                        Some(failure),
+                                        Some(FlowFailure::CustomLeafRetryAdmission {
+                                            node: node_id.clone(),
+                                            error,
+                                        }),
+                                        steps,
+                                        decisions,
+                                        states,
+                                        listener_failures,
+                                    ));
+                                }
                             }
                             let created = match self
                                 .create_step(
@@ -3284,7 +3345,7 @@ impl<'a> FlowLauncher<'a> {
         tokio::pin!(branches);
 
         let mut joined = Vec::with_capacity(split.branches().len());
-        let mut first_error = None;
+        let mut first_error: Option<FlowRuntimeError> = None;
         let mut parent_stop_observed = parent_stop.is_stop_requested();
         loop {
             tokio::select! {
@@ -3302,8 +3363,8 @@ impl<'a> FlowLauncher<'a> {
                         Err(error) => {
                             split_stop_source.request_stop();
                             if first_error.as_ref().is_none_or(|prior| {
-                                !matches!(prior, FlowRuntimeError::SplitSiblingUnknown { .. })
-                                    && matches!(&error, FlowRuntimeError::SplitSiblingUnknown { .. })
+                                !prior.carries_confirmed_unknown()
+                                    && error.carries_confirmed_unknown()
                             }) {
                                 first_error = Some(error);
                             }
@@ -3317,7 +3378,7 @@ impl<'a> FlowLauncher<'a> {
             }
         }
         if let Some(error) = first_error {
-            if matches!(&error, FlowRuntimeError::SplitSiblingUnknown { .. }) {
+            if error.carries_confirmed_unknown() {
                 return Err(error);
             }
             if joined
@@ -3524,9 +3585,22 @@ impl<'a> FlowLauncher<'a> {
             flow_failure = run.flow_failure;
             listener_failures.extend(run.listener_failures);
             step_executions.push(run.execution);
-            let state = self.latest_step(instance_id, compiled.id()).await?.ok_or(
-                FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
-            )?;
+            let state = match self
+                .latest_step(instance_id, compiled.id())
+                .await
+                .and_then(|state| {
+                    state.ok_or(FlowRuntimeError::Repository(
+                        RepositoryError::FlowStateCorrupt,
+                    ))
+                }) {
+                Ok(state) => state,
+                Err(cause) if status == BatchStatus::Unknown => {
+                    return Err(FlowRuntimeError::ParallelChildUnknown {
+                        cause: Box::new(cause),
+                    });
+                }
+                Err(cause) => return Err(cause),
+            };
             durable_states.push(state);
             if status != BatchStatus::Completed {
                 break;
@@ -3640,6 +3714,14 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
+            self.finish_step(
+                &parent,
+                TaskletExecutionOutcome::Unknown,
+                &ExitStatus::unknown(),
+                None,
+                false,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -3708,7 +3790,10 @@ impl<'a> FlowLauncher<'a> {
                         }
                         Err(error) => {
                             partition_stop_source.request_stop();
-                            if first_error.is_none() {
+                            if first_error.as_ref().is_none_or(|prior: &FlowRuntimeError| {
+                                !prior.carries_confirmed_unknown()
+                                    && error.carries_confirmed_unknown()
+                            }) {
                                 first_error = Some(error);
                             }
                         }
@@ -3720,6 +3805,49 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
         }
+        let confirmed_unknown = joined
+            .iter()
+            .any(|worker| worker.partition.status() == BatchStatus::Unknown)
+            || first_error
+                .as_ref()
+                .is_some_and(FlowRuntimeError::carries_confirmed_unknown);
+
+        if confirmed_unknown {
+            self.finish_step(
+                &parent,
+                TaskletExecutionOutcome::Unknown,
+                &ExitStatus::unknown(),
+                None,
+                false,
+            )
+            .await?;
+
+            if let Some(cause) = first_error {
+                if cause.carries_confirmed_unknown() {
+                    return Err(cause);
+                }
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
+
+            if let Some((node_id, limit)) = start_limit_failure {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(FlowRuntimeError::Repository(
+                        RepositoryError::StartLimitExceeded {
+                            instance_id,
+                            node_id,
+                            limit,
+                        },
+                    )),
+                });
+            }
+
+            return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
+                step_execution_id: parent.id(),
+            });
+        }
+
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -3778,6 +3906,14 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
+            self.finish_step(
+                &parent,
+                TaskletExecutionOutcome::Unknown,
+                &ExitStatus::unknown(),
+                None,
+                false,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -3946,9 +4082,18 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
         };
-        let completed = self
+        let completed = match self
             .publish_partition_result(&assigned, run.execution.id())
-            .await?;
+            .await
+        {
+            Ok(completed) => completed,
+            Err(cause) if run.outcome == TaskletExecutionOutcome::Unknown => {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
+            Err(cause) => return Err(cause),
+        };
         Ok(PartitionWorkerRun {
             partition: completed,
             execution: run.execution,

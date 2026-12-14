@@ -931,3 +931,111 @@ async fn custom_leaf_stop_restart_preserves_reserved_retry_budget() -> Result<()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FaultStateStore, RetryKey, RetryOrdinal, RetryReservation};
+    use sha2::{Digest, Sha256};
+
+    let policy = retry_policy()?;
+    let (name, id, plan) = node("custom-leaf-legacy-admission", None, Some(policy.clone()))?;
+    // Reproduce the exact legacy key format with no prior checkpoint. The
+    // explicit fixture owner is not an inferred owner of legacy production data.
+    let step = StepName::new("custom-step")?;
+    let mut hash = Sha256::new();
+    hash.update(b"oxide-batch/retry-key/1");
+    hash.update(plan.fingerprint());
+    hash.update((step.as_str().len() as u64).to_be_bytes());
+    hash.update(step.as_str().as_bytes());
+    hash.update(FaultPhase::Process.as_str().as_bytes());
+    hash.update([0]);
+    hash.update([0_u8; 32]);
+    hash.update(0_u64.to_be_bytes());
+    let legacy = RetryKey::from_bytes(hash.finalize().into());
+    let fixture_owner = RetryKey::from_bytes([91; 32]);
+    let store = Arc::new(InMemoryFaultState::new_custom_leaf(
+        policy.retry_state_limit(),
+        RetryStateLimit::new(8)?,
+    ));
+    let reservation = RetryReservation::new(
+        legacy,
+        FaultPhase::Process,
+        FailureCategory::UserComponent,
+        RetryOrdinal::new(1)?,
+    );
+    store
+        .reserve_custom_leaf(fixture_owner, reservation)
+        .await?;
+    let handler = Arc::new(FailOnceHandler(AtomicUsize::new(0)));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store.clone(),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        handler.clone(),
+    )
+    .with_fault_runtime(runtime);
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let parameters = JobParameters::new();
+    let (_, stop) = StopSource::new();
+
+    let first = launcher.launch(&job, &parameters, &stop).await;
+    assert!(
+        first.is_ok(),
+        "admission rejection must finalize job: {:?}",
+        first.as_ref().err()
+    );
+    let first = first?;
+    assert!(matches!(
+        first.outcome(),
+        FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryAdmission {
+            node,
+            error: oxide_batch::FaultStateError::Unavailable,
+        }) if node == &id
+    ));
+    assert_eq!(
+        first.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert!(first.step_executions().is_empty());
+    assert!(first.decisions().is_empty());
+    assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+    assert_eq!(store.unresolved().await?, 1);
+    let mut unit = repository.begin().await?;
+    let persisted = unit
+        .get_job_execution(first.job_execution().id())
+        .await?
+        .ok_or("missing rejected job execution")?;
+    assert_eq!(persisted.metadata().status(), BatchStatus::Failed);
+    unit.rollback().await?;
+
+    // A second rejection must not leave an active job or retire the key.
+    let second = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(second.instance().id(), first.instance().id());
+    assert_eq!(
+        second.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert!(second.step_executions().is_empty());
+    assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+    assert_eq!(store.unresolved().await?, 1);
+
+    // Only the test fixture knows this explicit owner and resolved disposition.
+    // The runtime does not migrate, clear, or infer ownership of legacy keys.
+    store.complete_custom_leaf(fixture_owner, legacy).await?;
+    let recovered = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(recovered.instance().id(), first.instance().id());
+    assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(store.unresolved().await?, 0);
+    Ok(())
+}

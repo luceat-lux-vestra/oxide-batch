@@ -1047,3 +1047,124 @@ async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<d
 
     Ok(())
 }
+
+struct FailAfterBranchCommit<'a> {
+    inner: &'a InMemoryJobRepository,
+    armed: std::sync::atomic::AtomicBool,
+    failures: AtomicUsize,
+}
+
+impl JobRepository for FailAfterBranchCommit<'_> {
+    fn connection_capacity(&self) -> u32 {
+        self.inner.connection_capacity()
+    }
+
+    fn descriptor(&self) -> RepositoryDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Box<dyn RepositoryUnitOfWork + 'a>, RepositoryError>> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(RepositoryError::Unavailable) })
+        } else {
+            self.inner.begin()
+        }
+    }
+}
+
+impl oxide_batch::FlowEventSink for FailAfterBranchCommit<'_> {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
+            && event.source_node_id().as_str() == "first"
+        {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_committed_unknown_survives_reload_failure() -> Result<(), Box<dyn Error>> {
+    for unknown in [false, true] {
+        let name = JobName::new("split-postcommit-reload-failure")?;
+        let plan = split_plan_with(
+            &name,
+            &["first", "second"],
+            1,
+            LocalFailurePolicy::DrainSiblings,
+        )?;
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let job = FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                NodeId::new("prepare")?,
+                concrete_step("prepare", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("first")?,
+                factory(
+                    "first",
+                    Arc::clone(&calls),
+                    if unknown {
+                        Outcome::Unknown
+                    } else {
+                        Outcome::Complete
+                    },
+                )?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("second")?,
+                factory("second", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?;
+
+        let (clock, ids, repository) = infrastructure();
+        let injected = FailAfterBranchCommit {
+            inner: &repository,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+        };
+
+        let launcher =
+            FlowLauncher::new(&injected, clock.as_ref(), ids.as_ref()).with_event_sink(&injected);
+
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+
+        let error = launcher
+            .launch(&job, &parameters, &stop)
+            .await
+            .err()
+            .ok_or("reload unexpectedly succeeded")?;
+
+        assert_eq!(injected.failures.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        if unknown {
+            assert!(matches!(
+                launcher.launch(&job, &parameters, &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Unknown,
+                        ..
+                    }
+                ))
+            ));
+
+            assert!(matches!(
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+                Some(FlowRuntimeError::Repository(RepositoryError::Unavailable))
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                FlowRuntimeError::Repository(RepositoryError::Unavailable)
+            ));
+        }
+    }
+
+    Ok(())
+}

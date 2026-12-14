@@ -277,6 +277,7 @@ struct Transactions {
     trace: Trace,
     enlisted: bool,
     commit_error: Option<ChunkTransactionError>,
+    rollback_error: Option<ChunkTransactionError>,
     accepted: Arc<Mutex<Vec<ChunkFaultProgress>>>,
     inherited: Option<InheritedStepProgress>,
 }
@@ -287,6 +288,7 @@ impl Transactions {
             trace,
             enlisted: false,
             commit_error: None,
+            rollback_error: None,
             accepted: Arc::new(Mutex::new(Vec::new())),
             inherited: Some(InheritedStepProgress::NONE),
         }
@@ -314,6 +316,11 @@ impl Transactions {
         self
     }
 
+    fn failing_replay_rollback(mut self, error: ChunkTransactionError) -> Self {
+        self.rollback_error = Some(error);
+        self
+    }
+
     fn failing_commit(mut self, error: ChunkTransactionError) -> Self {
         self.commit_error = Some(error);
         self
@@ -332,6 +339,11 @@ impl ChunkTransactionManager for Transactions {
                 None
             },
             commit_error: self.commit_error,
+            rollback_error: if self.trace.count("rollback") == 1 {
+                self.rollback_error
+            } else {
+                None
+            },
             accepted: Arc::clone(&self.accepted),
         };
         Box::pin(async move { Ok(Box::new(transaction) as Box<dyn ChunkTransaction>) })
@@ -361,6 +373,7 @@ struct TestTransaction {
     trace: Trace,
     business: Option<NoopBusiness>,
     commit_error: Option<ChunkTransactionError>,
+    rollback_error: Option<ChunkTransactionError>,
     accepted: Arc<Mutex<Vec<ChunkFaultProgress>>>,
 }
 
@@ -390,7 +403,8 @@ impl ChunkTransaction for TestTransaction {
 
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
         self.trace.record("rollback");
-        Box::pin(async { Ok(()) })
+        let result = self.rollback_error.map_or(Ok(()), Err);
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -3274,4 +3288,268 @@ async fn fault_events_are_non_authoritative_and_bounded() {
         .join(" ");
     assert_sentinel_absent([("lifecycle events", rendered.as_str())]);
     assert!(!rendered.contains("item reader failed"));
+}
+
+struct StopAfterRetry {
+    trace: Trace,
+    source: StopSource,
+}
+
+impl oxide_batch::RetryListener for StopAfterRetry {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_retry:{outcome:?}"));
+        self.source.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn replay_retry_boundary_rollback_unknown() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_terminal_rollback_unknown() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_callback_stop() {
+    let trace = Trace::default();
+    let (source, stop) = StopSource::new();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(StopAfterRetry {
+            trace: trace.clone(),
+            source,
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &stop));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(sleeper.recorded().len(), 1);
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_known_rollback_failure() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::NotCommitted),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(
+        report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::TransactionRollback)
+    );
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_redacted(&report);
 }

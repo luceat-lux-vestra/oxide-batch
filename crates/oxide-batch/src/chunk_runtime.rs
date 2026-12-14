@@ -1448,6 +1448,9 @@ struct Components<'a, I, O, P, W> {
 struct AttemptScope<'a> {
     correlation: &'a ExecutionCorrelation,
     stop: &'a StopToken,
+    // Unlike the in-transaction token, this remains visible
+    // at the known-rollback retry boundary.
+    retry_stop: &'a StopToken,
     sequence: ChunkCount,
 }
 
@@ -1740,6 +1743,7 @@ where
         let scope = AttemptScope {
             correlation,
             stop: attempt_stop,
+            retry_stop: stop,
             sequence,
         };
 
@@ -2202,21 +2206,17 @@ where
         Verdict::Retry(request) => {
             schedule_retry(components, scope, buffer, state, transaction, request, emit).await
         }
-        Verdict::Replay => {
-            if transaction.rollback().await.is_err() {
-                AttemptResult::RollbackFailed(None)
-            } else {
-                AttemptResult::Replay
-            }
-        }
+        Verdict::Replay => match transaction.rollback().await {
+            Ok(()) => AttemptResult::Replay,
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(None),
+        },
         Verdict::Terminal(ChunkExecutionOutcome::Unknown) => AttemptResult::Unknown,
-        Verdict::Terminal(outcome) => {
-            if transaction.rollback().await.is_err() {
-                AttemptResult::RollbackFailed(Some(outcome))
-            } else {
-                AttemptResult::RolledBack(outcome)
-            }
-        }
+        Verdict::Terminal(outcome) => match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(outcome),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        },
     };
     (result, policy_attempt)
 }
@@ -2913,8 +2913,12 @@ where
         if let Some(first) = failures.first().copied() {
             state.item_listener_failures.extend(failures);
             let outcome = item_listener_outcome(first.kind());
-            if transaction.rollback().await.is_err() {
-                return AttemptResult::RollbackFailed(Some(outcome));
+            match transaction.rollback().await {
+                Ok(()) => {}
+                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                    return AttemptResult::Unknown;
+                }
+                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
             }
             return AttemptResult::RolledBack(outcome);
         }
@@ -2929,16 +2933,24 @@ where
         ChunkCount::new(outputs.filtered),
     ) else {
         let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        if transaction.rollback().await.is_err() {
-            return AttemptResult::RollbackFailed(Some(outcome));
+        match transaction.rollback().await {
+            Ok(()) => {}
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                return AttemptResult::Unknown;
+            }
+            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
         }
         return AttemptResult::RolledBack(outcome);
     };
 
     let Some(accepted) = accepted_fault_progress(&buffer.skips) else {
         let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        if transaction.rollback().await.is_err() {
-            return AttemptResult::RollbackFailed(Some(outcome));
+        match transaction.rollback().await {
+            Ok(()) => {}
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                return AttemptResult::Unknown;
+            }
+            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
         }
         return AttemptResult::RolledBack(outcome);
     };
@@ -2969,8 +2981,12 @@ where
             ChunkTransactionError::NotCommitted | ChunkTransactionError::ComponentStateUnsupported,
         ) => {
             let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::TransactionCommit);
-            if transaction.rollback().await.is_err() {
-                return AttemptResult::RollbackFailed(Some(outcome));
+            match transaction.rollback().await {
+                Ok(()) => {}
+                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                    return AttemptResult::Unknown;
+                }
+                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
             }
             AttemptResult::RolledBack(outcome)
         }
@@ -3004,19 +3020,22 @@ where
             ChunkFailure::RetryReservation,
         ));
     };
-    if transaction.rollback().await.is_err() {
-        return AttemptResult::RollbackFailed(None);
+    match transaction.rollback().await {
+        Ok(()) => {}
+        Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+            return AttemptResult::Unknown;
+        }
+        Err(_) => return AttemptResult::RollbackFailed(None),
     }
-    if scope.stop.is_stop_requested() {
-        return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
-    }
+    let listener_context =
+        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
 
     // A replay can fail at a different operation. End its previously
     // entered retry callback scope before opening another one.
     if let Some(key) = buffer.retry.as_ref().map(|pending| pending.key)
         && let Some(outcome) = complete_retry(
             components,
-            scope.listener_context(),
+            listener_context,
             &mut buffer.retry,
             state,
             key,
@@ -3025,6 +3044,10 @@ where
         .await
     {
         return AttemptResult::RolledBack(outcome);
+    }
+
+    if scope.retry_stop.is_stop_requested() {
+        return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
 
     let reservation = RetryReservation::new(
@@ -3066,7 +3089,6 @@ where
         .with_summary(request.fault.summary()),
     ));
 
-    let listener_context = scope.listener_context();
     let before = components
         .item_listeners
         .before_retry(request.fault, listener_context)
@@ -3081,7 +3103,7 @@ where
         entered: before.entered(),
     });
 
-    if scope.stop.is_stop_requested() {
+    if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
     emit(ChunkRuntimeEvent::Fault(
@@ -3095,7 +3117,7 @@ where
     ));
     if fault_runtime
         .sleeper()
-        .sleep(request.delay, scope.stop)
+        .sleep(request.delay, scope.retry_stop)
         .await
         == BackoffOutcome::Stopped
     {
@@ -3110,7 +3132,7 @@ where
         ));
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
-    if scope.stop.is_stop_requested() {
+    if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
     AttemptResult::Replay

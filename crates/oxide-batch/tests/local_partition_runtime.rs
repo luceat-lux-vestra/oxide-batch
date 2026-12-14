@@ -2,6 +2,9 @@
 
 #![allow(clippy::panic)]
 
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
+
 use std::error::Error;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -690,5 +693,120 @@ async fn repeated_partition_runs_leave_no_active_worker() -> Result<(), Box<dyn 
                 .all(|partition| partition.status == BatchStatus::Completed)
         );
     }
+    Ok(())
+}
+
+fn plan_with_drain_siblings(
+    name: &JobName,
+    partitions: u16,
+    concurrency: u8,
+    manager_controls: StartControls,
+    worker_controls: StartControls,
+) -> Result<oxide_batch::CompiledExecutionPlan, Box<dyn Error>> {
+    let manager = NodeId::new("partitioned")?;
+    let worker = StepNode::new(
+        NodeId::new("worker")?,
+        StepName::new("worker")?,
+        StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
+    )
+    .with_start_controls(worker_controls);
+    Ok(FlowGraph::new(manager.clone())
+        .with_node(FlowNode::partitioned_step(
+            oxide_batch::PartitionedStepNode::new(
+                manager.clone(),
+                StepName::new("partitioned")?,
+                worker,
+                ComponentRevision::new("partitioner-v1")?,
+                ComponentRevision::new("canonical-v1")?,
+                PartitionCount::new(partitions)?,
+                PartitionBudget::new(concurrency, u32::from(concurrency) + 1)?,
+            )
+            .with_start_controls(manager_controls)
+            .with_failure_policy(oxide_batch::LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_sequence(manager, FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(name, DefinitionRevision::new("v1")?)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partition_committed_unknown_survives_sibling_error() -> Result<(), Box<dyn Error>> {
+    let name = JobName::new("partition-unknown-sibling-error")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let job = FlowJob::new(
+        name.clone(),
+        plan_with_drain_siblings(
+            &name,
+            2,
+            1,
+            StartControls::default(),
+            StartControls::default(),
+        )?,
+    )?
+    .with_partitioned_tasklet(
+        NodeId::new("partitioned")?,
+        partition_plan_factory(&["alpha", "beta"])?,
+        worker_factory(Arc::clone(&calls), |key| {
+            if key == "alpha" {
+                WorkerOutcome::Unknown
+            } else {
+                WorkerOutcome::Fail
+            }
+        })?,
+    )?;
+
+    let (clock, ids, repository) = infrastructure();
+    let unavailable = failure_ids::WithoutFailureIds(ids.as_ref());
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), &unavailable);
+
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+
+    let error = launcher
+        .launch(&job, &parameters, &stop)
+        .await
+        .err()
+        .ok_or("incomplete partition produced a report")?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    assert!(matches!(
+        launcher.launch(&job, &parameters, &stop).await,
+        Err(FlowRuntimeError::Repository(
+            RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown,
+                ..
+            }
+        ))
+    ));
+
+    assert!(matches!(
+        error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+        Some(FlowRuntimeError::Repository(RepositoryError::Identifier(_)))
+    ));
+
+    let key = oxide_batch::JobInstanceKey::new(name, &parameters);
+    let mut unit = repository.begin().await?;
+    let instance = unit
+        .find_job_instance(&key)
+        .await?
+        .ok_or("instance missing")?;
+    let parent = unit
+        .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
+        .await?
+        .ok_or("parent missing")?;
+
+    assert_eq!(parent.execution().metadata().status(), BatchStatus::Unknown,);
+
+    let children = unit.step_partition_plan(parent.execution().id()).await?;
+    assert!(
+        children
+            .iter()
+            .any(|child| child.status() == BatchStatus::Unknown)
+    );
+    unit.rollback().await?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
