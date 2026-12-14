@@ -1,0 +1,152 @@
+name: Research - M6 just-in-time grouped prebuild fingerprint screen (767)
+on:
+  push:
+    branches: ['exp/767-m6-x64-cache-screen']
+    paths: ['.github/workflows/research-767-m6-jit-grouped-prebuild.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    name: PG18 shard0 (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["18"]
+        variant: [baseline, jit-grouped]
+    services:
+      postgres:
+        # matrix.postgres is a checked-in 15/18 allowlist. The matching official
+        # multi-arch image digests are immutable; an unsupported value resolves
+        # to a deliberately invalid digest and fails before campaign execution.
+        image: postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }} # zizmor: ignore[unpinned-images]
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oxide_batch_m6_conformance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname oxide_batch_m6_conformance"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      OXIDEBATCH_CAMPAIGN_DIR: target/m6-campaigns
+      OXIDEBATCH_CAMPAIGN_MATRIX: postgres-${{ matrix.postgres }}
+      OXIDEBATCH_POSTGRES_ADMIN_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      OXIDEBATCH_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve stable and verify original contract
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          bash .github/scripts/ensure-stable-rust.sh
+          ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
+          git status --porcelain
+          nproc
+          free -b
+      - name: Run unchanged PG18 shard0 campaign
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          test ! -e target
+          export M6_REAL_CARGO="$(command -v cargo)"
+          export M6_WRAPPER_STATE="$RUNNER_TEMP/m6-wrapper-calls.jsonl"
+          export M6_WRAPPER_VARIANT="$VARIANT"
+          mkdir -p "$RUNNER_TEMP/m6-cargo-wrapper"
+          cat > "$RUNNER_TEMP/m6-cargo-wrapper/cargo" <<'PY'
+          #!/usr/bin/env python3
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+
+          real = os.environ["M6_REAL_CARGO"]
+          args = sys.argv[1:]
+          if not args or args[0] != "test":
+              os.execv(real, [real, *args])
+          if args[:2] != ["test", "--package"] or args[3] != "--all-features":
+              raise SystemExit(f"unexpected M6 cargo test command: {args!r}")
+          package = args[2]
+          if args[4:] == ["--lib", "--", "--test-threads", "1"]:
+              name = "__lib"
+          elif len(args) == 9 and args[4] == "--test" and args[6:] == ["--", "--test-threads", "1"]:
+              name = args[5]
+          else:
+              raise SystemExit(f"unexpected M6 test selector: {args!r}")
+
+          source = Path("xtask/src/m6_conformance.rs").read_text()
+          block = source.split("const TARGETS: &[(&str, &str)] = &[", 1)[1].split("];", 1)[0]
+          targets = re.findall(r'\("([^"]+)", "([^"]+)"\)', block)
+          assert len(targets) == len(set(targets)) == 45
+          expected = targets[::2]
+          state = Path(os.environ["M6_WRAPPER_STATE"])
+          prior = [tuple(json.loads(line)) for line in state.read_text().splitlines()] if state.exists() else []
+          assert len(prior) < len(expected) and expected[len(prior)] == (package, name)
+          first_integration = name != "__lib" and not any(p == package and n != "__lib" for p, n in prior)
+          env = os.environ.copy()
+          if first_integration or name == "__lib":
+              env["CARGO_LOG"] = "cargo::core::compiler::fingerprint=info"
+          if first_integration and os.environ["M6_WRAPPER_VARIANT"] == "jit-grouped":
+              # Same environment and feature graph as the upcoming original
+              # invocation, and no intervening build of another package.
+              names = [n for p, n in expected if p == package and n != "__lib"]
+              grouped = ["test", "--package", package, "--all-features", "--no-run"]
+              for target in names:
+                  grouped.extend(["--test", target])
+              begin = time.monotonic()
+              print("M6_JIT_PREBUILD_START", package, json.dumps(grouped), file=sys.stderr, flush=True)
+              subprocess.run([real, *grouped], env=env, stdout=sys.stderr, check=True)
+              print("M6_JIT_PREBUILD_END", package, round((time.monotonic()-begin)*1000),
+                    file=sys.stderr, flush=True)
+          with state.open("a") as f:
+              f.write(json.dumps([package, name]) + "\n")
+          print("M6_ORIGINAL_CALL", package, name, file=sys.stderr, flush=True)
+          os.execve(real, [real, *args], env)
+          PY
+          chmod +x "$RUNNER_TEMP/m6-cargo-wrapper/cargo"
+          export PATH="$RUNNER_TEMP/m6-cargo-wrapper:$PATH"
+          begin="$(date +%s%N)"
+          ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2
+          echo "TOTAL_PREBUILD_AND_CAMPAIGN_MS=$((($(date +%s%N)-begin)/1000000))"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          source = Path("xtask/src/m6_conformance.rs").read_text()
+          block = source.split("const TARGETS: &[(&str, &str)] = &[", 1)[1].split("];", 1)[0]
+          expected = re.findall(r'\("([^"]+)", "([^"]+)"\)', block)[::2]
+          actual = [tuple(json.loads(line)) for line in Path(os.environ["M6_WRAPPER_STATE"]).read_text().splitlines()]
+          assert actual == expected and len(actual) == 23
+          print("ORIGINAL_CARGO_CALLS", len(actual))
+          PY
+          du -sb target
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          report = json.loads(Path("target/m6-campaigns/m6-conformance-shard-0.json").read_text())
+          assert report["passed"] and not report["violations"]
+          targets = report["targets"]
+          assert len(targets) == 23 and len({(t["package"],t["target"]) for t in targets}) == 23
+          assert all(t["succeeded"] and t["ignored"] == 0 and t["tests"] == len(t["results"]) > 0 and all(x == "ok" for x in t["results"].values()) for t in targets)
+          proof = sorted(targets, key=lambda t: (t["package"], t["target"]))
+          print("SHARD_PROOF", len(targets), sum(t["tests"] for t in targets), hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest())
+          PY
+          test -z "$(git status --porcelain)"
+      - name: Retain research shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: research-m6-jit-grouped-pg18-shard0-${{ matrix.variant }}
+          path: target/m6-campaigns/m6-conformance-shard-0.json
+          if-no-files-found: warn
+          retention-days: 7
