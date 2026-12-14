@@ -1654,3 +1654,172 @@ async fn ordinary_terminal_failure_uses_reserved_job_id_with_untaken_fault_leaf(
     assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+struct RejectFirstSplitStart<'a>(&'a InMemoryJobRepository);
+
+impl oxide_batch::FlowEventSink for RejectFirstSplitStart<'_> {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
+            && event.source_node_id().as_str() == "prepare"
+        {
+            self.0.inject_next_flow_step_start_limit();
+        }
+    }
+}
+
+struct CompleteSplitTasklet(Arc<AtomicUsize>);
+
+impl oxide_batch::Tasklet for CompleteSplitTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(TaskletOutcome::Completed)
+        })
+    }
+}
+
+#[tokio::test]
+async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<(), Box<dyn Error>>
+{
+    use oxide_batch::{
+        ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch,
+        SplitBudget, SplitNode, StepComponents, StepNode, TaskletStep, TaskletStepFactory,
+    };
+
+    let name = JobName::new("split-start-limit-reserved-id")?;
+    let prepare = NodeId::new("prepare")?;
+    let leaf = NodeId::new("custom")?;
+    let split = NodeId::new("parallel")?;
+    let join = NodeId::new("joined")?;
+    let policy = retry_policy()?;
+    let custom = |id, name: &str| -> Result<CustomLeafNode, Box<dyn Error>> {
+        Ok(CustomLeafNode::new(
+            id,
+            StepName::new(name)?,
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+        ))
+    };
+    let branches = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            Ok(SplitBranch::new(vec![StepNode::new(
+                NodeId::new(name)?,
+                StepName::new(name)?,
+                StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
+            )]))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::custom_leaf(custom(
+            prepare.clone(),
+            "prepare-step",
+        )?))
+        .with_node(FlowNode::custom_leaf(
+            custom(leaf.clone(), "custom-step")?.with_fault_policy(policy.clone()),
+        ))
+        .with_node(FlowNode::split(
+            SplitNode::new(split.clone(), branches, join.clone(), SplitBudget::new(1, 2)?)
+                .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_transition(FlowTransition::new(
+            prepare.clone(),
+            ExitPattern::new("COMPLETED")?,
+            FlowTarget::Node(split),
+        ))
+        .with_transition(FlowTransition::new(
+            prepare.clone(),
+            ExitPattern::new("FAILED")?,
+            FlowTarget::Node(leaf.clone()),
+        ))
+        .with_transition(FlowTransition::new(
+            join,
+            ExitPattern::new("*")?,
+            FlowTarget::Terminal(TerminalKind::Fail),
+        ))
+        .with_sequence(leaf.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+    let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
+    let store = Arc::new(InMemoryFaultState::new_custom_leaf(
+        policy.retry_state_limit(),
+        RetryStateLimit::new(1)?,
+    ));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store,
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let mut job = FlowJob::new(name, plan)?
+        .with_custom_leaf_registration(
+            prepare,
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                Arc::new(StatefulHandler {
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                    next: Arc::new(AtomicUsize::new(0)),
+                }),
+            ),
+        )?
+        .with_custom_leaf_registration(
+            leaf,
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                handler.clone(),
+            )
+            .with_fault_runtime(runtime),
+        )?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    for name in ["first", "second"] {
+        let step_name = StepName::new(name)?;
+        let factory_name = step_name.clone();
+        let calls = Arc::clone(&calls);
+        job = job.with_split_tasklet_factory(
+            NodeId::new(name)?,
+            TaskletStepFactory::new(step_name, move || {
+                TaskletStep::new(
+                    factory_name.clone(),
+                    Arc::new(CompleteSplitTasklet(Arc::clone(&calls))),
+                )
+            }),
+        )?;
+    }
+
+    let (clock, ids, repository) = infrastructure();
+    let limited = LimitedFailureIds {
+        delegate: ids.as_ref(),
+        remaining: AtomicUsize::new(1),
+    };
+    let sink = RejectFirstSplitStart(&repository);
+    let (_, stop) = StopSource::new();
+    let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+        .with_event_sink(&sink)
+        .launch(&job, &JobParameters::new(), &stop)
+        .await?;
+    assert!(matches!(
+        report.outcome(),
+        FlowExecutionOutcome::Failed(FlowFailure::StartLimitExceeded { node, .. })
+            if node.as_str() == "first"
+    ));
+    assert_eq!(
+        report.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert!(report.job_execution().metadata().failure().is_some());
+    assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+    Ok(())
+}

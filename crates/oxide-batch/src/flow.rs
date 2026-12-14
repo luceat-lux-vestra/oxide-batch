@@ -3656,7 +3656,10 @@ impl<'a> FlowLauncher<'a> {
                     ));
                     status = BatchStatus::Failed;
                     exit_status = ExitStatus::failed();
-                    failure = Some(self.next_failure_summary(FailureCategory::IllegalTransition)?);
+                    failure = Some(self.job_failure_summary(
+                        FailureCategory::IllegalTransition,
+                        retry_boundary_id,
+                    )?);
                     flow_failure = Some(FlowFailure::StartLimitExceeded {
                         node: compiled.id().clone(),
                         limit,
