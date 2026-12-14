@@ -865,3 +865,102 @@ async fn unknown_worker_publication_failure_preserves_parent_unknown()
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+struct RejectSiblingStartTasklet {
+    repository: InMemoryJobRepository,
+    calls: Arc<AtomicUsize>,
+    unknown: bool,
+}
+
+impl Tasklet for RejectSiblingStartTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.repository.inject_next_flow_step_start_limit();
+            Ok(if self.unknown {
+                TaskletOutcome::CommitOutcomeUnknown
+            } else {
+                TaskletOutcome::Completed
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partition_unknown_outranks_sibling_start_limit() -> Result<(), Box<dyn Error>> {
+    exercise_sibling_start_limit(true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partition_known_completion_keeps_sibling_start_limit_failure()
+-> Result<(), Box<dyn Error>> {
+    exercise_sibling_start_limit(false).await
+}
+
+async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error>> {
+    let name = JobName::new("partition-sibling-start-limit")?;
+    let (clock, ids, repository) = infrastructure();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step_name = StepName::new("worker")?;
+    let factory_name = step_name.clone();
+    let fixture_repository = repository.clone();
+    let fixture_calls = Arc::clone(&calls);
+    let factory = PartitionTaskletFactory::new(step_name, move |_input| {
+        TaskletStep::new(
+            factory_name.clone(),
+            Arc::new(RejectSiblingStartTasklet {
+                repository: fixture_repository.clone(),
+                calls: Arc::clone(&fixture_calls),
+                unknown,
+            }),
+        )
+    });
+    let job = FlowJob::new(
+        name.clone(),
+        plan_with_drain_siblings(
+            &name,
+            2,
+            1,
+            StartControls::default(),
+            StartControls::default(),
+        )?,
+    )?
+    .with_partitioned_tasklet(
+        NodeId::new("partitioned")?,
+        partition_plan_factory(&["alpha", "beta"])?,
+        factory,
+    )?;
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+    let result = launcher.launch(&job, &parameters, &stop).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    if unknown {
+        let error = result.err().ok_or("UNKNOWN lost to start limit")?;
+        assert!(matches!(
+            error.source().and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+            Some(FlowRuntimeError::Repository(RepositoryError::StartLimitExceeded { .. }))
+        ));
+        assert!(matches!(
+            launcher.launch(&job, &parameters, &stop).await,
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
+        ));
+    } else {
+        let report = result?;
+        assert!(matches!(
+            report.outcome(),
+            FlowExecutionOutcome::Failed(FlowFailure::StartLimitExceeded { .. })
+        ));
+        assert_eq!(report.job_execution().metadata().status(), BatchStatus::Failed);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}

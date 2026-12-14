@@ -52,6 +52,7 @@ pub struct InMemoryJobRepository {
     ids: Arc<dyn IdGenerator>,
     fail_next_partition_aggregate_commit: Arc<AtomicBool>,
     fail_next_partition_publication: Arc<AtomicBool>,
+    reject_next_flow_step_start: Arc<AtomicBool>,
     fail_next_step_terminal_commit: Arc<AtomicBool>,
     lose_next_step_terminal_ack: Arc<AtomicBool>,
     fail_next_repeat_commit: Arc<AtomicBool>,
@@ -68,6 +69,7 @@ impl InMemoryJobRepository {
             ids,
             fail_next_partition_aggregate_commit: Arc::new(AtomicBool::new(false)),
             fail_next_partition_publication: Arc::new(AtomicBool::new(false)),
+            reject_next_flow_step_start: Arc::new(AtomicBool::new(false)),
             fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
             lose_next_step_terminal_ack: Arc::new(AtomicBool::new(false)),
             fail_next_repeat_commit: Arc::new(AtomicBool::new(false)),
@@ -87,6 +89,15 @@ impl InMemoryJobRepository {
     /// Rejects the next worker result publication before mutation.
     pub fn inject_next_partition_publication_failure(&self) {
         self.fail_next_partition_publication
+            .store(true, Ordering::Release);
+    }
+
+    /// Injects one start-limit rejection at the next flow-step admission.
+    ///
+    /// This fault fixture isolates the runtime's sibling-error arbitration
+    /// from the independent historical start-count enforcement.
+    pub fn inject_next_flow_step_start_limit(&self) {
+        self.reject_next_flow_step_start
             .store(true, Ordering::Release);
     }
 
@@ -2325,7 +2336,8 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 })
                 .filter(|step_id| self.staged.step_logical_ids.get(step_id) == Some(node_id))
                 .count();
-            if u64::try_from(historical_starts).unwrap_or(u64::MAX) >= u64::from(start_limit.get())
+            if self.repository.reject_next_flow_step_start.swap(false, Ordering::AcqRel)
+                || u64::try_from(historical_starts).unwrap_or(u64::MAX) >= u64::from(start_limit.get())
             {
                 return Err(RepositoryError::StartLimitExceeded {
                     instance_id,
