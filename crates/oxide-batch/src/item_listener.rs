@@ -79,8 +79,10 @@ impl<'a> ItemListenerContext<'a> {
 pub enum RetryOutcome {
     /// A re-invocation succeeded.
     Recovered,
-    /// A re-invocation failed again.
+    /// A re-invocation failed again or its success could not be established.
     Failed,
+    /// The reserved re-invocation was not performed or stopped before completion.
+    Cancelled,
 }
 
 /// Observes reader invocations for one item.

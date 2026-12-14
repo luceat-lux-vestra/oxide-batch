@@ -1341,6 +1341,17 @@ struct PendingRetry {
     key: RetryKey,
     fault: FaultDescriptor,
     entered: usize,
+    completion: RetryOutcome,
+}
+
+fn record_retry_completion(
+    retry: &mut Option<PendingRetry>,
+    key: RetryKey,
+    completion: RetryOutcome,
+) {
+    if let Some(pending) = retry.as_mut().filter(|pending| pending.key == key) {
+        pending.completion = completion;
+    }
 }
 
 /// Chunk-scoped work that survives a rollback and its replay.
@@ -1660,12 +1671,26 @@ where
     let mut sequence = ChunkCount::ZERO;
     loop {
         if stop.is_stop_requested() {
-            return state.report(ChunkExecutionOutcome::Stopped, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                ChunkExecutionOutcome::Stopped,
+            )
+            .await;
         }
         sequence = match sequence.checked_increment() {
             Ok(value) => value,
             Err(_) => {
-                return state.report(ChunkExecutionOutcome::Failed(ChunkFailure::Count), None);
+                return report_pending_retry_exit(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    state,
+                    ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+                )
+                .await;
             }
         };
         let listener_context = ChunkListenerContext::new(sequence, state.committed_counts, stop);
@@ -1673,10 +1698,24 @@ where
         if let Some(failure) = run_before_listeners(listeners, listener_context).await {
             let outcome = listener_failure_outcome(failure.kind());
             state.listener_failures.push(failure);
-            return state.report(outcome, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                outcome,
+            )
+            .await;
         }
         if stop.is_stop_requested() {
-            return state.report(ChunkExecutionOutcome::Stopped, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                ChunkExecutionOutcome::Stopped,
+            )
+            .await;
         }
 
         let begun = match transaction_context {
@@ -1689,6 +1728,13 @@ where
                 ChunkTransactionError::NotCommitted
                 | ChunkTransactionError::ComponentStateUnsupported,
             ) => {
+                let _ = close_pending_retry(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 // No transaction ever began this attempt, so its
                 // `begin_chunk` never ran either -- `not_begun` reports this
                 // truthfully rather than invoking `end_chunk` for a `begin`
@@ -1704,7 +1750,7 @@ where
                 .await;
             }
             Err(ChunkTransactionError::CommitOutcomeUnknown) => {
-                let _ = finish_unknown(
+                let _ = close_pending_retry(
                     components,
                     ItemListenerContext::new(correlation, sequence, stop),
                     &mut buffer.retry,
@@ -1758,9 +1804,17 @@ where
         )
         .await;
         drop(transaction);
+        let retry_context = ItemListenerContext::new(correlation, sequence, stop);
 
         match result {
             AttemptResult::Committed { counts, receipt } => {
+                let retry_failure = close_pending_retry(
+                    components,
+                    retry_context,
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 let Ok(next_counts) = state.committed_counts.checked_add(counts) else {
                     return finish_failed_attempt(
                         listeners,
@@ -1856,12 +1910,18 @@ where
                         original,
                     );
                 }
+                if let Some(failure) = retry_failure {
+                    return state.report(
+                        failure,
+                        terminal_outcome.or(Some(ChunkExecutionOutcome::Completed)),
+                    );
+                }
                 if let Some(outcome) = terminal_outcome {
                     return state.report(outcome, None);
                 }
             }
             AttemptResult::Replay => {
-                if let Err(report) = record_rolled_back_attempt(
+                if let Err(mut report) = record_rolled_back_attempt(
                     listeners,
                     policy_attempt,
                     listener_context,
@@ -1870,10 +1930,25 @@ where
                 )
                 .await
                 {
+                    let _ = close_pending_retry(
+                        components,
+                        retry_context,
+                        &mut buffer.retry,
+                        &mut state,
+                    )
+                    .await;
+                    report.item_listener_failures.append(&mut state.item_listener_failures);
                     return *report;
                 }
             }
             AttemptResult::RolledBack(ChunkExecutionOutcome::Completed) => {
+                let retry_failure = close_pending_retry(
+                    components,
+                    retry_context,
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 // The final chunk read nothing, so its unused transaction rolls
                 // back without counting as a rolled-back attempt.
                 emit(ChunkRuntimeEvent::RolledBack(sequence));
@@ -1898,24 +1973,19 @@ where
                         None,
                     );
                 }
+                if let Some(failure) = retry_failure {
+                    return state.report(failure, Some(ChunkExecutionOutcome::Completed));
+                }
                 return state.report(ChunkExecutionOutcome::Completed, None);
             }
-            AttemptResult::RolledBack(mut outcome) => {
-                // A retry may have entered its listeners before shutdown
-                // cancelled backoff. The transaction is already rolled back.
-                if let Some(key) = buffer.retry.as_ref().map(|pending| pending.key)
-                    && let Some(listener_outcome) = complete_retry(
-                        components,
-                        scope.listener_context(),
-                        &mut buffer.retry,
-                        &mut state,
-                        key,
-                        RetryOutcome::Failed,
-                    )
-                    .await
-                {
-                    outcome = listener_outcome;
-                }
+            AttemptResult::RolledBack(outcome) => {
+                let retry_failure = close_pending_retry(
+                    components,
+                    retry_context,
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 state.rollback_count = state.rollback_count.saturating_add(1);
                 state.terminal_rollback = true;
                 state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
@@ -1932,17 +2002,28 @@ where
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
-                return finish_failed_attempt(
+                let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,
                     listener_context,
                     attempt_outcome,
-                    outcome,
+                    retry_failure.unwrap_or(outcome),
                     &mut state,
                 )
                 .await;
+                if retry_failure.is_some() {
+                    report.original_outcome = Some(outcome);
+                }
+                return report;
             }
             AttemptResult::RollbackFailed(original) => {
+                let _ = close_pending_retry(
+                    components,
+                    retry_context,
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 // Rollback failure must never suppress a policy lifecycle
                 // this attempt already began: the transaction's fate is no
                 // longer knowable, so `end_chunk` observes `Unknown` rather
@@ -1963,9 +2044,9 @@ where
                 );
             }
             AttemptResult::Unknown => {
-                let _ = finish_unknown(
+                let _ = close_pending_retry(
                     components,
-                    scope.listener_context(),
+                    retry_context,
                     &mut buffer.retry,
                     &mut state,
                 )
@@ -2305,7 +2386,17 @@ where
             return Verdict::Terminal(item_listener_outcome(failure.kind()));
         }
 
-        match invoke_reader(reader, ReadContext::new(scope.stop)).await {
+        let invoked = invoke_reader(reader, ReadContext::new(scope.stop)).await;
+        record_retry_completion(
+            &mut buffer.retry,
+            key,
+            match &invoked {
+                Invoked::Completed(ReadOutcome::Stopped) => RetryOutcome::Cancelled,
+                Invoked::Completed(_) => RetryOutcome::Recovered,
+                _ => RetryOutcome::Failed,
+            },
+        );
+        match invoked {
             Invoked::Completed(ReadOutcome::Item(item)) => {
                 let failures = components
                     .item_listeners
@@ -2335,7 +2426,22 @@ where
                 });
                 buffer.read_ordinal = buffer.read_ordinal.saturating_add(1);
             }
-            Invoked::Completed(ReadOutcome::EndOfInput) => buffer.end_of_input = true,
+            Invoked::Completed(ReadOutcome::EndOfInput) => {
+                if let Some(outcome) = complete_retry(
+                    components,
+                    listener_context,
+                    &mut buffer.retry,
+                    state,
+                    key,
+                    RetryOutcome::Recovered,
+                )
+                .await
+                {
+                    return Verdict::Terminal(outcome);
+                }
+                resolve_key(components, key).await;
+                buffer.end_of_input = true;
+            }
             Invoked::Completed(ReadOutcome::Stopped) => {
                 return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
             }
@@ -2359,13 +2465,7 @@ where
                     error.category(),
                 ) else {
                     if unknown {
-                        return finish_unknown(
-                            components,
-                            listener_context,
-                            &mut buffer.retry,
-                            state,
-                        )
-                        .await;
+                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
@@ -2377,8 +2477,7 @@ where
                     .await;
                 if unknown {
                     state.item_listener_failures.extend(failures);
-                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
-                        .await;
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                 }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
@@ -2499,6 +2598,15 @@ where
             ProcessContext::new(scope.stop),
         )
         .await;
+        record_retry_completion(
+            &mut buffer.retry,
+            key,
+            match &invoked {
+                Invoked::Completed(ProcessOutcome::Stopped) => RetryOutcome::Cancelled,
+                Invoked::Completed(_) => RetryOutcome::Recovered,
+                _ => RetryOutcome::Failed,
+            },
+        );
         match invoked {
             Invoked::Completed(ProcessOutcome::Item(output)) => {
                 let failures = components
@@ -2581,13 +2689,7 @@ where
                     error.category(),
                 ) else {
                     if unknown {
-                        return finish_unknown(
-                            components,
-                            listener_context,
-                            &mut buffer.retry,
-                            state,
-                        )
-                        .await;
+                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
@@ -2604,8 +2706,7 @@ where
                     .await;
                 if unknown {
                     state.item_listener_failures.extend(failures);
-                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
-                        .await;
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                 }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
@@ -2726,7 +2827,17 @@ where
     }
 
     let write_context = WriteContext::with_resources(scope.stop, transaction.writer_resources());
-    match invoke_writer(components.writer, &outputs.values, write_context).await {
+    let invoked = invoke_writer(components.writer, &outputs.values, write_context).await;
+    record_retry_completion(
+        &mut buffer.retry,
+        key,
+        match &invoked {
+            Invoked::Completed(WriteOutcome::Stopped) => RetryOutcome::Cancelled,
+            Invoked::Completed(_) => RetryOutcome::Recovered,
+            _ => RetryOutcome::Failed,
+        },
+    );
+    match invoked {
         Invoked::Completed(WriteOutcome::Written) => {
             let failures = components
                 .item_listeners
@@ -2780,8 +2891,7 @@ where
                 error.category(),
             ) else {
                 if unknown {
-                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
-                        .await;
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
                 }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
@@ -2793,8 +2903,7 @@ where
                 .await;
             if unknown {
                 state.item_listener_failures.extend(failures);
-                return finish_unknown(components, listener_context, &mut buffer.retry, state)
-                    .await;
+                return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
             }
             if let Some(first) = failures.first().copied() {
                 state.item_listener_failures.extend(failures);
@@ -3047,16 +3156,8 @@ where
 
     // A replay can fail at a different operation. End its previously
     // entered retry callback scope before opening another one.
-    if let Some(key) = buffer.retry.as_ref().map(|pending| pending.key)
-        && let Some(outcome) = complete_retry(
-            components,
-            listener_context,
-            &mut buffer.retry,
-            state,
-            key,
-            RetryOutcome::Failed,
-        )
-        .await
+    if let Some(outcome) =
+        close_pending_retry(components, listener_context, &mut buffer.retry, state).await
     {
         return AttemptResult::RolledBack(outcome);
     }
@@ -3115,6 +3216,7 @@ where
         key: request.key,
         fault: request.fault,
         entered: before.entered(),
+        completion: RetryOutcome::Cancelled,
     });
 
     if scope.retry_stop.is_stop_requested() {
@@ -3180,35 +3282,44 @@ where
     Some(item_listener_outcome(first.kind()))
 }
 
-/// Ends an uncertain attempt without consulting optional fault policy.
-async fn finish_unknown<I, O, P, W>(
+/// Closes the entered retry scope with its actual re-invocation disposition.
+async fn close_pending_retry<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
     listener_context: ItemListenerContext<'_>,
     retry: &mut Option<PendingRetry>,
     state: &mut ExecutionState,
-) -> Verdict
+) -> Option<ChunkExecutionOutcome>
 where
     I: Send + Sync,
     O: Send + Sync,
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
-    // An entered retry scope still needs its completion notification, but
-    // listener failure cannot establish the uncertain transaction's fate.
-    // Terminal uncertainty ends the pending retry scope even if replay
-    // encountered uncertainty at a different operation key.
-    if let Some(key) = retry.as_ref().map(|pending| pending.key) {
-        let _ = complete_retry(
-            components,
-            listener_context,
-            retry,
-            state,
-            key,
-            RetryOutcome::Failed,
-        )
-        .await;
+    let pending = retry.as_ref()?;
+    let (key, completion) = (pending.key, pending.completion);
+    complete_retry(components, listener_context, retry, state, key, completion).await
+}
+
+async fn report_pending_retry_exit<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    context: ItemListenerContext<'_>,
+    retry: &mut Option<PendingRetry>,
+    mut state: ExecutionState,
+    outcome: ChunkExecutionOutcome,
+) -> ChunkExecutionReport
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    let listener_outcome = close_pending_retry(components, context, retry, &mut state).await;
+    if outcome == ChunkExecutionOutcome::Stopped
+        && let Some(failure) = listener_outcome
+    {
+        return state.report(failure, Some(outcome));
     }
-    Verdict::Terminal(ChunkExecutionOutcome::Unknown)
+    state.report(outcome, None)
 }
 
 /// Decides one fault and runs the exhaustion callback when the budget is spent.

@@ -982,6 +982,50 @@ fn backoff_uses_injected_monotonic_time() {
 
 #[test]
 fn stop_during_backoff_consumes_reservation_without_reinvoke() {
+    exercise_stop_during_backoff(false);
+}
+
+#[test]
+fn cancelled_retry_listener_error_preserves_stopped_disposition() {
+    exercise_stop_during_backoff(true);
+}
+
+struct CancelledRetryListener {
+    trace: Trace,
+    fail: bool,
+}
+
+impl oxide_batch::RetryListener for CancelledRetryListener {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_retry:{outcome:?}"));
+        if context.stop_token().is_stop_requested() {
+            self.trace.record("retry:live-stop");
+        }
+        Box::pin(async move {
+            if self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn exercise_stop_during_backoff(fail: bool) {
     let trace = Trace::default();
     let (source, stop) = StopSource::new();
     let (writer, _batches) = Writer::new(trace.clone());
@@ -1012,21 +1056,33 @@ fn stop_during_backoff_consumes_reservation_without_reinvoke() {
     ))
     .with_item_listeners(
         ItemListenerSet::new()
-            .with_retry_listener(Arc::new(RetryTracer {
+            .with_retry_listener(Arc::new(CancelledRetryListener {
                 trace: trace.clone(),
+                fail,
             }))
             .expect("registration is bounded"),
-    );
+    )
+    .with_chunk_listener(Arc::new(ChunkTracer {
+        trace: trace.clone(),
+    }));
 
     let report = block_on(step.execute(&correlation(), &stop));
 
-    assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    if fail {
+        assert_eq!(report.original_outcome(), Some(ChunkExecutionOutcome::Stopped));
+        assert_eq!(report.item_listener_failures().len(), 1);
+        assert!(matches!(report.outcome(), ChunkExecutionOutcome::Failed(_)));
+    } else {
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    }
+    assert_eq!(trace.count("chunk:after:Stopped"), 1);
+    assert_eq!(trace.count("retry:live-stop"), 1);
     // The reservation is consumed even though the component never ran again.
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.rollback_count(), 1);
     assert_eq!(report.rolled_back_chunks().get(), 1);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("writer"), 1);
     assert_eq!(sleeper.recorded(), [Duration::from_millis(20)]);
     assert_eq!(report.committed_chunks().get(), 0);
@@ -1724,7 +1780,7 @@ fn replay_unknown_closes_pending_retry_at_different_key() {
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.skip_counts().write(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("retry_exhausted"), 0);
     assert_eq!(report.item_listener_failures().len(), 1);
     assert_redacted(&report);
@@ -1813,7 +1869,8 @@ fn replay_switching_retry_keys_completes_both_scopes() {
     assert_eq!(report.retry_counts().process(), 1);
     assert_eq!(report.skip_counts().write(), 0);
     assert_eq!(trace.count("before_retry"), 2);
-    assert_eq!(trace.count("after_retry:Failed"), 2);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("retry_exhausted"), 0);
     assert_eq!(report.item_listener_failures(), []);
     assert_redacted(&report);
@@ -1888,7 +1945,7 @@ fn replay_begin_unknown_closes_pending_retry() {
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.skip_counts().write(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("retry_exhausted"), 0);
     assert_eq!(report.item_listener_failures().len(), 1);
     assert_redacted(&report);
@@ -3386,7 +3443,7 @@ fn replay_retry_boundary_rollback_unknown() {
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.retry_counts().process(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("retry_exhausted"), 0);
     assert_redacted(&report);
 }
@@ -3441,7 +3498,7 @@ fn replay_retry_boundary_terminal_rollback_unknown() {
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.retry_counts().process(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("retry_exhausted"), 0);
     assert_redacted(&report);
 }
@@ -3500,7 +3557,7 @@ fn replay_retry_boundary_callback_stop() {
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.retry_counts().process(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(sleeper.recorded().len(), 1);
     assert_redacted(&report);
 }

@@ -335,3 +335,11 @@ evidenced by the
 Manifest fingerprint input remains owned by the compiled-plan workstream, so the
 ledger rows stay `Implemented` rather than released `Verified` until a named
 release satisfies the compatibility contract's full evidence profile.
+
+Retry completion reports `Cancelled` when a reserved component re-invocation
+was not performed or stopped before completion. The ordinal stays consumed.
+Cleanup after the transaction boundary observes the live stop token; callbacks
+inside an open transaction retain the configured in-flight mask. A cleanup
+failure cannot replace an authoritative UNKNOWN, and a stopped attempt retains
+its original disposition for chunk observers even if a listener failure becomes
+the report's primary failure.
