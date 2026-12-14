@@ -2450,8 +2450,7 @@ impl<'a> FlowLauncher<'a> {
                                         listener_failures,
                                     ));
                                 }
-                                let failure =
-                                    retry_boundary_summary(error, retry_boundary_id)?;
+                                let failure = retry_boundary_summary(error, retry_boundary_id)?;
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
