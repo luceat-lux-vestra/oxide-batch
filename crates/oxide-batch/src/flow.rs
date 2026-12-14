@@ -4575,7 +4575,12 @@ impl<'a> FlowLauncher<'a> {
                 )
                 .await;
         };
-        let key = custom_leaf_retry_key(fingerprint, compiled, previous_state)?;
+        let key = custom_leaf_retry_key(
+            fingerprint,
+            tasklet_context.correlation().job_instance_id(),
+            compiled,
+            previous_state,
+        )?;
         loop {
             let retry_ordinal = fault
                 .state()
@@ -4822,8 +4827,7 @@ impl<'a> FlowLauncher<'a> {
                         state_failure = true;
                     }
                 }
-                if state_failure
-                    && !matches!(tasklet_outcome, TaskletOutcome::CommitOutcomeUnknown)
+                if state_failure && !matches!(tasklet_outcome, TaskletOutcome::CommitOutcomeUnknown)
                 {
                     (
                         TaskletExecutionOutcome::Failed(TaskletFailure::Error),
@@ -4905,6 +4909,9 @@ impl<'a> FlowLauncher<'a> {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
+                    // Do not fabricate a diagnostic identifier or abandon durable
+                    // UNKNOWN because a secondary diagnostic cannot be allocated.
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => continue,
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -5200,6 +5207,9 @@ impl<'a> FlowLauncher<'a> {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
+                    // Do not fabricate a diagnostic identifier or abandon durable
+                    // UNKNOWN because a secondary diagnostic cannot be allocated.
+                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => continue,
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -5692,6 +5702,7 @@ fn custom_leaf_state_matches(
 
 fn custom_leaf_retry_key(
     fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
     compiled: &crate::CustomLeafNode,
     previous_state: Option<&crate::ExecutionContext>,
 ) -> Result<crate::RetryKey, FlowRuntimeError> {
@@ -5704,8 +5715,16 @@ fn custom_leaf_retry_key(
         }
         None => [0_u8; 32],
     };
+    // A retained reservation belongs to one logical instance and leaf,
+    // not every execution using the same registration and checkpoint.
+    let mut scope = Sha256::new();
+    scope.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
+    hash_field(&mut scope, fingerprint);
+    scope.update(instance_id.get().to_be_bytes());
+    hash_field(&mut scope, compiled.id().as_str().as_bytes());
+    let scope_digest: [u8; 32] = scope.finalize().into();
     Ok(crate::RetryKey::derive(
-        fingerprint,
+        &scope_digest,
         compiled.step_name(),
         FaultPhase::Process,
         &state_digest,

@@ -15,6 +15,8 @@
 #[allow(dead_code)]
 #[path = "support/clock.rs"]
 mod clock;
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
 #[allow(dead_code)]
 #[path = "support/ids.rs"]
 mod ids;
@@ -1500,7 +1502,7 @@ fn writer_unknown_survives_optional_fault_runtime_and_error_listener_failure() {
             assert_eq!(report.committed_counts(), ChunkCounts::default());
             assert_eq!(report.retry_counts().write(), 0);
             assert_eq!(report.skip_counts().write(), 0);
-            assert!(sleeper.recorded().is_empty());
+            assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
             assert_eq!(
                 report.item_listener_failures().len(),
                 usize::from(listener_fails)
@@ -1607,6 +1609,87 @@ fn writer_unknown_after_known_retry_survives_retry_completion_failure() {
 
     assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
     assert_eq!(trace.count("writer"), 2);
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures().len(), 1);
+    assert_redacted(&report);
+}
+
+struct ReplayUnknownProcessor {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for ReplayUnknownProcessor {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        self.trace.record(format!("processor:{item}"));
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(ProcessOutcome::Item(item * 10))
+        } else {
+            Err(ProcessorError::with_category(
+                FailureCategory::UnknownCommit,
+            ))
+        }
+    }
+}
+
+#[test]
+fn replay_unknown_closes_pending_retry_at_different_key() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(FailingRetryCompletion {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplayUnknownProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
     assert_eq!(
         trace.count("rollback"),
         1,
@@ -1809,7 +1892,7 @@ fn read_and_process_unknown_survive_policy_and_error_listener_paths() {
                     report.item_listener_failures().len(),
                     usize::from(listener_fails)
                 );
-                assert!(sleeper.recorded().is_empty());
+                assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
             }
         }
     }
@@ -1884,7 +1967,13 @@ fn unknown_repeat_registration(
 
 #[tokio::test]
 async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
-    for (repeat, step_listener) in [(false, true), (true, false), (true, true)] {
+    for (repeat, step_listener, diagnostic_ids_available) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (false, true, false),
+        (true, true, false),
+    ] {
         let trace = Trace::default();
         let (writer, _batches) = Writer::new(trace.clone());
         let mut step = ChunkStep::new(
@@ -1943,7 +2032,13 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(75));
         let ids = DeterministicIds::new(NonZeroU64::MIN);
         let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
-        let launcher = FlowLauncher::new(&repository, &clock, &ids);
+        let unavailable = failure_ids::WithoutFailureIds(&ids);
+        let launch_ids: &dyn oxide_batch::IdGenerator = if diagnostic_ids_available {
+            &ids
+        } else {
+            &unavailable
+        };
+        let launcher = FlowLauncher::new(&repository, &clock, launch_ids);
         let (_source, stop) = StopSource::new();
         let parameters = JobParameters::new();
         let report = launcher
@@ -1960,13 +2055,16 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
             report.step_executions()[0].metadata().status(),
             oxide_batch::BatchStatus::Unknown
         );
-        assert!(report.decisions().is_empty());
+        assert_eq!(report.decisions(), []);
         assert_eq!(
             trace.count("after_step:Unknown"),
             usize::from(step_listener)
         );
         assert_eq!(trace.count("repeat_after:Unknown"), usize::from(repeat));
-        assert_eq!(report.listener_failures().len(), usize::from(step_listener));
+        assert_eq!(
+            report.listener_failures().len(),
+            usize::from(step_listener && diagnostic_ids_available)
+        );
         assert_eq!(policy_calls.load(Ordering::SeqCst), 0);
         if repeat {
             assert!(matches!(

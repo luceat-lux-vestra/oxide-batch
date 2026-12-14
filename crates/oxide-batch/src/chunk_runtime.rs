@@ -2335,7 +2335,6 @@ where
                             listener_context,
                             &mut buffer.retry,
                             state,
-                            key,
                         )
                         .await;
                     }
@@ -2349,14 +2348,8 @@ where
                     .await;
                 if unknown {
                     state.item_listener_failures.extend(failures);
-                    return finish_unknown(
-                        components,
-                        listener_context,
-                        &mut buffer.retry,
-                        state,
-                        key,
-                    )
-                    .await;
+                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
+                        .await;
                 }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
@@ -2564,7 +2557,6 @@ where
                             listener_context,
                             &mut buffer.retry,
                             state,
-                            key,
                         )
                         .await;
                     }
@@ -2583,14 +2575,8 @@ where
                     .await;
                 if unknown {
                     state.item_listener_failures.extend(failures);
-                    return finish_unknown(
-                        components,
-                        listener_context,
-                        &mut buffer.retry,
-                        state,
-                        key,
-                    )
-                    .await;
+                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
+                        .await;
                 }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
@@ -2765,14 +2751,8 @@ where
                 error.category(),
             ) else {
                 if unknown {
-                    return finish_unknown(
-                        components,
-                        listener_context,
-                        &mut buffer.retry,
-                        state,
-                        key,
-                    )
-                    .await;
+                    return finish_unknown(components, listener_context, &mut buffer.retry, state)
+                        .await;
                 }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
@@ -2784,7 +2764,7 @@ where
                 .await;
             if unknown {
                 state.item_listener_failures.extend(failures);
-                return finish_unknown(components, listener_context, &mut buffer.retry, state, key)
+                return finish_unknown(components, listener_context, &mut buffer.retry, state)
                     .await;
             }
             if let Some(first) = failures.first().copied() {
@@ -3137,7 +3117,6 @@ async fn finish_unknown<I, O, P, W>(
     listener_context: ItemListenerContext<'_>,
     retry: &mut Option<PendingRetry>,
     state: &mut ExecutionState,
-    key: RetryKey,
 ) -> Verdict
 where
     I: Send + Sync,
@@ -3147,15 +3126,19 @@ where
 {
     // An entered retry scope still needs its completion notification, but
     // listener failure cannot establish the uncertain transaction's fate.
-    let _ = complete_retry(
-        components,
-        listener_context,
-        retry,
-        state,
-        key,
-        RetryOutcome::Failed,
-    )
-    .await;
+    // Terminal uncertainty ends the pending retry scope even if replay
+    // encountered uncertainty at a different operation key.
+    if let Some(key) = retry.as_ref().map(|pending| pending.key) {
+        let _ = complete_retry(
+            components,
+            listener_context,
+            retry,
+            state,
+            key,
+            RetryOutcome::Failed,
+        )
+        .await;
+    }
     Verdict::Terminal(ChunkExecutionOutcome::Unknown)
 }
 

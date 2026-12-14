@@ -2,6 +2,9 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
+
 use std::error::Error;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -416,9 +419,11 @@ impl CustomLeafHandler for UncertainLeaf {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let version = if self.wrong_state { 2 } else { 1 };
-            Ok(CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown).with_state(
-                context("example.state", version, 7).expect("valid checkpoint fixture"),
-            ))
+            Ok(
+                CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown).with_state(
+                    context("example.state", version, 7).expect("valid checkpoint fixture"),
+                ),
+            )
         })
     }
 }
@@ -427,7 +432,9 @@ impl CustomLeafHandler for UncertainLeaf {
 async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
 -> Result<(), Box<dyn Error>> {
     for wrong_state in [false, true] {
-        for listener_fails in [false, true] {
+        for (listener_fails, diagnostic_ids_available) in
+            [(false, true), (true, true), (true, false)]
+        {
             let revision = ComponentRevision::new("listener-v1")?;
             let (name, id, plan) = node(
                 "custom-leaf-uncertain",
@@ -456,7 +463,13 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
             let job = FlowJob::new(name, plan)?
                 .with_custom_leaf_registration(id.clone(), registration)?;
             let (clock, ids, repository) = infrastructure();
-            let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+            let unavailable = failure_ids::WithoutFailureIds(ids.as_ref());
+            let launch_ids: &dyn oxide_batch::IdGenerator = if diagnostic_ids_available {
+                ids.as_ref()
+            } else {
+                &unavailable
+            };
+            let launcher = FlowLauncher::new(&repository, clock.as_ref(), launch_ids);
             let (_, stop) = StopSource::new();
             let parameters = JobParameters::new();
             let report = launcher.launch(&job, &parameters, &stop).await?;
@@ -469,8 +482,11 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
                 report.step_executions()[0].metadata().status(),
                 BatchStatus::Unknown
             );
-            assert_eq!(report.listener_failures().len(), usize::from(listener_fails));
-            assert!(report.decisions().is_empty());
+            assert_eq!(
+                report.listener_failures().len(),
+                usize::from(listener_fails && diagnostic_ids_available)
+            );
+            assert_eq!(report.decisions(), []);
             if wrong_state {
                 assert!(matches!(
                     report.unknown_failure(),
@@ -582,5 +598,89 @@ async fn custom_leaf_uses_the_framework_fault_port_for_retry() -> Result<(), Box
         report.step_executions()[0].metadata().status(),
         BatchStatus::Completed
     );
+    Ok(())
+}
+
+struct RetryThenUncertainLeaf(AtomicUsize);
+
+impl CustomLeafHandler for RetryThenUncertainLeaf {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 => Err(TaskletError::new()),
+                1 => Ok(CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown)),
+                _ => Ok(CustomLeafResult::new(TaskletOutcome::Completed)),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<(), Box<dyn Error>>
+{
+    let policy = retry_policy()?;
+    let (name, id, plan) = node("custom-leaf-uncertain-retry", None, Some(policy.clone()))?;
+    let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
+    let state: Arc<dyn oxide_batch::FaultStateStore> =
+        Arc::new(InMemoryFaultState::new(policy.retry_state_limit()));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        Arc::clone(&state),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        handler.clone(),
+    )
+    .with_fault_runtime(runtime);
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id, registration)?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+    let first_params = JobParameters::new();
+    let first = launcher.launch(&job, &first_params, &stop).await?;
+    assert_eq!(first.outcome(), &FlowExecutionOutcome::Unknown);
+    assert_eq!(
+        first.job_execution().metadata().status(),
+        BatchStatus::Unknown
+    );
+    assert_eq!(
+        first.step_executions()[0].metadata().status(),
+        BatchStatus::Unknown
+    );
+    assert_eq!(first.decisions(), []);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(state.unresolved().await?, 1);
+    assert!(matches!(
+        launcher.launch(&job, &first_params, &stop).await,
+        Err(oxide_batch::FlowRuntimeError::Repository(
+            oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown,
+                ..
+            }
+        ))
+    ));
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    let mut second_params = JobParameters::new();
+    second_params.insert(
+        oxide_batch::ParameterName::new("instance")?,
+        oxide_batch::JobParameter::new(
+            oxide_batch::ParameterValue::from(2_u64),
+            oxide_batch::ParameterRole::Identifying,
+        ),
+    )?;
+    let second = launcher.launch(&job, &second_params, &stop).await?;
+    assert_ne!(first.instance().id(), second.instance().id());
+    assert_eq!(second.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 4);
+    // The second instance consumed and cleared its own retry, not the first's.
+    assert_eq!(state.unresolved().await?, 1);
     Ok(())
 }
