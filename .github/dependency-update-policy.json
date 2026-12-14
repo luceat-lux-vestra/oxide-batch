@@ -30,6 +30,7 @@
       "source": "sccache release binaries used by PR restore-only compiler caches and protected-main cache priming",
       "source_paths": [
         ".github/workflows/ci.yml",
+        ".github/workflows/m6-conformance.yml",
         ".github/workflows/sccache-main-prime.yml"
       ],
       "strategy": "UPDATE_PR",
