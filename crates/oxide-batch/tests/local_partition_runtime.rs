@@ -1087,3 +1087,70 @@ async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Erro
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+struct ArmAggregateCommit<'a> {
+    repository: &'a InMemoryJobRepository,
+    reject: bool,
+}
+
+impl oxide_batch::FlowEventSink for ArmAggregateCommit<'_> {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
+            && event.source_node_id().as_str() != "partitioned"
+        {
+            if self.reject {
+                self.repository.inject_next_step_terminal_commit_failure();
+            } else {
+                self.repository.inject_next_step_terminal_commit_unknown();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_commit_fixtures_cover_partition_aggregation() -> Result<(), Box<dyn Error>> {
+    for reject in [true, false] {
+        let name = JobName::new("partition-terminal-aggregate")?;
+        let job = FlowJob::new(name.clone(), plan(&name, 1, 1)?)?.with_partitioned_tasklet(
+            NodeId::new("partitioned")?,
+            partition_plan_factory(&["alpha"])?,
+            worker_factory(Arc::new(AtomicUsize::new(0)), |_| WorkerOutcome::Complete)?,
+        )?;
+        let (clock, ids, repository) = infrastructure();
+        let sink = ArmAggregateCommit {
+            repository: &repository,
+            reject,
+        };
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        let result = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
+            .with_event_sink(&sink)
+            .launch(&job, &parameters, &stop)
+            .await;
+        if reject {
+            assert!(matches!(
+                result,
+                Err(FlowRuntimeError::Repository(RepositoryError::Unavailable))
+            ));
+        } else {
+            assert_eq!(result?.outcome(), &FlowExecutionOutcome::Completed);
+        }
+        let key = oxide_batch::JobInstanceKey::new(name, &parameters);
+        let mut unit = repository.begin().await?;
+        let instance = unit.find_job_instance(&key).await?.ok_or("instance missing")?;
+        let parent = unit
+            .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
+            .await?
+            .ok_or("parent missing")?;
+        assert_eq!(
+            parent.execution().metadata().status(),
+            if reject {
+                BatchStatus::Started
+            } else {
+                BatchStatus::Completed
+            }
+        );
+        unit.rollback().await?;
+    }
+    Ok(())
+}

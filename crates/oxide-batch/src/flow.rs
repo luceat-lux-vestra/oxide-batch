@@ -2035,9 +2035,9 @@ impl<'a> FlowLauncher<'a> {
         }
         let split_tasklets = job.materialize_split_tasklets()?;
         // Reserve one real job-failure identifier before creating an attempt
-        // that may need to reject custom-leaf admission or retirement. Only
-        // the selected terminal scope persists this summary; it is never
-        // reused for individual step or listener diagnostics.
+        // that may need to reject custom-leaf admission or retirement. Any
+        // job-level terminal failure may use it; only the selected terminal
+        // scope persists the summary, never a step or listener diagnostic.
         let retry_boundary_id = if job
             .custom_leaves
             .values()
@@ -2068,7 +2068,8 @@ impl<'a> FlowLauncher<'a> {
         {
             Ok(scope) => scope,
             Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
+                let summary = self
+                    .job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
                 return Err(error);
@@ -2135,7 +2136,8 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
             Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
+                let summary = self
+                    .job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
                 return Err(error);
@@ -2143,7 +2145,8 @@ impl<'a> FlowLauncher<'a> {
             Err(error) => return Err(error),
         };
         if !job_cleanup.is_clean() && run.status == BatchStatus::Completed {
-            let failure = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
+            let failure = self
+                .job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
             run.status = BatchStatus::Failed;
             run.exit_status = ExitStatus::failed();
             run.failure = Some(failure);
@@ -2293,7 +2296,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
+                                    let failure = self
+                                        .job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2512,7 +2516,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
+                                    let failure = self
+                                        .job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2945,7 +2950,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
+                                    let failure = self
+                                        .job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -3093,7 +3099,10 @@ impl<'a> FlowLauncher<'a> {
                             ),
                         };
                         let failure = if terminal_status == BatchStatus::Failed {
-                            Some(self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?)
+                            Some(self.job_failure_summary(
+                                FailureCategory::UserComponent,
+                                retry_boundary_id,
+                            )?)
                         } else {
                             None
                         };

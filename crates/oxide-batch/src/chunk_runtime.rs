@@ -2002,16 +2002,19 @@ where
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
+                let superseding_failure = retry_failure.filter(|_| {
+                    outcome == ChunkExecutionOutcome::Stopped
+                });
                 let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,
                     listener_context,
                     attempt_outcome,
-                    retry_failure.unwrap_or(outcome),
+                    superseding_failure.unwrap_or(outcome),
                     &mut state,
                 )
                 .await;
-                if retry_failure.is_some() {
+                if superseding_failure.is_some() {
                     report.original_outcome = Some(outcome);
                 }
                 return report;
@@ -3208,16 +3211,16 @@ where
         .item_listeners
         .before_retry(request.fault, listener_context)
         .await;
-    if let Some(failure) = before.failure() {
-        state.item_listener_failures.push(failure);
-        return AttemptResult::RolledBack(item_listener_outcome(failure.kind()));
-    }
     buffer.retry = Some(PendingRetry {
         key: request.key,
         fault: request.fault,
         entered: before.entered(),
         completion: RetryOutcome::Cancelled,
     });
+    if let Some(failure) = before.failure() {
+        state.item_listener_failures.push(failure);
+        return AttemptResult::RolledBack(item_listener_outcome(failure.kind()));
+    }
 
     if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);

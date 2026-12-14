@@ -1085,3 +1085,81 @@ fn nested_job_existing_link_rejects_parameter_drift_without_duplicate_child()
     block_on(duplicate.rollback())?;
     Ok(())
 }
+
+#[test]
+fn terminal_step_commit_fixtures_cover_recovery_and_abandonment()
+-> Result<(), Box<dyn Error>> {
+    for recovery in [false, true] {
+        let (repository, clock) = repository(time(100))?;
+        let mut unit = block_on(repository.begin())?;
+        let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+            .instance()
+            .clone();
+        let job = block_on(unit.create_job_execution(instance.id()))?;
+        let step = block_on(unit.create_step_execution(job.id(), &StepName::new("import")?))?;
+        let job = block_on(unit.transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let step = block_on(unit.transition_step_execution(
+            step.id(),
+            step.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let step = if recovery {
+            step
+        } else {
+            block_on(unit.transition_step_execution(
+                step.id(),
+                step.version(),
+                LifecycleTransition::new(BatchStatus::Unknown, time(102)),
+            ))?
+        };
+        block_on(unit.commit())?;
+
+        clock.set(time(103));
+        let request = RecoveryRequest::abandon(
+            job.version(),
+            "ORPHAN_CONFIRMED",
+            "operator-fixture",
+            [0x99; 32],
+        )?;
+        for reject in [true, false] {
+            if reject {
+                repository.inject_next_step_terminal_commit_failure();
+            } else {
+                repository.inject_next_step_terminal_commit_unknown();
+            }
+            let mut unit = block_on(repository.begin())?;
+            if recovery {
+                block_on(unit.recover_job_execution(job.id(), &request))?;
+            } else {
+                block_on(unit.transition_step_execution(
+                    step.id(),
+                    step.version(),
+                    LifecycleTransition::new(BatchStatus::Abandoned, time(103)),
+                ))?;
+            }
+            assert_eq!(
+                block_on(unit.commit()),
+                Err(if reject {
+                    RepositoryError::Unavailable
+                } else {
+                    RepositoryError::CommitOutcomeUnknown
+                })
+            );
+            let mut inspect = block_on(repository.begin())?;
+            let actual = block_on(inspect.get_step_execution(step.id()))?
+                .ok_or("missing step")?;
+            if reject {
+                assert_eq!(actual, step);
+            } else {
+                assert_eq!(actual.metadata().status(), BatchStatus::Abandoned);
+                assert_eq!(actual.version(), step.version().next()?);
+            }
+            block_on(inspect.rollback())?;
+        }
+    }
+    Ok(())
+}

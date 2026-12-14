@@ -95,6 +95,13 @@ per logical job instance and leaf, with a separate finite total bound.
 UNKNOWN reservations remain unresolved; another instance cannot retire
 them. Exhausting the total bound fails closed rather than discarding
 unresolved evidence. The built-in scoped store is process-local only.
+The scoped admission and retirement operations are additive preview API
+required to preserve the UNKNOWN reservation without charging unrelated
+instances against its per-owner limit, or replaying a known committed step
+when cleanup fails. Existing unscoped implementations fail closed for this
+custom-leaf path; migration or explicit reconciliation is required rather than
+silently resetting a budget. The chunk retry lookup/resource work (#756) and
+persistent-adapter/release qualification (#758) remain separate.
 Legacy or unsupported stores are rejected rather than silently resetting
 retry ordinals. Existing reservations require reconciliation before
 changing storage modes.
