@@ -1827,3 +1827,144 @@ async fn step_list_split_start_limit_uses_reserved_job_failure_id() -> Result<()
     assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn split_join_completion_needs_no_failure_id() -> Result<(), Box<dyn Error>> {
+    exercise_split_join_failure_budget(TerminalKind::Complete, 0).await
+}
+
+#[tokio::test]
+async fn split_join_failure_needs_only_one_failure_id() -> Result<(), Box<dyn Error>> {
+    exercise_split_join_failure_budget(TerminalKind::Fail, 1).await
+}
+
+async fn exercise_split_join_failure_budget(
+    terminal: TerminalKind,
+    budget: usize,
+) -> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch,
+        SplitBudget, SplitNode, StepComponents, StepNode, TaskletStep, TaskletStepFactory,
+    };
+
+    for graph_backed in [false, true] {
+        let name = JobName::new("split-join-failure-budget")?;
+        let prepare = NodeId::new("prepare")?;
+        let split = NodeId::new("parallel")?;
+        let join = NodeId::new("joined")?;
+        let step_node = |name: &str| -> Result<StepNode, Box<dyn Error>> {
+            Ok(StepNode::new(
+                NodeId::new(name)?,
+                StepName::new(name)?,
+                StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
+            ))
+        };
+        let branches = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let node = step_node(name)?;
+                if graph_backed {
+                    let id = NodeId::new(name)?;
+                    Ok(SplitBranch::flow(
+                        FlowGraph::new(id.clone())
+                            .with_node(FlowNode::step(node))
+                            .with_sequence(id, FlowTarget::Terminal(TerminalKind::Complete))?,
+                    ))
+                } else {
+                    Ok(SplitBranch::new(vec![node]))
+                }
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let plan = FlowGraph::new(prepare.clone())
+            .with_node(FlowNode::step(step_node("prepare")?))
+            .with_node(FlowNode::split(
+                SplitNode::new(
+                    split.clone(),
+                    branches,
+                    join.clone(),
+                    SplitBudget::new(1, 2)?,
+                )
+                .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+            ))
+            .with_node(FlowNode::join(JoinNode::new(join.clone())))
+            .with_sequence(prepare.clone(), FlowTarget::Node(split))?
+            .with_transition(FlowTransition::new(
+                join.clone(),
+                ExitPattern::new("*")?,
+                FlowTarget::Terminal(terminal),
+            ))
+            .compile(&name, DefinitionRevision::new("v1")?)?;
+        let mut job = FlowJob::new(name, plan)?.with_tasklet_step(
+            prepare,
+            TaskletStep::new(
+                StepName::new("prepare")?,
+                Arc::new(CompleteSplitTasklet(Arc::new(AtomicUsize::new(0)))),
+            ),
+        )?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        for name in ["first", "second"] {
+            let step_name = StepName::new(name)?;
+            if graph_backed {
+                job = job.with_tasklet_step(
+                    NodeId::new(name)?,
+                    TaskletStep::new(
+                        step_name,
+                        Arc::new(CompleteSplitTasklet(Arc::clone(&calls))),
+                    ),
+                )?;
+            } else {
+                let factory_name = step_name.clone();
+                let calls = Arc::clone(&calls);
+                job = job.with_split_tasklet_factory(
+                    NodeId::new(name)?,
+                    TaskletStepFactory::new(step_name, move || {
+                        TaskletStep::new(
+                            factory_name.clone(),
+                            Arc::new(CompleteSplitTasklet(Arc::clone(&calls))),
+                        )
+                    }),
+                )?;
+            }
+        }
+
+        let (clock, ids, repository) = infrastructure();
+        let limited = LimitedFailureIds {
+            delegate: ids.as_ref(),
+            remaining: AtomicUsize::new(budget),
+        };
+        let sink = RejectFirstSplitStart(&repository);
+        let (_, stop) = StopSource::new();
+        let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+            .with_event_sink(&sink)
+            .launch(&job, &JobParameters::new(), &stop)
+            .await?;
+        if terminal == TerminalKind::Complete {
+            assert_eq!(report.outcome(), &FlowExecutionOutcome::Completed);
+            assert_eq!(
+                report.job_execution().metadata().status(),
+                BatchStatus::Completed
+            );
+            assert!(report.job_execution().metadata().failure().is_none());
+        } else {
+            assert!(matches!(
+                report.outcome(),
+                FlowExecutionOutcome::Failed(FlowFailure::StartLimitExceeded { node, .. })
+                    if node.as_str() == "first"
+            ));
+            assert_eq!(
+                report.job_execution().metadata().status(),
+                BatchStatus::Failed
+            );
+            assert!(report.job_execution().metadata().failure().is_some());
+        }
+        assert!(
+            report
+                .decisions()
+                .iter()
+                .any(|decision| decision.source_node_id() == &join)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}

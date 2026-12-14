@@ -350,3 +350,11 @@ inside an open transaction retain the configured in-flight mask. A cleanup
 failure cannot replace an authoritative UNKNOWN, and a stopped attempt retains
 its original disposition for chunk observers even if a listener failure becomes
 the report's primary failure.
+
+Ordinary flow/split failure candidates carry their diagnostic category until
+the root selects a terminal job failure. A join that routes a rejected start
+to completion consumes no job failure ID, and a selected failure consumes only
+one (or uses the existing reserved ID). Already allocated step and listener
+evidence remains independent. If a terminal failure actually requires a new
+identifier and the provider is exhausted, the identifier error remains explicit;
+this does not fabricate a failure ID or relax the repository lifecycle contract.
