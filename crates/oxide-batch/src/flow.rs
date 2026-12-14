@@ -2068,7 +2068,7 @@ impl<'a> FlowLauncher<'a> {
         {
             Ok(scope) => scope,
             Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
+                let summary = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
                 return Err(error);
@@ -2135,7 +2135,7 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
             Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
+                let summary = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
                 return Err(error);
@@ -2143,7 +2143,7 @@ impl<'a> FlowLauncher<'a> {
             Err(error) => return Err(error),
         };
         if !job_cleanup.is_clean() && run.status == BatchStatus::Completed {
-            let failure = self.next_failure_summary(FailureCategory::UserComponent)?;
+            let failure = self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
             run.status = BatchStatus::Failed;
             run.exit_status = ExitStatus::failed();
             run.failure = Some(failure);
@@ -2293,8 +2293,7 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2384,7 +2383,7 @@ impl<'a> FlowLauncher<'a> {
                             .is_some_and(|state| !custom_leaf_state_matches(compiled, state))
                         {
                             let failure =
-                                self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                                self.job_failure_summary(FailureCategory::InvalidDefinition, retry_boundary_id)?;
                             return Ok(ScopeRun::terminal(
                                 BatchStatus::Failed,
                                 ExitStatus::failed(),
@@ -2513,8 +2512,7 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2672,7 +2670,7 @@ impl<'a> FlowLauncher<'a> {
                                 ),
                                 Err(flow_failure) => {
                                     let failure =
-                                        self.next_failure_summary(FailureCategory::UserComponent)?;
+                                        self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2705,7 +2703,7 @@ impl<'a> FlowLauncher<'a> {
                             }
                             Err(NestedJobPrepareError::Mapping(failure_kind)) => {
                                 let failure =
-                                    self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                                    self.job_failure_summary(FailureCategory::InvalidDefinition, retry_boundary_id)?;
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -2770,7 +2768,7 @@ impl<'a> FlowLauncher<'a> {
                             }
                             BatchStatus::Failed => {
                                 let failure =
-                                    self.next_failure_summary(FailureCategory::UserComponent)?;
+                                    self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -2947,8 +2945,7 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure = self.job_failure_summary(FailureCategory::IllegalTransition, retry_boundary_id)?;
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -3008,7 +3005,7 @@ impl<'a> FlowLauncher<'a> {
                     Ok(target) => target.clone(),
                     Err(FlowSelectionError::UnmappedExitOutcome { node, code }) => {
                         let failure =
-                            self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                            self.job_failure_summary(FailureCategory::InvalidDefinition, retry_boundary_id)?;
                         return Ok(ScopeRun::terminal(
                             BatchStatus::Failed,
                             ExitStatus::failed(),
@@ -3096,7 +3093,7 @@ impl<'a> FlowLauncher<'a> {
                             ),
                         };
                         let failure = if terminal_status == BatchStatus::Failed {
-                            Some(self.next_failure_summary(FailureCategory::UserComponent)?)
+                            Some(self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?)
                         } else {
                             None
                         };
@@ -3800,20 +3797,15 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
-            if let Err(cause) = self
-                .finish_step(
-                    &parent,
-                    TaskletExecutionOutcome::Unknown,
-                    &ExitStatus::unknown(),
-                    None,
-                    false,
-                )
-                .await
-            {
-                return Err(FlowRuntimeError::ParallelChildUnknown {
-                    cause: Box::new(cause),
-                });
-            }
+            self.finish_unknown_partition_parent(
+                job,
+                compiled.id(),
+                instance_id,
+                execution_id,
+                attempt,
+                &parent,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -3905,20 +3897,15 @@ impl<'a> FlowLauncher<'a> {
                 .is_some_and(FlowRuntimeError::carries_confirmed_unknown);
 
         if confirmed_unknown {
-            if let Err(cause) = self
-                .finish_step(
-                    &parent,
-                    TaskletExecutionOutcome::Unknown,
-                    &ExitStatus::unknown(),
-                    None,
-                    false,
-                )
-                .await
-            {
-                return Err(FlowRuntimeError::ParallelChildUnknown {
-                    cause: Box::new(cause),
-                });
-            }
+            self.finish_unknown_partition_parent(
+                job,
+                compiled.id(),
+                instance_id,
+                execution_id,
+                attempt,
+                &parent,
+            )
+            .await?;
 
             if let Some(cause) = first_error {
                 if cause.carries_confirmed_unknown() {
@@ -4004,20 +3991,15 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
-            if let Err(cause) = self
-                .finish_step(
-                    &parent,
-                    TaskletExecutionOutcome::Unknown,
-                    &ExitStatus::unknown(),
-                    None,
-                    false,
-                )
-                .await
-            {
-                return Err(FlowRuntimeError::ParallelChildUnknown {
-                    cause: Box::new(cause),
-                });
-            }
+            self.finish_unknown_partition_parent(
+                job,
+                compiled.id(),
+                instance_id,
+                execution_id,
+                attempt,
+                &parent,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
             });
@@ -4058,6 +4040,42 @@ impl<'a> FlowLauncher<'a> {
         })
     }
 
+    async fn finish_unknown_partition_parent(
+        &self,
+        job: &FlowJob,
+        node: &NodeId,
+        instance_id: JobInstanceId,
+        execution_id: JobExecutionId,
+        attempt: ExecutionAttempt,
+        parent: &StepExecution,
+    ) -> Result<(), FlowRuntimeError> {
+        let committed = self
+            .finish_step(
+                parent,
+                TaskletExecutionOutcome::Unknown,
+                &ExitStatus::unknown(),
+                None,
+                false,
+            )
+            .await
+            .map_err(|cause| FlowRuntimeError::ParallelChildUnknown {
+                cause: Box::new(cause),
+            })?;
+        self.emit_flow_event(&FlowEvent::new(
+            FlowEventKind::StepResultCommitted,
+            job.name.clone(),
+            instance_id,
+            execution_id,
+            attempt,
+            node.clone(),
+            Some(committed.id()),
+            None,
+            self.clock.now(),
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn create_partition_plan(
         &self,
         binding: &PartitionedTaskletBinding,
@@ -6112,6 +6130,17 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn job_failure_summary(
+        &self,
+        category: FailureCategory,
+        reserved: Option<crate::FailureId>,
+    ) -> Result<FailureSummary, FlowRuntimeError> {
+        match reserved {
+            Some(id) => Ok(FailureSummary::new(category, id)),
+            None => self.next_failure_summary(category),
         }
     }
 

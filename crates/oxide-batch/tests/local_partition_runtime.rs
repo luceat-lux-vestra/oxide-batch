@@ -982,14 +982,20 @@ async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error
     Ok(())
 }
 
-struct RejectUnknownParentCommit<'a>(&'a InMemoryJobRepository);
+struct ObserveUnknownParentCommit<'a> {
+    repository: &'a InMemoryJobRepository,
+    reject: bool,
+    parent_events: AtomicUsize,
+}
 
-impl oxide_batch::FlowEventSink for RejectUnknownParentCommit<'_> {
+impl oxide_batch::FlowEventSink for ObserveUnknownParentCommit<'_> {
     fn emit(&self, event: &oxide_batch::FlowEvent) {
-        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
-            && event.source_node_id().as_str() != "partitioned"
-        {
-            self.0.inject_next_step_terminal_commit_failure();
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted {
+            if event.source_node_id().as_str() == "partitioned" {
+                self.parent_events.fetch_add(1, Ordering::SeqCst);
+            } else if self.reject {
+                self.repository.inject_next_step_terminal_commit_failure();
+            }
         }
     }
 }
@@ -997,6 +1003,15 @@ impl oxide_batch::FlowEventSink for RejectUnknownParentCommit<'_> {
 #[tokio::test(flavor = "current_thread")]
 async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
 -> Result<(), Box<dyn Error>> {
+    exercise_unknown_parent_commit(true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partition_unknown_parent_commit_emits_terminal_event() -> Result<(), Box<dyn Error>> {
+    exercise_unknown_parent_commit(false).await
+}
+
+async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Error>> {
     let name = JobName::new("partition-unknown-parent-commit-failure")?;
     let calls = Arc::new(AtomicUsize::new(0));
     let job = FlowJob::new(name.clone(), plan(&name, 1, 1)?)?.with_partitioned_tasklet(
@@ -1005,7 +1020,11 @@ async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
         worker_factory(Arc::clone(&calls), |_| WorkerOutcome::Unknown)?,
     )?;
     let (clock, ids, repository) = infrastructure();
-    let sink = RejectUnknownParentCommit(&repository);
+    let sink = ObserveUnknownParentCommit {
+        repository: &repository,
+        reject,
+        parent_events: AtomicUsize::new(0),
+    };
     let launcher =
         FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref()).with_event_sink(&sink);
     let (_, stop) = StopSource::new();
@@ -1015,11 +1034,19 @@ async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
         .await
         .err()
         .ok_or("failed parent publication produced a report")?;
-    assert!(matches!(
-        error,
-        FlowRuntimeError::ParallelChildUnknown { cause }
-            if matches!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable))
-    ));
+    if reject {
+        assert!(matches!(
+            error,
+            FlowRuntimeError::ParallelChildUnknown { cause }
+                if matches!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable))
+        ));
+    } else {
+        assert!(matches!(
+            error,
+            FlowRuntimeError::UnresolvedPartitionOutcome { .. }
+        ));
+    }
+    assert_eq!(sink.parent_events.load(Ordering::SeqCst), usize::from(!reject));
 
     let key = oxide_batch::JobInstanceKey::new(name, &parameters);
     let mut unit = repository.begin().await?;
@@ -1031,7 +1058,14 @@ async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
         .latest_flow_step(instance.id(), &NodeId::new("partitioned")?)
         .await?
         .ok_or("parent missing")?;
-    assert_eq!(parent.execution().metadata().status(), BatchStatus::Started);
+    assert_eq!(
+        parent.execution().metadata().status(),
+        if reject {
+            BatchStatus::Started
+        } else {
+            BatchStatus::Unknown
+        }
+    );
     let partitions = unit.step_partition_plan(parent.execution().id()).await?;
     let partition = partitions.first().ok_or("partition missing")?;
     assert_eq!(partition.status(), BatchStatus::Unknown);

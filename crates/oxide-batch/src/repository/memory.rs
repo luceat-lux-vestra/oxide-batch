@@ -2512,6 +2512,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     | BatchStatus::Failed
                     | BatchStatus::Stopped
                     | BatchStatus::Unknown
+                    | BatchStatus::Abandoned
             ) {
                 self.terminal_step = TerminalStepWrite::Staged;
             }
@@ -3713,6 +3714,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .step_executions
                 .insert(step_execution_id, aggregated.clone());
             self.aggregated_partition_parent = true;
+            self.terminal_step = TerminalStepWrite::Staged;
             Ok(aggregated)
         })
     }
@@ -3776,6 +3778,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             self.staged.job_executions.insert(id, recovered.clone());
             for child in recovered_children {
                 self.staged.step_executions.insert(child.id(), child);
+                self.terminal_step = TerminalStepWrite::Staged;
             }
             self.staged.execution_updated_at.insert(id, decided_at);
             self.staged
