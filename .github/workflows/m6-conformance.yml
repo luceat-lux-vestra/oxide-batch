@@ -56,10 +56,113 @@ jobs:
       - name: Fail closed if the execution contract drifts
         run: ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
 
+      # Reuse the existing x64 protected-main Fast cache; no new producer.
+      # An evicted/missing entry leaves the original uncached campaign intact.
+      - name: Resolve protected-main M6 compiler cache identity
+        id: m6-cache-id
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          toolchain_hash="$(bash .github/scripts/rust-cache-identity.sh)"
+          lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --field version)"
+          [[ "$toolchain_hash" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$lock_hash" =~ ^[0-9a-f]{64}$ ]]
+          family="oxide-fast-sccache-linux-x64-sccache-$version-$toolchain_hash"
+          lock_prefix="$family-$lock_hash-"
+          key="$lock_prefix$BASE_SHA"
+          printf 'family=%s\nlock_prefix=%s\nkey=%s\n' "$family" "$lock_prefix" "$key" >> "$GITHUB_OUTPUT"
+          echo "Requested M6 compiler cache: $key"
+
+      - name: Restore existing protected-main compiler cache read-only
+        id: m6-cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/oxide-fast-sccache
+          key: ${{ steps.m6-cache-id.outputs.key }}
+          restore-keys: |
+            ${{ steps.m6-cache-id.outputs.lock_prefix }}
+            ${{ steps.m6-cache-id.outputs.family }}-
+
+      - name: Enable verified restore-only sccache if compatible cache exists
+        id: m6-cache-enable
+        shell: bash
+        env:
+          MATCHED: ${{ steps.m6-cache-restore.outputs.cache-matched-key }}
+          FAMILY: ${{ steps.m6-cache-id.outputs.family }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MATCHED" ]]; then
+            echo "M6 compiler cache absent; using original uncached campaign."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$MATCHED" == "$FAMILY-"* ]]
+          echo "Matched M6 compiler cache: $MATCHED"
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --field version)"
+          triple=x86_64-unknown-linux-musl
+          url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --artifact "$triple" --field url)"
+          digest="$(python3 .github/scripts/validate_dependency_update_policy.py --entry sccache --artifact "$triple" --field sha256)"
+          archive="$RUNNER_TEMP/sccache-$version-$triple.tar.gz"
+          install_dir="$RUNNER_TEMP/sccache-$version"
+          curl --fail --location --retry 3 --retry-delay 2 "$url" --output "$archive"
+          echo "$digest  $archive" | sha256sum --check --strict
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir" --strip-components=1
+          test -x "$install_dir/sccache"
+          test "$("$install_dir/sccache" --version)" = "sccache $version"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          {
+            echo "SCCACHE_DIR=$RUNNER_TEMP/oxide-fast-sccache"
+            echo "SCCACHE_CACHE_SIZE=768M"
+            echo "SCCACHE_LOCAL_RW_MODE=READ_ONLY"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=never"
+          } >> "$GITHUB_ENV"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify read-only compiler cache location
+        if: steps.m6-cache-enable.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --show-stats --stats-format=json > "$RUNNER_TEMP/m6-cache-initial.json"
+          python3 - "$RUNNER_TEMP/m6-cache-initial.json" "$SCCACHE_DIR" <<'PY'
+          import json, sys
+          details = json.load(open(sys.argv[1], encoding="utf-8"))
+          if details.get("cache_location") != f'Local disk: "{sys.argv[2]}"':
+              raise SystemExit("M6 compiler cache location mismatch")
+          if details.get("effective_cache_mode") != "ReadOnly":
+              raise SystemExit("M6 compiler cache is not read-only")
+          PY
+          sccache --zero-stats
+
       - name: Run the M6 conformance shard
         env:
           SHARD_INDEX: ${{ matrix.shard }}
         run: ./tests/fixtures/m6-conformance/run-ci-campaign.sh "$SHARD_INDEX" 2
+
+      - name: Verify M6 compiler cache statistics
+        if: ${{ always() && steps.m6-cache-enable.outputs.enabled == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --show-stats --stats-format=json | tee "$RUNNER_TEMP/m6-cache-final.json"
+          python3 - "$RUNNER_TEMP/m6-cache-final.json" <<'PY'
+          import json, sys
+          details = json.load(open(sys.argv[1], encoding="utf-8"))
+          stats = details["stats"]
+          if details.get("effective_cache_mode") != "ReadOnly" or stats["cache_writes"] != 0:
+              raise SystemExit("M6 compiler cache write authority violation")
+          if stats["cache_read_errors"] != 0:
+              raise SystemExit("M6 compiler cache read errors")
+          PY
 
       - name: Retain the M6 conformance shard report
         if: always()

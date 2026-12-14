@@ -45,7 +45,10 @@
         "tests/fixtures/m6-conformance/run-ci-campaign.sh",
         "tests/fixtures/m6-conformance/merge-ci-campaign.sh",
         "tests/fixtures/m6-conformance/verify-ci-contract.sh",
-        ".github/workflows/m6-conformance.yml"
+        ".github/workflows/m6-conformance.yml",
+        ".github/scripts/rust-cache-identity.sh",
+        ".github/scripts/validate_dependency_update_policy.py",
+        ".github/dependency-update-policy.json"
       ],
       "pr_proof": "direct"
     },
