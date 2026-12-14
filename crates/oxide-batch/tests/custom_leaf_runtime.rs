@@ -1333,3 +1333,130 @@ async fn exercise_retirement_recovery(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        ExitPattern, FlowTransition, JoinNode, LocalFailurePolicy, NodeId, SplitBranch, SplitBudget,
+        SplitNode,
+    };
+
+    let policy = retry_policy()?;
+    let name = JobName::new("split-retirement-block")?;
+    let leaf = NodeId::new("custom")?;
+    let sibling = NodeId::new("sibling")?;
+    let split = NodeId::new("parallel")?;
+    let join = NodeId::new("joined")?;
+    let branch = FlowGraph::new(leaf.clone())
+        .with_node(FlowNode::custom_leaf(
+            CustomLeafNode::new(
+                leaf.clone(),
+                StepName::new("custom-step")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+            )
+            .with_fault_policy(policy.clone()),
+        ))
+        .with_sequence(leaf.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let other = FlowGraph::new(sibling.clone())
+        .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+            sibling.clone(),
+            StepName::new("sibling-step")?,
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+        )))
+        .with_sequence(
+            sibling.clone(),
+            FlowTarget::Terminal(TerminalKind::Complete),
+        )?;
+    let plan = FlowGraph::new(split.clone())
+        .with_node(FlowNode::split(
+            SplitNode::new(
+                split,
+                vec![SplitBranch::flow(other), SplitBranch::flow(branch)],
+                join.clone(),
+                SplitBudget::new(1, 2)?,
+            )
+            .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_transition(FlowTransition::new(
+            join.clone(),
+            ExitPattern::new("*")?,
+            FlowTarget::Terminal(TerminalKind::Complete),
+        ))
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+    let store = Arc::new(RetirementFailureStore {
+        inner: InMemoryFaultState::new_custom_leaf(
+            policy.retry_state_limit(),
+            RetryStateLimit::new(1)?,
+        ),
+        completion_calls: AtomicUsize::new(0),
+        lose_ack: false,
+        tamper_recovery: AtomicBool::new(false),
+    });
+    let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
+    let other_handler = Arc::new(FailOnceHandler(AtomicUsize::new(0)));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store.clone(),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let job = FlowJob::new(name, plan)?
+        .with_custom_leaf_registration(
+            leaf.clone(),
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                handler.clone(),
+            )
+            .with_fault_runtime(runtime),
+        )?
+        .with_custom_leaf_registration(
+            sibling,
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                other_handler.clone(),
+            ),
+        )?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let parameters = JobParameters::new();
+    let (_, stop) = StopSource::new();
+    let report = launcher.launch(&job, &parameters, &stop).await?;
+    assert!(matches!(
+        report.outcome(),
+        FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryRetirement { node, .. })
+            if node == &leaf
+    ));
+    assert_eq!(
+        report.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert!(
+        report
+            .decisions()
+            .iter()
+            .all(|decision| decision.source_node_id() != &join)
+    );
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(other_handler.0.load(Ordering::SeqCst), 1);
+    assert_eq!(store.unresolved().await?, 1);
+
+    let recovered = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(other_handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(store.unresolved().await?, 0);
+    Ok(())
+}
