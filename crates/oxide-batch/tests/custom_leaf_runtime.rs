@@ -1416,6 +1416,7 @@ async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), 
 
     let policy = retry_policy()?;
     let name = JobName::new("split-retirement-block")?;
+    let prepare = NodeId::new("prepare")?;
     let leaf = NodeId::new("custom")?;
     let sibling = NodeId::new("sibling")?;
     let split = NodeId::new("parallel")?;
@@ -1446,10 +1447,18 @@ async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), 
             sibling.clone(),
             FlowTarget::Terminal(TerminalKind::Complete),
         )?;
-    let plan = FlowGraph::new(split.clone())
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+            prepare.clone(),
+            StepName::new("prepare-step")?,
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+        )))
         .with_node(FlowNode::split(
             SplitNode::new(
-                split,
+                split.clone(),
                 vec![SplitBranch::flow(other), SplitBranch::flow(branch)],
                 join.clone(),
                 SplitBudget::new(1, 2)?,
@@ -1457,6 +1466,7 @@ async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), 
             .with_failure_policy(LocalFailurePolicy::DrainSiblings),
         ))
         .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_sequence(prepare.clone(), FlowTarget::Node(split))?
         .with_transition(FlowTransition::new(
             join.clone(),
             ExitPattern::new("*")?,
@@ -1481,6 +1491,19 @@ async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), 
         ChunkDeliveryMode::AtLeastOnce,
     )?;
     let job = FlowJob::new(name, plan)?
+        .with_custom_leaf_registration(
+            prepare,
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                Arc::new(StatefulHandler {
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                    next: Arc::new(AtomicUsize::new(0)),
+                }),
+            ),
+        )?
         .with_custom_leaf_registration(
             leaf.clone(),
             CustomLeafRegistration::new(
