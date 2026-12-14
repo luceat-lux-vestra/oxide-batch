@@ -20,9 +20,11 @@ smoke fixture on ordinary PRs. When changing scanner versions, configuration
 or invocation, qualify the affected tooling with a deliberately invalid
 workflow and verify the expected diagnostic as part of that change's review
 evidence. Retain negative tests of the
-repository-owned validator and CodeQL scope classifier. The manual repository
-settings inventory is reviewed when changed and compared with actual live
-settings at preflight; JSON syntax alone is not a security proof.
+repository-owned validator and CodeQL scope classifier. Review the repository
+settings inventory when it changes. Follow the [scoped live settings preflight](../governance/repository-policy.md#live-settings-preflight)
+for actual live readback triggers and affected controls; ordinary PRs without
+such a trigger do not require administrator-only readback. JSON syntax alone
+is not a security proof.
 
 `dependency-review` is the sibling dependency-diff check in the same reusable workflow. Both checks feed the single PR DAG in `.github/workflows/pr-ci.yml`. The final ruleset authority is `Direct Merge Gate`, which fails closed unless the trusted scope classification and every applicable Rust, dependency, evidence, supply-chain, and M5 conformance job completes with the expected result.
 
