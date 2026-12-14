@@ -105,6 +105,24 @@ A stop or failure without a new committed checkpoint does not retire its
 reservation. UNKNOWN retains its reservation even when a valid new state
 is committed. Retirement targets only the original owner and key.
 
+For a known outcome that advances the context, the scoped store retains a
+bounded retirement intent on the original reservation before committing the
+context. The runtime seals it with the exact job/step execution, expected
+terminal version, checkpoint key and known terminal status before committing
+the terminal step. No capacity is released by preparation or sealing.
+After the terminal commit, retirement uses compare-and-swap on that exact
+sealed intent. A failure blocks transition selection and finalizes the parent
+as FAILED without rewriting the committed step. On a later admissible launch,
+recovery must verify the latest logical-step snapshot and matching checkpoint
+before completed-step reuse or a new invocation. A missing, unsealed,
+mismatched or UNKNOWN terminal proof never authorizes deletion. If the
+terminal commit did not complete or its evidence has changed, explicit
+operator reconciliation is required; do not infer a disposition from a
+newer checkpoint. Store failures before terminal publication remain
+fail-closed and may require ordinary active-execution recovery. The built-in
+store keeps intents only for its process lifetime; no persistent custom-leaf
+store or cross-process certification is claimed by this protocol.
+
 When a flow step is UNKNOWN and a secondary after-listener failure cannot
 obtain a diagnostic identifier, the framework emits one bounded
 `step.after_listener.failed` observation after the terminal step commit.

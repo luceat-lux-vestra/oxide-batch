@@ -1308,6 +1308,13 @@ pub enum FlowFailure {
         /// Value-redacted fault-state rejection.
         error: crate::FaultStateError,
     },
+    /// A known terminal custom leaf could not retire its exact reservation.
+    CustomLeafRetryRetirement {
+        /// Logical custom-leaf node.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
     /// A custom leaf produced or inherited state outside its declared schema.
     CustomLeafState {
         /// Logical custom-leaf node.
@@ -2368,9 +2375,70 @@ impl<'a> FlowLauncher<'a> {
                                 listener_failures,
                             ));
                         }
+                        let registration = job.custom_leaves.get(&node_id).ok_or_else(|| {
+                            FlowRuntimeError::Job(FlowJobError::MissingBinding {
+                                node: node_id.clone(),
+                            })
+                        })?;
+                        let reuse = historical.as_ref().is_some_and(|history| {
+                            history.execution().metadata().status() == BatchStatus::Completed
+                                && !compiled.start_controls().allow_start_if_complete()
+                        });
+                        if let Some(fault) = registration.fault_runtime() {
+                            let (scope, key, legacy_key) = custom_leaf_retry_keys(
+                                job.plan.fingerprint(),
+                                instance_id,
+                                compiled,
+                                previous_state,
+                            )?;
+                            let admission = async {
+                                recover_custom_leaf_retirement(
+                                    fault.state(),
+                                    scope,
+                                    key,
+                                    historical.as_ref(),
+                                )
+                                .await?;
+                                if !reuse {
+                                    fault.state().custom_leaf_ordinal(scope, key, legacy_key).await?;
+                                }
+                                Ok::<(), crate::FaultStateError>(())
+                            }
+                            .await;
+                            if let Err(error) = admission {
+                                let flow_failure = Some(FlowFailure::CustomLeafRetryAdmission {
+                                    node: node_id.clone(),
+                                    error,
+                                });
+                                if historical.as_ref().is_some_and(|history| {
+                                    history.execution().metadata().status() == BatchStatus::Unknown
+                                }) {
+                                    return Ok(ScopeRun::terminal(
+                                        BatchStatus::Unknown,
+                                        ExitStatus::unknown(),
+                                        None,
+                                        flow_failure,
+                                        steps,
+                                        decisions,
+                                        states,
+                                        listener_failures,
+                                    ));
+                                }
+                                let failure = self.next_failure_summary(fault_state_category(error))?;
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Failed,
+                                    ExitStatus::failed(),
+                                    Some(failure),
+                                    flow_failure,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                ));
+                            }
+                        }
                         if let Some(history) = historical.as_ref()
-                            && history.execution().metadata().status() == BatchStatus::Completed
-                            && !compiled.start_controls().allow_start_if_complete()
+                            && reuse
                         {
                             let digest = step_input_digest(job.plan.fingerprint(), history);
                             let reused = self
@@ -2394,58 +2462,6 @@ impl<'a> FlowLauncher<'a> {
                                 None,
                             )
                         } else {
-                            let registration =
-                                job.custom_leaves.get(&node_id).ok_or_else(|| {
-                                    FlowRuntimeError::Job(FlowJobError::MissingBinding {
-                                        node: node_id.clone(),
-                                    })
-                                })?;
-                            if let Some(fault) = registration.fault_runtime() {
-                                let (scope, key, legacy_key) = custom_leaf_retry_keys(
-                                    job.plan.fingerprint(),
-                                    instance_id,
-                                    compiled,
-                                    previous_state,
-                                )?;
-                                if let Err(error) = fault
-                                    .state()
-                                    .custom_leaf_ordinal(scope, key, legacy_key)
-                                    .await
-                                {
-                                    // This attempt has not created or invoked a step.
-                                    // Report a known admission failure without spending,
-                                    // retiring, or guessing ownership of retry state.
-                                    let category = match error {
-                                        crate::FaultStateError::Corrupt(_) => {
-                                            FailureCategory::Serialization
-                                        }
-                                        crate::FaultStateError::StaleReservation => {
-                                            FailureCategory::OptimisticConflict
-                                        }
-                                        crate::FaultStateError::Unbound => {
-                                            FailureCategory::Invariant
-                                        }
-                                        crate::FaultStateError::Unavailable
-                                        | crate::FaultStateError::CapacityExhausted { .. } => {
-                                            FailureCategory::TransientInfrastructure
-                                        }
-                                    };
-                                    let failure = self.next_failure_summary(category)?;
-                                    return Ok(ScopeRun::terminal(
-                                        BatchStatus::Failed,
-                                        ExitStatus::failed(),
-                                        Some(failure),
-                                        Some(FlowFailure::CustomLeafRetryAdmission {
-                                            node: node_id.clone(),
-                                            error,
-                                        }),
-                                        steps,
-                                        decisions,
-                                        states,
-                                        listener_failures,
-                                    ));
-                                }
-                            }
                             let created = match self
                                 .create_step(
                                     execution_id,
@@ -2518,6 +2534,21 @@ impl<'a> FlowLauncher<'a> {
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Unknown,
                                     ExitStatus::unknown(),
+                                    run.failure,
+                                    run.flow_failure,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                ));
+                            }
+                            if matches!(
+                                run.flow_failure,
+                                Some(FlowFailure::CustomLeafRetryRetirement { .. })
+                            ) {
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Failed,
+                                    ExitStatus::failed(),
                                     run.failure,
                                     run.flow_failure,
                                     steps,
@@ -5077,6 +5108,37 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
         };
+        // Retain the old key before a changed context can become durable.
+        // Do not stage retirement at all for an uncertain handler outcome.
+        let advanced = candidate_state
+            .as_ref()
+            .is_some_and(|state| Some(state) != previous_state);
+        let mut prepared = None;
+        if advanced
+            && outcome != TaskletExecutionOutcome::Unknown
+            && let Some(fault) = registration.fault_runtime()
+        {
+            let (scope, proof) = custom_leaf_retirement_proof(
+                fingerprint,
+                correlation.job_instance_id(),
+                compiled,
+                previous_state,
+                candidate_state.as_ref(),
+                &started,
+                true,
+                None,
+            )?;
+            match fault.state().prepare_custom_leaf_retirement(scope, proof).await {
+                Ok(true) => prepared = Some((scope, proof)),
+                Ok(false) => {}
+                Err(_) => {
+                    if let Some(scope) = step_scope.as_mut() {
+                        let _ = scope.close().await;
+                    }
+                    return Err(RepositoryError::Unavailable.into());
+                }
+            }
+        }
         let mut durable = started;
         if let Some(state) = candidate_state.as_ref() {
             durable = match self
@@ -5153,6 +5215,45 @@ impl<'a> FlowLauncher<'a> {
             .map(|failure| failure.summary())
             .or(tasklet_summary)
             .or(cleanup_summary);
+        // Seal the intent with the actual post-listener terminal outcome,
+        // before its lifecycle transaction. A failed seal cannot authorize
+        // either the terminal transition or a reservation deletion.
+        let mut sealed = None;
+        if outcome != TaskletExecutionOutcome::Unknown
+            && (advanced || outcome == TaskletExecutionOutcome::Completed)
+            && let Some(fault) = registration.fault_runtime()
+        {
+            let (scope, proof) = custom_leaf_retirement_proof(
+                fingerprint,
+                correlation.job_instance_id(),
+                compiled,
+                previous_state,
+                candidate_state.as_ref(),
+                &durable,
+                false,
+                Some(status_for_tasklet(outcome)),
+            )?;
+            if let Some((owner, prior)) = prepared
+                && (owner != scope
+                    || crate::CustomLeafRetirement {
+                        terminal_status: None,
+                        ..proof
+                    } != prior)
+            {
+                return Err(RepositoryError::FlowStateCorrupt.into());
+            }
+            let retained = fault
+                .state()
+                .prepare_custom_leaf_retirement(scope, proof)
+                .await
+                .map_err(|_| RepositoryError::Unavailable)?;
+            if prepared.is_some() && !retained {
+                return Err(RepositoryError::FlowStateCorrupt.into());
+            }
+            if retained {
+                sealed = Some((scope, proof));
+            }
+        }
         let execution = self
             .finish_step(
                 &durable,
@@ -5173,24 +5274,31 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
-        if outcome != TaskletExecutionOutcome::Unknown
-            && (outcome == TaskletExecutionOutcome::Completed
-                || candidate_state
-                    .as_ref()
-                    .is_some_and(|state| Some(state) != previous_state))
+        if let Some((scope, proof)) = sealed
             && let Some(fault) = registration.fault_runtime()
         {
-            let (scope, key, _) = custom_leaf_retry_keys(
-                fingerprint,
-                correlation.job_instance_id(),
-                compiled,
-                previous_state,
-            )?;
-            fault
-                .state()
-                .complete_custom_leaf(scope, key)
-                .await
-                .map_err(|_| RepositoryError::Unavailable)?;
+            let result = if retirement_execution_matches(&execution, proof) {
+                fault.state().retire_custom_leaf(scope, proof).await
+            } else {
+                Err(crate::FaultStateError::StaleReservation)
+            };
+            if let Err(error) = result {
+                // The step is already committed. Fail the parent without a
+                // flow transition; admission can recover the exact intent
+                // before reusing this step or running a new handler.
+                let summary = self.next_failure_summary(fault_state_category(error))?;
+                return Ok(StepRun {
+                    execution,
+                    outcome,
+                    exit_status: exit,
+                    failure: Some(summary),
+                    flow_failure: Some(FlowFailure::CustomLeafRetryRetirement {
+                        node: compiled.id().clone(),
+                        error,
+                    }),
+                    listener_failures: failures,
+                });
+            }
         }
 
         if missing_listener_diagnostic {
@@ -5986,6 +6094,80 @@ fn custom_leaf_retry_keys(
         0,
     );
     Ok((crate::RetryKey::from_bytes(scope_digest), key, legacy_key))
+}
+
+fn fault_state_category(error: crate::FaultStateError) -> FailureCategory {
+    match error {
+        crate::FaultStateError::Corrupt(_) => FailureCategory::Serialization,
+        crate::FaultStateError::StaleReservation => FailureCategory::OptimisticConflict,
+        crate::FaultStateError::Unbound => FailureCategory::Invariant,
+        crate::FaultStateError::Unavailable | crate::FaultStateError::CapacityExhausted { .. } => {
+            FailureCategory::TransientInfrastructure
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn custom_leaf_retirement_proof(
+    fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
+    compiled: &crate::CustomLeafNode,
+    previous_state: Option<&crate::ExecutionContext>,
+    candidate_state: Option<&crate::ExecutionContext>,
+    step: &StepExecution,
+    context_pending: bool,
+    terminal_status: Option<BatchStatus>,
+) -> Result<(crate::RetryKey, crate::CustomLeafRetirement), FlowRuntimeError> {
+    let (scope, key, _) =
+        custom_leaf_retry_keys(fingerprint, instance_id, compiled, previous_state)?;
+    let (_, checkpoint_key, _) =
+        custom_leaf_retry_keys(fingerprint, instance_id, compiled, candidate_state)?;
+    let mut version = step.version();
+    if context_pending {
+        version = version.next().map_err(RepositoryError::Lifecycle)?;
+    }
+    let terminal_version = version
+        .next()
+        .and_then(crate::ExecutionVersion::next)
+        .map_err(RepositoryError::Lifecycle)?;
+    Ok((
+        scope,
+        crate::CustomLeafRetirement {
+            key,
+            job_execution_id: step.job_execution_id(),
+            step_execution_id: step.id(),
+            terminal_version,
+            checkpoint_key,
+            terminal_status,
+        },
+    ))
+}
+
+fn retirement_execution_matches(step: &StepExecution, proof: crate::CustomLeafRetirement) -> bool {
+    matches!(
+        proof.terminal_status,
+        Some(BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped)
+    ) && proof.terminal_status == Some(step.metadata().status())
+        && proof.job_execution_id == step.job_execution_id()
+        && proof.step_execution_id == step.id()
+        && proof.terminal_version == step.version()
+}
+
+async fn recover_custom_leaf_retirement(
+    store: &dyn crate::FaultStateStore,
+    scope: crate::RetryKey,
+    checkpoint_key: crate::RetryKey,
+    historical: Option<&FlowStepState>,
+) -> Result<(), crate::FaultStateError> {
+    let Some(proof) = store.pending_custom_leaf_retirement(scope).await? else {
+        return Ok(());
+    };
+    if proof.checkpoint_key != checkpoint_key
+        || !historical.is_some_and(|state| retirement_execution_matches(state.execution(), proof))
+    {
+        return Err(crate::FaultStateError::Unavailable);
+    }
+    store.retire_custom_leaf(scope, proof).await
 }
 
 fn partition_worker_identity(
