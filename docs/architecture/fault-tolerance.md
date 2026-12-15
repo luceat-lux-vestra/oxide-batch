@@ -136,6 +136,19 @@ fail-closed and may require ordinary active-execution recovery. The built-in
 store keeps intents only for its process lifetime; no persistent custom-leaf
 store or cross-process certification is claimed by this protocol.
 
+A compatible definition upgrade changes the retry scope fingerprint even
+when the logical node maps to itself. Before publishing the target attempt,
+the flow launcher checks each fault-enabled source custom leaf in the
+registered direct edge using the source fingerprint, instance and node
+identity. A pending retirement, unavailable inspection, or missing mapped
+fault-store binding rejects the upgrade without publishing an attempt.
+The application must supply the same authoritative scoped store across the
+edge; substituting an empty store is not reconciliation. Resolve pending
+evidence under its original source owner through the existing recovery
+contract before retrying the upgrade. The launcher does not derive a
+retirement proof from transformed target state, migrate retry reservations,
+or re-run a completed source leaf to clear a reservation.
+
 When a flow step is UNKNOWN and a secondary after-listener failure cannot
 obtain a diagnostic identifier, the framework emits one bounded
 `step.after_listener.failed` observation after the terminal step commit.

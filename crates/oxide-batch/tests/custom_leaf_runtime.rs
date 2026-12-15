@@ -1286,6 +1286,141 @@ impl CustomLeafHandler for RetryThenCheckpointLeaf {
 }
 
 #[tokio::test]
+async fn compatible_upgrade_blocks_pending_source_retirement_before_publication()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        DefinitionNodeUpgrade, DefinitionUpgrade, DefinitionUpgradeExecution,
+        DefinitionUpgradeKey, DefinitionUpgradeRevision, FaultStateError, FlowRuntimeError,
+        NodeId, RetryKey,
+    };
+    use sha2::{Digest, Sha256};
+
+    for lose_ack in [false, true] {
+        let policy = retry_policy()?;
+        let (name, id, source_plan) = node(
+            "custom-leaf-upgrade-retirement", None, Some(policy.clone()),
+        )?;
+        let store = Arc::new(RetirementFailureStore {
+            inner: InMemoryFaultState::new_custom_leaf(
+                policy.retry_state_limit(),
+                RetryStateLimit::new(1)?,
+            ),
+            completion_calls: AtomicUsize::new(0),
+            lose_ack,
+            tamper_recovery: AtomicBool::new(false),
+        });
+        let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
+        let registration = || -> Result<CustomLeafRegistration, Box<dyn Error>> {
+            Ok(CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                handler.clone(),
+            ).with_fault_runtime(FaultRuntime::new(
+                policy.clone(), Arc::new(ImmediateSleeper), store.clone(),
+                ChunkDeliveryMode::AtLeastOnce,
+            )?))
+        };
+        let source_definition = source_plan.definition_identity().clone();
+        let source = FlowJob::new(name.clone(), source_plan)?
+            .with_custom_leaf_registration(id.clone(), registration()?)?;
+        let downstream = NodeId::new("downstream")?;
+        let target_plan = FlowGraph::new(id.clone())
+            .with_node(FlowNode::custom_leaf(
+                CustomLeafNode::new(
+                    id.clone(), StepName::new("custom-step")?,
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?, StateSchemaVersion::new(1)?,
+                ).with_fault_policy(policy.clone()),
+            ))
+            .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+                downstream.clone(), StepName::new("downstream-step")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?, StateSchemaVersion::new(1)?,
+            )))
+            .with_sequence(id.clone(), FlowTarget::Node(downstream.clone()))?
+            .with_sequence(downstream.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+            .compile(&name, DefinitionRevision::new("v2")?)?;
+        let edge = DefinitionUpgrade::transformed(
+            DefinitionUpgradeKey::new("retirement-upgrade")?,
+            DefinitionUpgradeRevision::new("edge-v1")?,
+            source_definition.clone(),
+            target_plan.definition_identity().clone(),
+            [DefinitionNodeUpgrade::new(id.clone(), id.clone())],
+            [],
+        )?;
+        let selected = DefinitionUpgradeExecution::new(edge.clone(), [])?;
+        let downstream_calls = Arc::new(AtomicUsize::new(0));
+        let target = FlowJob::new(name.clone(), target_plan)?
+            .with_custom_leaf_registration(id.clone(), registration()?)?
+            .with_custom_leaf_registration(downstream, CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?, StateSchemaVersion::new(1)?,
+                Arc::new(StatefulHandler {
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                    next: Arc::clone(&downstream_calls),
+                }),
+            ))?;
+        let (clock, ids, repository) = infrastructure();
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let parameters = JobParameters::new();
+        let (_, stop) = StopSource::new();
+        let first = launcher.launch(&source, &parameters, &stop).await?;
+        assert!(matches!(first.outcome(),
+            FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryRetirement { .. })));
+        assert_eq!(first.job_execution().metadata().status(), BatchStatus::Failed);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        let instance_id = first.instance().id();
+        let mut hash = Sha256::new();
+        hash.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
+        hash.update(32_u64.to_be_bytes());
+        hash.update(source_definition.manifest_digest());
+        hash.update(instance_id.get().to_be_bytes());
+        hash.update((id.as_str().len() as u64).to_be_bytes());
+        hash.update(id.as_str().as_bytes());
+        let owner = RetryKey::from_bytes(hash.finalize().into());
+        let pending = store.inner.pending_custom_leaf_retirement(owner).await?;
+        assert_eq!(pending.is_some(), !lose_ack);
+        if let Some(proof) = pending {
+            assert_eq!(proof.job_execution_id, first.job_execution().id());
+            assert_eq!(proof.step_execution_id, first.step_executions()[0].id());
+            assert_eq!(proof.terminal_status, Some(BatchStatus::Completed));
+        }
+        let mut unit = repository.begin().await?;
+        unit.register_definition_upgrade(&name, &edge).await?;
+        unit.commit().await?;
+        let result = launcher.launch_compatible(&target, &selected, &parameters, &stop).await;
+        if lose_ack {
+            let upgraded = result?;
+            assert_eq!(upgraded.outcome(), &FlowExecutionOutcome::Completed);
+            assert_eq!(upgraded.instance().id(), instance_id);
+            assert_eq!(downstream_calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(matches!(result, Err(FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
+                node, error: FaultStateError::StaleReservation,
+            }) if node == id));
+            assert_eq!(downstream_calls.load(Ordering::SeqCst), 0);
+            let mut unit = repository.begin().await?;
+            let latest = unit.latest_job_execution(instance_id).await?.ok_or("source job missing")?;
+            assert_eq!(&latest, first.job_execution());
+            let state = unit.latest_flow_step(instance_id, &id).await?.ok_or("source step missing")?;
+            assert_eq!(state.execution(), &first.step_executions()[0]);
+            assert_eq!(state.context().and_then(context_value), Some(1));
+            unit.rollback().await?;
+            assert_eq!(store.inner.pending_custom_leaf_retirement(owner).await?, pending);
+        }
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        assert_eq!(store.completion_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.unresolved().await?, u32::from(!lose_ack));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn custom_leaf_retirement_failure_preserves_checkpoint_and_allows_recovery()
 -> Result<(), Box<dyn Error>> {
     exercise_retirement_recovery(RetirementFault::Removal).await

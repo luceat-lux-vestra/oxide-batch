@@ -1564,6 +1564,13 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
+    /// The source custom-leaf retirement scope could not be cleared for upgrade.
+    DefinitionUpgradeRetirementBlocked {
+        /// Source node whose retirement must be reconciled before upgrading.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
     /// A commit acknowledgement was lost and fresh inspection also failed.
     CommitReconciliation {
         /// Failure encountered while inspecting the ambiguous commit.
@@ -1707,6 +1714,11 @@ impl fmt::Display for FlowRuntimeError {
             Self::Repository(error) => {
                 write!(formatter, "flow repository operation failed: {error}")
             }
+            Self::DefinitionUpgradeRetirementBlocked { node, error } => write!(
+                formatter,
+                "definition upgrade blocked by source custom-leaf retirement at {}: {error}",
+                node.as_str()
+            ),
             Self::CommitReconciliation { cause } => write!(
                 formatter,
                 "repository commit outcome is unknown and reconciliation failed: {cause}"
@@ -1844,6 +1856,7 @@ impl Error for FlowRuntimeError {
             Self::Job(error) => Some(error),
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
+            Self::DefinitionUpgradeRetirementBlocked { error, .. } => Some(error),
             Self::CommitReconciliation { cause }
             | Self::NestedUnresolvedFinalization { cause, .. }
             | Self::UnknownStepPersistence { cause, .. }
@@ -2231,7 +2244,7 @@ impl<'a> FlowLauncher<'a> {
         };
         let key = JobInstanceKey::new(job.name.clone(), parameters);
         let (instance, mut execution, attempt) = self
-            .create_job_execution(&key, &job.plan, parameters, upgrade)
+            .create_job_execution(&key, job, parameters, upgrade)
             .await?;
         let mut job_scope = match self
             .build_live_scope(
@@ -4782,10 +4795,11 @@ impl<'a> FlowLauncher<'a> {
     async fn create_job_execution(
         &self,
         key: &JobInstanceKey,
-        plan: &crate::CompiledExecutionPlan,
+        job: &FlowJob,
         parameters: &JobParameters,
         upgrade: Option<&crate::DefinitionUpgradeExecution>,
     ) -> Result<(JobInstance, JobExecution, ExecutionAttempt), FlowRuntimeError> {
+        let plan = &job.plan;
         let definition = plan.definition_identity();
         let mut unit = self.repository.begin().await?;
         let instance = unit
@@ -4841,6 +4855,15 @@ impl<'a> FlowLauncher<'a> {
                     .await?
             }
         };
+        // The repository has accepted the exact direct edge in this unit.
+        // Do not publish the target attempt (and thereby change restart
+        // identity) while an old fingerprint still owns retirement evidence.
+        if let Some(upgrade) = upgrade
+            && let Err(error) = ensure_upgrade_retirements_clear(job, instance.id(), upgrade).await
+        {
+            unit.rollback().await?;
+            return Err(error);
+        }
         let execution = if let Some((owner, _)) = self.execution_control {
             unit.claim_execution_owner(
                 execution.id(),
@@ -6471,14 +6494,7 @@ fn custom_leaf_retry_keys(
         }
         None => [0_u8; 32],
     };
-    // A retained reservation belongs to one logical instance and leaf,
-    // not every execution using the same registration and checkpoint.
-    let mut scope = Sha256::new();
-    scope.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
-    hash_field(&mut scope, fingerprint);
-    scope.update(instance_id.get().to_be_bytes());
-    hash_field(&mut scope, compiled.id().as_str().as_bytes());
-    let scope_digest: [u8; 32] = scope.finalize().into();
+    let scope_digest = custom_leaf_retry_scope_digest(fingerprint, instance_id, compiled.id());
     let key = crate::RetryKey::derive(
         &scope_digest,
         compiled.step_name(),
@@ -6494,6 +6510,78 @@ fn custom_leaf_retry_keys(
         0,
     );
     Ok((crate::RetryKey::from_bytes(scope_digest), key, legacy_key))
+}
+
+// Scope identity is independent of checkpoint schema, step display name,
+// and execution attempt. Use the same derivation for upgrade admission.
+fn custom_leaf_retry_scope_digest(
+    fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
+    node_id: &NodeId,
+) -> [u8; 32] {
+    let mut scope = Sha256::new();
+    scope.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
+    hash_field(&mut scope, fingerprint);
+    scope.update(instance_id.get().to_be_bytes());
+    hash_field(&mut scope, node_id.as_str().as_bytes());
+    scope.finalize().into()
+}
+
+async fn ensure_upgrade_retirements_clear(
+    job: &FlowJob,
+    instance_id: JobInstanceId,
+    upgrade: &crate::DefinitionUpgradeExecution,
+) -> Result<(), FlowRuntimeError> {
+    let edge = upgrade.upgrade();
+    let source = edge.from();
+    // Only format 4 can declare custom leaves; its canonical node array
+    // contains all logical graph nodes, including nested-flow members.
+    if source.manifest_format() != oxide_batch_core::MANIFEST_FORMAT_ADVANCED_FLOW {
+        return Ok(());
+    }
+    let manifest: Value = serde_json::from_slice(source.canonical_manifest())
+        .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+    let nodes = manifest
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or(RepositoryError::DefinitionUpgradeFailed)?;
+    for declaration in nodes {
+        if declaration.get("kind").and_then(Value::as_str) != Some("custom_leaf") {
+            continue;
+        }
+        let policy = declaration
+            .get("policy")
+            .ok_or(RepositoryError::DefinitionUpgradeFailed)?;
+        if policy.is_null() {
+            continue;
+        }
+        let source_node = NodeId::new(
+            declaration.get("id").and_then(Value::as_str)
+                .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+        ).map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+        let blocked = |error| FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
+            node: source_node.clone(),
+            error,
+        };
+        // The application must bind the same authoritative fault store
+        // across the edge. No store/removed policy cannot prove absence.
+        let store = edge.node_mapping().get(&source_node)
+            .and_then(|target| job.custom_leaves.get(target))
+            .and_then(|registration| registration.fault_runtime())
+            .ok_or_else(|| blocked(crate::FaultStateError::Unavailable))?
+            .state();
+        let scope = crate::RetryKey::from_bytes(custom_leaf_retry_scope_digest(
+            source.manifest_digest(),
+            instance_id,
+            &source_node,
+        ));
+        // Refuse rather than guessing a source checkpoint from transformed
+        // target history. Reconciliation must occur under the source owner.
+        if store.pending_custom_leaf_retirement(scope).await.map_err(&blocked)?.is_some() {
+            return Err(blocked(crate::FaultStateError::StaleReservation));
+        }
+    }
+    Ok(())
 }
 
 fn retry_boundary_summary(
