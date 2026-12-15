@@ -755,11 +755,12 @@ async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(
     use oxide_batch::JobRepository as _;
 
     // Prior tasklet, before-step, after-step or after-job failure evidence.
-    for (tasklet_fails, before_fails, step_after, job_after) in [
-        (true, false, 1, 1),
-        (false, true, 0, 1),
-        (false, false, 2, 1),
-        (false, false, 0, 2),
+    for (tasklet_fails, before_fails, step_after, job_after, missing_step, missing_job) in [
+        (true, false, 1, 1, 1, 1),
+        (false, true, 0, 1, 0, 1),
+        (false, false, 2, 1, 1, 1),
+        (false, false, 0, 2, 0, 1),
+        (false, false, 0, 1, 0, 0),
     ] {
         let fixture = Fixture::new()?;
         let sink = CapturingSink::default();
@@ -779,12 +780,7 @@ async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(
             ));
         }
         for name in ["a", "b"].into_iter().take(step_after) {
-            step_listeners.push(step_listener(
-                name,
-                &calls,
-                Behavior::Pass,
-                Behavior::Error,
-            ));
+            step_listeners.push(step_listener(name, &calls, Behavior::Pass, Behavior::Error));
         }
         let job_listeners = ["a", "b"]
             .into_iter()
@@ -829,6 +825,17 @@ async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(
         assert!(primary.is_some());
         if expected_step == BatchStatus::Failed {
             assert_eq!(report.step_execution().metadata().failure(), primary);
+        } else {
+            assert!(report.step_execution().metadata().failure().is_none());
+            assert_eq!(
+                report.original_outcome(),
+                Some(TaskletExecutionOutcome::Completed)
+            );
+            assert_eq!(
+                report.listener_failures()[0].phase(),
+                ListenerPhase::AfterJob
+            );
+            assert_eq!(primary, Some(report.listener_failures()[0].summary()));
         }
         let events = sink.snapshot();
         let missing = events
@@ -841,9 +848,20 @@ async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(
                 ) && event.failure().is_none()
             })
             .collect::<Vec<_>>();
+        assert_eq!(missing.len(), injected.attempts.load(Ordering::SeqCst) - 1);
         assert_eq!(
-            missing.len(),
-            injected.attempts.load(Ordering::SeqCst) - 1
+            missing
+                .iter()
+                .filter(|event| event.kind() == LifecycleEventKind::StepAfterListenerFailed)
+                .count(),
+            missing_step
+        );
+        assert_eq!(
+            missing
+                .iter()
+                .filter(|event| event.kind() == LifecycleEventKind::JobAfterListenerFailed)
+                .count(),
+            missing_job
         );
         for event in missing {
             assert_eq!(
@@ -861,7 +879,8 @@ async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(
             Some(report.job_execution().clone())
         );
         assert_eq!(
-            unit.get_step_execution(report.step_execution().id()).await?,
+            unit.get_step_execution(report.step_execution().id())
+                .await?,
             Some(report.step_execution().clone())
         );
         unit.rollback().await?;

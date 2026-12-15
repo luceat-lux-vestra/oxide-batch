@@ -1278,11 +1278,14 @@ impl<'a> JobLauncher<'a> {
             .map_err(|error| {
                 error.job_finalization(started_job.id(), step_execution.id(), outcome)
             })?;
+        let job_listener_supersedes_step = !after_job_failures.is_empty()
+            && listener_failures.is_empty()
+            && outcome != TaskletExecutionOutcome::Unknown;
         if !after_job_failures.is_empty() {
             if original_outcome.is_none() && outcome != TaskletExecutionOutcome::Unknown {
                 original_outcome = Some(outcome);
             }
-            if listener_failures.is_empty() && outcome != TaskletExecutionOutcome::Unknown {
+            if job_listener_supersedes_step {
                 outcome = listener_failure_outcome(after_job_failures[0].kind());
             }
             listener_failures.extend(after_job_failures);
@@ -1291,14 +1294,17 @@ impl<'a> JobLauncher<'a> {
             .first()
             .map(|failure| failure.summary())
             .or(tasklet_failure);
+        // An after-job failure can supersede the outcome of an already
+        // committed step. Do not route that new outcome by the old step exit.
+        let job_status = if job_listener_supersedes_step {
+            Self::terminal_status(plan, outcome)?
+        } else {
+            Self::terminal_status_for_exit(plan, outcome, step_execution.metadata().exit_status())?
+        };
         let job_execution = self
             .finish_job(
                 &started_job,
-                Self::terminal_status_for_exit(
-                    plan,
-                    outcome,
-                    step_execution.metadata().exit_status(),
-                )?,
+                job_status,
                 job_failure,
                 &graph.correlation,
             )
