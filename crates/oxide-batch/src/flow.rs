@@ -1972,6 +1972,28 @@ impl FlowRuntimeError {
         }
     }
 
+    // A handler's UNKNOWN is sufficient to fence the job even when the
+    // terminal step write is not confirmed. Do not promote this evidence to
+    // a confirmed durable step or partition result.
+    fn carries_reported_unknown(&self) -> bool {
+        match self {
+            Self::ParallelUncertainty { primary, secondary } => {
+                primary.carries_reported_unknown() || secondary.carries_reported_unknown()
+            }
+            Self::SplitSiblingUnresolved { sibling } => sibling.carries_reported_unknown(),
+            Self::UnknownStepPersistence { .. } => true,
+            Self::UnknownJobFinalization { prior: Some(prior), .. } => {
+                prior.carries_reported_unknown()
+            }
+            Self::NestedLaunchUncertainty { cause } => matches!(
+                cause.as_ref(),
+                crate::LaunchError::UnknownStepPersistence { .. }
+                    | crate::LaunchError::UnknownStepJobFinalization { .. }
+            ),
+            _ => false,
+        }
+    }
+
     fn requires_unresolved_nested_finalization(&self) -> bool {
         match self {
             Self::ParallelUncertainty { primary, secondary } => {
@@ -2098,6 +2120,24 @@ mod uncertainty_priority_tests {
                 .index,
             0
         );
+    }
+
+    #[test]
+    fn reported_unknown_survives_an_unrelated_commit_uncertainty_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let other = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [
+            (reported.clone(), other.clone()),
+            (other.clone(), reported),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_reported_unknown());
+            assert!(!merged.carries_confirmed_unknown());
+        }
     }
 
     #[test]
@@ -2485,6 +2525,23 @@ impl<'a> FlowLauncher<'a> {
                     Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
                         job_execution_id: execution.id(),
                         confirmed_unknown: true,
+                        prior: Some(Box::new(error)),
+                        diagnostic: None,
+                        cause: Box::new(cause),
+                    }),
+                };
+            }
+            Err(error) if error.carries_reported_unknown() => {
+                // The failed step write is not success. Persist only the
+                // job's UNKNOWN fence; preserve the original typed error.
+                return match self
+                    .finish_job(&execution, BatchStatus::Unknown, None)
+                    .await
+                {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id: execution.id(),
+                        confirmed_unknown: false,
                         prior: Some(Box::new(error)),
                         diagnostic: None,
                         cause: Box::new(cause),
@@ -7219,6 +7276,7 @@ fn nested_launch_error(error: crate::LaunchError) -> FlowRuntimeError {
         crate::LaunchError::Repository(error) => FlowRuntimeError::Repository(error),
         crate::LaunchError::ShuttingDown => FlowRuntimeError::ShuttingDown,
         cause @ (crate::LaunchError::UnknownStepPersistence { .. }
+        | crate::LaunchError::UnknownStepJobFinalization { .. }
         | crate::LaunchError::UnknownJobFinalization { .. }
         | crate::LaunchError::CommitReconciliation { .. }) => {
             FlowRuntimeError::NestedLaunchUncertainty {

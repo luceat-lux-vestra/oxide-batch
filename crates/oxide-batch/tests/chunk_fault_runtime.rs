@@ -2370,6 +2370,7 @@ async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
     for fault in [
         UnknownPersistenceFault::None,
         UnknownPersistenceFault::StepReject,
+        UnknownPersistenceFault::StepAndJobReject,
         UnknownPersistenceFault::StepAck,
         UnknownPersistenceFault::JobReject,
         UnknownPersistenceFault::JobAck,
@@ -2468,7 +2469,31 @@ async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault)
                 .expect("read job")
                 .expect("job exists");
             assert_eq!(step.metadata().status(), expected_step);
-            assert_eq!(parent.metadata().status(), BatchStatus::Started);
+            assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
+            inspection.rollback().await.expect("close inspection");
+            None
+        }
+        (
+            UnknownPersistenceFault::StepAndJobReject,
+            Err(LaunchError::UnknownStepJobFinalization {
+                job_execution_id,
+                prior,
+                cause,
+            }),
+        ) => {
+            assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
+            let LaunchError::UnknownStepPersistence { step_execution_id, cause } = *prior else {
+                panic!("original UNKNOWN step error missing");
+            };
+            assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let step = inspection.get_step_execution(step_execution_id).await
+                .expect("read step").expect("step exists");
+            let job = inspection.get_job_execution(job_execution_id).await
+                .expect("read job").expect("job exists");
+            assert_eq!(step.job_execution_id(), job_execution_id);
+            assert_eq!(step.metadata().status(), BatchStatus::Started);
+            assert_eq!(job.metadata().status(), BatchStatus::Started);
             inspection.rollback().await.expect("close inspection");
             None
         }
@@ -2792,6 +2817,7 @@ impl UnknownDiagnosticSink {
 enum UnknownPersistenceFault {
     None,
     StepReject,
+    StepAndJobReject,
     StepAck,
     JobReject,
     JobAck,
@@ -2805,6 +2831,10 @@ impl UnknownPersistenceFault {
         match self {
             Self::None => {}
             Self::StepReject => repository.inject_next_step_terminal_commit_failure(),
+            Self::StepAndJobReject => {
+                repository.inject_next_step_terminal_commit_failure();
+                repository.inject_next_job_terminal_commit_failure();
+            }
             Self::StepAckMismatch => repository.inject_next_step_terminal_ack_mismatch(),
             Self::JobReject => repository.inject_next_job_terminal_commit_failure(),
             Self::StepAck | Self::StepAckInspectionFailure => {
@@ -2845,6 +2875,7 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         (false, true, false, UnknownPersistenceFault::None),
         (true, true, false, UnknownPersistenceFault::None),
         (false, true, true, UnknownPersistenceFault::StepReject),
+        (false, true, true, UnknownPersistenceFault::StepAndJobReject),
         (false, true, true, UnknownPersistenceFault::StepAck),
         (true, true, true, UnknownPersistenceFault::JobReject),
         (true, true, true, UnknownPersistenceFault::JobAck),
@@ -2943,6 +2974,7 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         if matches!(
             persistence_fault,
             UnknownPersistenceFault::StepReject
+                | UnknownPersistenceFault::StepAndJobReject
                 | UnknownPersistenceFault::JobReject
                 | UnknownPersistenceFault::StepAckInspectionFailure
                 | UnknownPersistenceFault::StepAckMismatch
@@ -2968,6 +3000,27 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                         .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Started);
                     step.job_execution_id()
+                }
+                (
+                    UnknownPersistenceFault::StepAndJobReject,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: false,
+                        prior: Some(prior),
+                        diagnostic: None,
+                        cause,
+                    }),
+                ) => {
+                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+                    let FlowRuntimeError::UnknownStepPersistence { step_execution_id, cause } = *prior else {
+                        panic!("original UNKNOWN step error missing");
+                    };
+                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+                    let step = inspection.get_step_execution(step_execution_id).await
+                        .expect("read step").expect("step exists");
+                    assert_eq!(step.job_execution_id(), job_execution_id);
+                    assert_eq!(step.metadata().status(), BatchStatus::Started);
+                    job_execution_id
                 }
                 (
                     UnknownPersistenceFault::JobReject,
@@ -3070,11 +3123,11 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                 .expect("job exists");
             let expected_job_status = if matches!(
                 persistence_fault,
-                UnknownPersistenceFault::JobAckInspectionFailure
+                UnknownPersistenceFault::JobReject | UnknownPersistenceFault::StepAndJobReject
             ) {
-                BatchStatus::Unknown
-            } else {
                 BatchStatus::Started
+            } else {
+                BatchStatus::Unknown
             };
             assert_eq!(durable_job.metadata().status(), expected_job_status);
             inspection.rollback().await.expect("close inspection");

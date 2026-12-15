@@ -656,12 +656,13 @@ async fn custom_leaf_reported_unknown_terminal_rejection_and_lost_ack() -> Resul
             .get_job_execution(durable.execution().job_execution_id())
             .await?
             .ok_or("job missing")?;
-        assert_eq!(parent.metadata().status(), expected);
+        assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
         unit.rollback().await?;
         assert!(matches!(
             launcher.launch(&job, &parameters, &stop).await,
-            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive { status, .. }))
-                if status == expected
+            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown, ..
+            }))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

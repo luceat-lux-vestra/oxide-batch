@@ -754,6 +754,15 @@ pub enum LaunchError {
         /// Error preventing terminal confirmation.
         cause: Box<LaunchError>,
     },
+    /// Both the reported UNKNOWN step write and its job fence are unconfirmed.
+    UnknownStepJobFinalization {
+        /// Job whose UNKNOWN fence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Original typed UNKNOWN step persistence error.
+        prior: Box<LaunchError>,
+        /// Error preventing the job fence from being confirmed.
+        cause: Box<LaunchError>,
+    },
     /// The step is durably UNKNOWN but job finalization is unconfirmed.
     UnknownJobFinalization {
         /// Job whose terminal persistence could not be confirmed.
@@ -794,6 +803,14 @@ impl fmt::Display for LaunchError {
                 formatter,
                 "step {step_execution_id} reported UNKNOWN but terminal persistence was not confirmed: {cause}"
             ),
+            Self::UnknownStepJobFinalization {
+                job_execution_id,
+                prior,
+                cause,
+            } => write!(
+                formatter,
+                "job {job_execution_id} UNKNOWN fence was not confirmed after {prior}: {cause}"
+            ),
             Self::UnknownJobFinalization {
                 job_execution_id,
                 step_execution_id,
@@ -820,7 +837,8 @@ impl Error for LaunchError {
             Self::Repository(error) => Some(error),
             Self::CommitReconciliation { cause }
             | Self::UnknownStepPersistence { cause, .. }
-            | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
+            | Self::UnknownJobFinalization { cause, .. }
+            | Self::UnknownStepJobFinalization { cause, .. } => Some(cause.as_ref()),
             Self::Flow(error) => Some(error),
             Self::UnsupportedPlan | Self::InvalidStopPollInterval | Self::ShuttingDown => None,
         }
@@ -1256,12 +1274,12 @@ impl<'a> JobLauncher<'a> {
             .first()
             .map(|failure| failure.summary())
             .or(tasklet_failure);
-        let durable_step = self
-            .reload_step(started_step.id())
-            .await
-            .map_err(|error| error.step_persistence(started_step.id(), outcome))?;
-        let step_execution = self
-            .finish_step(
+        let step_result = async {
+            let durable_step = self
+                .reload_step(started_step.id())
+                .await
+                .map_err(|error| error.step_persistence(started_step.id(), outcome))?;
+            self.finish_step(
                 &durable_step,
                 outcome,
                 step_failure,
@@ -1270,7 +1288,29 @@ impl<'a> JobLauncher<'a> {
                 &graph.correlation,
             )
             .await
-            .map_err(|error| error.step_persistence(durable_step.id(), outcome))?;
+            .map_err(|error| error.step_persistence(durable_step.id(), outcome))
+        }
+        .await;
+        let step_execution = match step_result {
+            Ok(step) => step,
+            Err(prior) if outcome == TaskletExecutionOutcome::Unknown => {
+                // Do not claim the step write succeeded. Fence the job using
+                // the handler's reported uncertainty, keeping both errors if
+                // the independent job write is also unconfirmed.
+                return match self
+                    .finish_job(&started_job, BatchStatus::Unknown, None, &graph.correlation)
+                    .await
+                {
+                    Ok(_) => Err(prior),
+                    Err(cause) => Err(LaunchError::UnknownStepJobFinalization {
+                        job_execution_id: started_job.id(),
+                        prior: Box::new(prior),
+                        cause: Box::new(cause),
+                    }),
+                };
+            }
+            Err(error) => return Err(error),
+        };
 
         let after_job_failures = self
             .run_after_job(&job.listeners, context, outcome, step_failure.is_some())
