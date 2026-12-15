@@ -167,6 +167,14 @@ obtain a diagnostic identifier, the framework emits one bounded
 `step.after_listener.failed` observation after the terminal step commit.
 The remaining listeners still unwind, and UNKNOWN remains authoritative.
 
+A nested child's durably observed UNKNOWN is distinct from an unresolved
+active child (STARTED or STOPPING). Both block ordinary flow continuation,
+but only the former is confirmed UNKNOWN evidence. Scope and split results
+retain that evidence independently of local step snapshots. If the parent
+terminal commit fails, its finalization error preserves the confirmed
+child observation; active-child uncertainty is not promoted to confirmed
+UNKNOWN by sibling error arbitration.
+
 Keys sort by digest in durable state. Exhausting this capacity fails before
 reserving another retry. A new key starts a new budget; an identical key
 resumes the persisted ordinal.
