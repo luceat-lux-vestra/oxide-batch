@@ -846,7 +846,8 @@ async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
         if listener_fails {
             registration = registration.with_listener(revision, Arc::new(FailOnFailedAfter));
         }
-        let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+        let job =
+            FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
         let (clock, ids, repository) = infrastructure();
         // One admission ID, then one per failed invocation (initial + retry).
         let limited = LimitedFailureIds {
@@ -861,10 +862,19 @@ async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
             .await?;
         assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
         assert!(matches!(report.outcome(), FlowExecutionOutcome::Failed(_)));
-        assert_eq!(report.job_execution().metadata().status(), BatchStatus::Failed);
-        assert_eq!(report.step_executions()[0].metadata().status(), BatchStatus::Failed);
         assert_eq!(
-            report.step_executions()[0].metadata().failure().map(oxide_batch::FailureSummary::category),
+            report.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            report.step_executions()[0].metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            report.step_executions()[0]
+                .metadata()
+                .failure()
+                .map(oxide_batch::FailureSummary::category),
             Some(FailureCategory::UserComponent)
         );
         assert_eq!(report.listener_failures(), []);
@@ -873,7 +883,10 @@ async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
         for event in fallback {
             assert_eq!(event.job_execution_id(), report.job_execution().id());
             assert_eq!(event.source_node_id(), &id);
-            assert_eq!(event.source_step_execution_id(), Some(report.step_executions()[0].id()));
+            assert_eq!(
+                event.source_step_execution_id(),
+                Some(report.step_executions()[0].id())
+            );
         }
         let mut unit = repository.begin().await?;
         assert_eq!(
@@ -881,7 +894,8 @@ async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
             Some(report.job_execution().clone())
         );
         assert_eq!(
-            unit.get_step_execution(report.step_executions()[0].id()).await?,
+            unit.get_step_execution(report.step_executions()[0].id())
+                .await?,
             Some(report.step_executions()[0].clone())
         );
         unit.rollback().await?;
@@ -1090,7 +1104,8 @@ async fn exercise_custom_leaf_retry_capacity(
             Some(second.job_execution().clone())
         );
         assert_eq!(
-            unit.get_step_execution(second.step_executions()[0].id()).await?,
+            unit.get_step_execution(second.step_executions()[0].id())
+                .await?,
             Some(second.step_executions()[0].clone())
         );
         unit.rollback().await?;
