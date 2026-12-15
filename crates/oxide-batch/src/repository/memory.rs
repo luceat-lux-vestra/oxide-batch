@@ -4328,13 +4328,11 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 return Err(RepositoryError::Unavailable);
             }
             if matches!(self.terminal_job, TerminalWrite::Staged)
-                && self
-                    .repository
-                    .fail_next_job_terminal_commit
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                        remaining.checked_sub(1)
-                    })
-                    == Ok(1)
+                && self.repository.fail_next_job_terminal_commit.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |remaining| remaining.checked_sub(1),
+                ) == Ok(1)
             {
                 return Err(RepositoryError::Unavailable);
             }
