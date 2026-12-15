@@ -557,7 +557,7 @@ fn split_nested_parent(
     parent_name: &str,
     child: Arc<TaskletJob>,
 ) -> Result<(FlowJob, NodeId), Box<dyn Error>> {
-    use oxide_batch::{JoinNode, SplitBranch, SplitBudget, SplitNode};
+    use oxide_batch::{JoinNode, SplitBranch, SplitBudget, SplitNode, TaskletStepFactory};
 
     let nested = NodeId::new("nested-child")?;
     let node = NestedJobNode::new(
@@ -591,15 +591,20 @@ fn split_nested_parent(
     Ok((
         FlowJob::new(name, plan)?
             .with_nested_tasklet_job(nested.clone(), child)?
-            .with_tasklet_step(
+            .with_split_tasklet_factory(
                 sibling,
-                TaskletStep::new(
-                    StepName::new("sibling")?,
-                    Arc::new(TerminalChild {
-                        calls: Arc::new(AtomicUsize::new(0)),
-                        mode: ChildTerminalMode::Stopped,
-                    }),
-                ),
+                TaskletStepFactory::new(StepName::new("sibling")?, {
+                    let step_name = StepName::new("sibling")?;
+                    move || {
+                        TaskletStep::new(
+                            step_name.clone(),
+                            Arc::new(TerminalChild {
+                                calls: Arc::new(AtomicUsize::new(0)),
+                                mode: ChildTerminalMode::Stopped,
+                            }),
+                        )
+                    }
+                }),
             )?,
         nested,
     ))
