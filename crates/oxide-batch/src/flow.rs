@@ -1634,6 +1634,12 @@ pub enum FlowRuntimeError {
         /// Original error from the sibling execution.
         sibling: Box<FlowRuntimeError>,
     },
+    /// A split observed an unresolved (not confirmed UNKNOWN) nested child
+    /// alongside a sibling error. The parent must still fail closed.
+    SplitSiblingUnresolved {
+        /// Original error from the sibling execution.
+        sibling: Box<FlowRuntimeError>,
+    },
     /// A durable UNKNOWN child was observed before a secondary
     /// parallel execution or state-reload error.
     ParallelChildUnknown {
@@ -1777,6 +1783,12 @@ impl fmt::Display for FlowRuntimeError {
                     "split contains an UNKNOWN branch and a sibling error: {sibling}"
                 )
             }
+            Self::SplitSiblingUnresolved { sibling } => {
+                write!(
+                    formatter,
+                    "split contains an unresolved nested child and a sibling error: {sibling}"
+                )
+            }
             Self::ParallelChildUnknown { cause } => {
                 write!(formatter, "parallel child is UNKNOWN: {cause}")
             }
@@ -1870,7 +1882,9 @@ impl Error for FlowRuntimeError {
             | Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::NestedLaunchUncertainty { cause } => Some(cause.as_ref()),
             Self::ParallelUncertainty { primary, .. } => Some(primary.as_ref()),
-            Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
+            Self::SplitSiblingUnknown { sibling } | Self::SplitSiblingUnresolved { sibling } => {
+                Some(sibling.as_ref())
+            }
             Self::DecisionSequenceExhausted
             | Self::CountExhausted
             | Self::ShuttingDown
@@ -1946,6 +1960,7 @@ impl FlowRuntimeError {
                         ..
                     }
                     | Self::NestedUnresolvedFinalization { .. }
+                    | Self::SplitSiblingUnresolved { .. }
                     | Self::NestedLaunchUncertainty { .. }
                     | Self::CommitReconciliation { .. }
                     | Self::Repository(RepositoryError::CommitOutcomeUnknown)
@@ -2080,6 +2095,11 @@ impl From<crate::IncrementerError> for FlowRuntimeError {
     fn from(error: crate::IncrementerError) -> Self {
         Self::Incrementer(error)
     }
+}
+
+enum NestedJobDisposition {
+    Terminal(crate::NestedJobLink),
+    Unresolved(BatchStatus),
 }
 
 enum NestedJobPrepareError {
@@ -2387,9 +2407,9 @@ impl<'a> FlowLauncher<'a> {
                 };
             }
             Err(
-                error @ FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
+                error @ (FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
                     ..
-                }),
+                }) | FlowRuntimeError::SplitSiblingUnresolved { .. }),
             ) => {
                 // Preserve the existing fail-closed parent disposition without
                 // claiming the unresolved child itself has a durable UNKNOWN.
@@ -2451,10 +2471,7 @@ impl<'a> FlowLauncher<'a> {
             Err(cause) if run.status == BatchStatus::Unknown => {
                 return Err(FlowRuntimeError::UnknownJobFinalization {
                     job_execution_id: execution.id(),
-                    confirmed_unknown: run
-                        .step_executions
-                        .iter()
-                        .any(|step| step.metadata().status() == BatchStatus::Unknown),
+                    confirmed_unknown: run.confirmed_unknown,
                     prior: None,
                     diagnostic: run.flow_failure.map(Box::new),
                     cause: Box::new(cause),
@@ -3016,20 +3033,24 @@ impl<'a> FlowLauncher<'a> {
                                 ));
                             }
                         };
-                        let terminal_link = self
+                        let terminal_link = match self
                             .run_or_observe_nested_job(job, compiled, link, stop_token)
-                            .await?;
-                        let Some(terminal_link) = terminal_link else {
-                            return Ok(ScopeRun::terminal(
-                                BatchStatus::Unknown,
-                                ExitStatus::unknown(),
-                                None,
-                                None,
-                                steps,
-                                decisions,
-                                states,
-                                listener_failures,
-                            ));
+                            .await?
+                        {
+                            NestedJobDisposition::Terminal(link) => link,
+                            NestedJobDisposition::Unresolved(status) => {
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Unknown,
+                                    ExitStatus::unknown(),
+                                    None,
+                                    None,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                )
+                                .with_confirmed_unknown(status == BatchStatus::Unknown));
+                            }
                         };
                         let terminal =
                             terminal_link
@@ -3127,7 +3148,8 @@ impl<'a> FlowLauncher<'a> {
                                 decisions,
                                 states,
                                 listener_failures,
-                            ));
+                            )
+                            .with_confirmed_unknown(run.confirmed_unknown));
                         }
                         if run.status == BatchStatus::Failed
                             && blocks_flow_transition(run.flow_failure.as_ref())
@@ -3601,9 +3623,9 @@ impl<'a> FlowLauncher<'a> {
         compiled: &crate::NestedJobNode,
         link: crate::NestedJobLink,
         stop_token: &StopToken,
-    ) -> Result<Option<crate::NestedJobLink>, FlowRuntimeError> {
+    ) -> Result<NestedJobDisposition, FlowRuntimeError> {
         if link.terminal().is_some() {
-            return Ok(Some(link));
+            return Ok(NestedJobDisposition::Terminal(link));
         }
         if link.child_definition() != compiled.child_definition() {
             return Err(RepositoryError::FlowStateCorrupt.into());
@@ -3645,8 +3667,8 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
             BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped => {}
-            BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping => {
-                return Ok(None);
+            status @ (BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping) => {
+                return Ok(NestedJobDisposition::Unresolved(status));
             }
             _ => return Err(RepositoryError::FlowStateCorrupt.into()),
         }
@@ -3658,8 +3680,10 @@ impl<'a> FlowLauncher<'a> {
             BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped => self
                 .observe_nested_job_terminal(link.parent_job_execution_id(), compiled.id())
                 .await
-                .map(Some),
-            BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping => Ok(None),
+                .map(NestedJobDisposition::Terminal),
+            status @ (BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping) => {
+                Ok(NestedJobDisposition::Unresolved(status))
+            }
             _ => Err(RepositoryError::FlowStateCorrupt.into()),
         }
     }
@@ -3756,11 +3780,13 @@ impl<'a> FlowLauncher<'a> {
             if error.carries_confirmed_unknown() {
                 return Err(error);
             }
-            if joined
-                .iter()
-                .any(|branch| branch.status == BatchStatus::Unknown)
-            {
+            if joined.iter().any(|branch| branch.confirmed_unknown) {
                 return Err(FlowRuntimeError::SplitSiblingUnknown {
+                    sibling: Box::new(error),
+                });
+            }
+            if joined.iter().any(|branch| branch.status == BatchStatus::Unknown) {
+                return Err(FlowRuntimeError::SplitSiblingUnresolved {
                     sibling: Box::new(error),
                 });
             }
@@ -3806,6 +3832,7 @@ impl<'a> FlowLauncher<'a> {
         let exit_status = selected.exit_status.clone();
         let failure = selected.failure;
         let flow_failure = selected.flow_failure.clone();
+        let confirmed_unknown = joined.iter().any(|branch| branch.confirmed_unknown);
         let input_digest = split_input_digest(job.plan.fingerprint(), split.join(), &joined);
         let mut step_executions = Vec::new();
         let mut decisions = Vec::new();
@@ -3819,6 +3846,7 @@ impl<'a> FlowLauncher<'a> {
         }
         decisions.sort_by_key(FlowDecision::sequence);
         Ok(SplitRun {
+            confirmed_unknown,
             status: aggregate_status,
             exit_status,
             failure,
@@ -3866,6 +3894,7 @@ impl<'a> FlowLauncher<'a> {
                 .await?;
             return Ok(SplitBranchRun {
                 index,
+                confirmed_unknown: run.confirmed_unknown,
                 status: run.status,
                 exit_status: run.exit_status,
                 failure: run.failure,
@@ -3995,6 +4024,9 @@ impl<'a> FlowLauncher<'a> {
 
         Ok(SplitBranchRun {
             index,
+            confirmed_unknown: step_executions
+                .iter()
+                .any(|step| step.metadata().status() == BatchStatus::Unknown),
             status,
             exit_status,
             failure,
@@ -6851,6 +6883,7 @@ enum ScopeFailure {
 }
 
 struct ScopeRun {
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
     failure: Option<ScopeFailure>,
@@ -6874,6 +6907,9 @@ impl ScopeRun {
         listener_failures: Vec<ListenerFailure>,
     ) -> Self {
         Self {
+            confirmed_unknown: step_executions
+                .iter()
+                .any(|step| step.metadata().status() == BatchStatus::Unknown),
             status,
             exit_status,
             failure,
@@ -6884,10 +6920,16 @@ impl ScopeRun {
             listener_failures,
         }
     }
+
+    fn with_confirmed_unknown(mut self, confirmed: bool) -> Self {
+        self.confirmed_unknown |= confirmed;
+        self
+    }
 }
 
 struct SplitBranchRun {
     index: usize,
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
     failure: Option<ScopeFailure>,
@@ -6899,6 +6941,7 @@ struct SplitBranchRun {
 }
 
 struct SplitRun {
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
     failure: Option<ScopeFailure>,
