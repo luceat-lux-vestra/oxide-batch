@@ -2,11 +2,16 @@
 
 ## Supported versions
 
-OxideBatch is an early-alpha project with a published `0.6.0` release line.
-Security fixes are developed on the latest `main` and, when a vulnerability
-applies to a published release, the maintainer decides whether to issue a
-patched `0.6.x` release based on severity, exploitability, and compatibility
-risk. Older release lines are not maintained in parallel.
+OxideBatch is a pre-1.0 project. The
+[release list](https://github.com/luceat-lux-vestra/oxide-batch/releases)
+identifies published versions; the
+[release and support policy](docs/release/support-policy.md) defines their
+support window. Security fixes are developed on the latest `main` and,
+when a vulnerability applies to the latest supported published release
+line, the maintainer decides whether to issue a patch release based on
+severity, exploitability, and compatibility risk. Older release lines are
+not maintained in parallel. A development workspace version does not
+change the published support window.
 
 The published support matrix describes the runtime and database combinations
 covered by the current release. Publication of a release does not imply a

@@ -3,15 +3,13 @@
 The public facade crate for [OxideBatch](https://github.com/luceat-lux-vestra/oxide-batch),
 a restart-oriented batch processing framework for Rust inspired by Spring Batch.
 
-> This is the published **M6 `0.6.0` release**: a `0.x` pre-1.0 release adding
-> the delivered item-processing component catalog and public
-> `oxide-batch-test` kit to the M5 embedded PostgreSQL scope. It is not `1.0`,
-> stable, GA, or enterprise-ready, and does not claim full Spring Batch parity
-> or M7-M14 completion. See the
-> [Production Preview guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/main/docs/guides/production-preview.md)
-> for what is and is not covered, and the
-> [M5 exit record](https://github.com/luceat-lux-vestra/oxide-batch/blob/main/docs/project/m5-exit-evidence.md)
-> for the release's evidence trail.
+> The development workspace is M8 (`0.8.0-dev`), targeting `0.8.0`.
+> For the published M7 release, use the
+> [v0.7.0 guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/guides/developer-guide.md)
+> and [versioned support matrix](https://github.com/luceat-lux-vestra/oxide-batch/blob/v0.7.0/docs/release/support-matrix.md).
+> The M6 implementation notes and examples below retain their historical
+> scope; they are not a deployment or schema compatibility contract for M8.
+> Development code is not `1.0`, stable, GA, or release-qualified.
 
 The facade owns validated job and step names, opaque instance/execution IDs,
 typed and value-redacted job parameters, canonical job-instance keys, lifecycle
@@ -35,18 +33,20 @@ is not durable across restarts.
 
 With the optional `postgres` feature, `PostgresJobRepository` implements the
 same repository contract over the immutable OxideBatch schema. Runtime startup
-verifies metadata schema version 4 (direct upgrade from schemas 1, 2, and 3;
-older runtimes reject schema 4) but never applies migrations; deployments
+in the M6 release verified metadata schema version 4 (direct upgrade from
+schemas 1, 2, and 3; older runtimes reject schema 4) but never applied
+migrations; deployments
 call `PostgresMigrator` separately with a migrator identity. See the
 [upgrade and rollback guide](https://github.com/luceat-lux-vestra/oxide-batch/blob/main/docs/guides/upgrade-and-rollback.md)
-before a schema upgrade. Production defaults
+for the historical M6 boundary; use the tagged v0.7.0 upgrade guide for
+the released M7 line. Production defaults
 require certificate and hostname validation, while plaintext transport is an
 explicit local-test choice. Connection strings, certificate paths, parameters,
 contexts, SQL text, and bound values are excluded from facade diagnostics.
 
 ```toml
 [dependencies]
-oxide-batch = { version = "0.6.0", features = ["postgres"] }
+oxide-batch = { version = "0.7.0", features = ["postgres"] }
 ```
 
 ```rust,no_run

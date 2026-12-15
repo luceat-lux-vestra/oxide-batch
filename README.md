@@ -161,8 +161,9 @@ Completed implementation milestones:
 **M8 is in development.** [Repository portability, adapter capabilities and
 durable effects](docs/roadmap.md#m8--repository-portability-and-capability-model)
 have separate evidence requirements. Use the tagged release guides for deployed
-systems. The development workspace version and feature set differ from the
-published line.
+systems. The development workspace identifies M8 as `0.8.0-dev`, an
+unreleased development line targeting `0.8.0`. It does not inherit the
+published release's support claims or imply M8 exit qualification.
 
 Start with:
 

@@ -51,9 +51,10 @@ const EXPECTED_RELEASED_CRATES: &[&str] = &[
     "oxide-batch-test",
 ];
 
-/// The release candidate prepared by this change. A stale lockstep update
-/// must fail before packaging or publication.
-const EXPECTED_RELEASE_VERSION: &str = "0.6.0";
+/// Current coordinated workspace version, including the development suffix.
+/// A stale lockstep update must fail before packaging or publication. Update
+/// this independent check together with the manifests at version transitions.
+const EXPECTED_RELEASE_VERSION: &str = "0.8.0-dev";
 
 /// The in-toto predicate type GitHub's `actions/attest` records for a plain
 /// `subject-path`-only call (no `sbom-path`), confirmed against a real
@@ -1024,7 +1025,7 @@ fn check_provenance_source_verification(text: &str) -> Result<(), String> {
              computed earlier in the job"
         ));
     }
-    for hardcoded in [EXPECTED_RELEASE_VERSION, "v0.6.0"] {
+    for hardcoded in [EXPECTED_RELEASE_VERSION, "0.6.0", "0.7.0"] {
         if block.contains(hardcoded) {
             return Err(format!(
                 "{RELEASE_DRAFT_WORKFLOW} \"Verify attestation coverage for every released \
@@ -1312,7 +1313,7 @@ fn check_reviewed_evidence_manifest_verification(text: &str) -> Result<(), Strin
             ));
         }
     }
-    for hardcoded in [EXPECTED_RELEASE_VERSION, "v0.6.0"] {
+    for hardcoded in [EXPECTED_RELEASE_VERSION, "0.6.0", "0.7.0"] {
         if block.contains(hardcoded) {
             return Err(format!(
                 "{RELEASE_DRAFT_WORKFLOW} \"Verify downloaded evidence against the reviewed \
