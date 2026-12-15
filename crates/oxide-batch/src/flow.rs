@@ -5691,11 +5691,12 @@ impl<'a> FlowLauncher<'a> {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
-                    // Preserve UNKNOWN or an existing step failure
+                    // Preserve UNKNOWN or an existing step/listener failure
                     // when a secondary diagnostic cannot be allocated.
                     Err(_)
                         if outcome == TaskletExecutionOutcome::Unknown
-                            || tasklet_summary.is_some() =>
+                            || tasklet_summary.is_some()
+                            || !failures.is_empty() =>
                     {
                         missing_listener_diagnostic = true;
                         continue;
@@ -6104,9 +6105,13 @@ impl<'a> FlowLauncher<'a> {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
-                    // Do not fabricate a diagnostic identifier or abandon durable
-                    // UNKNOWN because a secondary diagnostic cannot be allocated.
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                    // Preserve UNKNOWN or an existing step/listener failure
+                    // when a secondary diagnostic cannot be allocated.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || tasklet_summary.is_some()
+                            || !failures.is_empty() =>
+                    {
                         missing_listener_diagnostic = true;
                         continue;
                     }

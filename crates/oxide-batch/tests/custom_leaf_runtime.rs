@@ -1073,6 +1073,159 @@ async fn unclassified_leaf_failure_survives_missing_listener_id() -> Result<(), 
     Ok(())
 }
 
+struct DiagnosticTasklet(bool);
+
+impl oxide_batch::Tasklet for DiagnosticTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        Box::pin(async move {
+            if self.0 {
+                Err(TaskletError::new())
+            } else {
+                Ok(TaskletOutcome::Completed)
+            }
+        })
+    }
+}
+
+fn diagnostic_exhaustion_job(
+    custom: bool,
+    handler_fails: bool,
+) -> Result<(FlowJob, oxide_batch::NodeId), Box<dyn Error>> {
+    let name = JobName::new("secondary-listener-id-exhaustion")?;
+    let id = oxide_batch::NodeId::new("work")?;
+    let step_name = StepName::new("work")?;
+    let first = ComponentRevision::new("listener-first")?;
+    let second = ComponentRevision::new("listener-second")?;
+    if custom {
+        let leaf = CustomLeafNode::new(
+            id.clone(),
+            step_name,
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+        )
+        .with_listener_revision(first.clone())
+        .with_listener_revision(second.clone());
+        let plan = FlowGraph::new(id.clone())
+            .with_node(FlowNode::custom_leaf(leaf))
+            .with_sequence(id.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+            .compile(&name, DefinitionRevision::new("v1")?)?;
+        let registration = CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            Arc::new(FailOnceHandler(AtomicUsize::new(1))),
+        )
+        .with_listener(
+            first,
+            Arc::new(FailFirstAfter {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .with_listener(
+            second,
+            Arc::new(FailFirstAfter {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let job =
+            FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+        return Ok((job, id));
+    }
+    let tasklet_node = oxide_batch::StepNode::new(
+        id.clone(),
+        step_name.clone(),
+        oxide_batch::StepComponents::Tasklet(ComponentRevision::new("handler-v1")?),
+    );
+    let plan = FlowGraph::new(id.clone())
+        .with_node(FlowNode::step(tasklet_node))
+        .with_sequence(id.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+    let mut bound_tasklet =
+        oxide_batch::TaskletStep::new(step_name, Arc::new(DiagnosticTasklet(handler_fails)))
+            .with_listener(Arc::new(FailFirstAfter {
+                calls: AtomicUsize::new(0),
+            }));
+    if !handler_fails {
+        bound_tasklet = bound_tasklet.with_listener(Arc::new(FailFirstAfter {
+            calls: AtomicUsize::new(0),
+        }));
+    }
+    let job = FlowJob::new(name, plan)?.with_tasklet_step(id.clone(), bound_tasklet)?;
+    Ok((job, id))
+}
+
+#[tokio::test]
+async fn secondary_listener_id_exhaustion_preserves_known_failure() -> Result<(), Box<dyn Error>> {
+    // Ordinary handler failure, ordinary listener failure, custom-leaf listener failure.
+    for (custom, handler_fails) in [(false, true), (false, false), (true, false)] {
+        let (job, id) = diagnostic_exhaustion_job(custom, handler_fails)?;
+        let (clock, ids, repository) = infrastructure();
+        let injected = RejectSecondFailureId {
+            delegate: ids.as_ref(),
+            calls: AtomicUsize::new(0),
+        };
+        let events = UnknownDiagnosticSink::default();
+        let (_, stop) = StopSource::new();
+        let report = FlowLauncher::new(&repository, clock.as_ref(), &injected)
+            .with_event_sink(&events)
+            .launch(&job, &JobParameters::new(), &stop)
+            .await?;
+        assert_eq!(injected.calls.load(Ordering::SeqCst), 3);
+        let expected = if handler_fails {
+            FlowFailure::Tasklet(TaskletFailure::Error)
+        } else {
+            FlowFailure::Listener(TaskletFailure::ListenerError)
+        };
+        assert_eq!(report.outcome(), &FlowExecutionOutcome::Failed(expected));
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            report.step_executions()[0].metadata().status(),
+            BatchStatus::Failed
+        );
+        assert!(report.step_executions()[0].metadata().failure().is_some());
+        assert_eq!(
+            report.listener_failures().len(),
+            usize::from(!handler_fails)
+        );
+        if !handler_fails {
+            let first = &report.listener_failures()[0];
+            assert_eq!(first.phase(), oxide_batch::ListenerPhase::AfterStep);
+            assert_eq!(first.registration_index(), 1);
+            assert_eq!(first.kind(), oxide_batch::ListenerFailureKind::Error);
+            assert_eq!(first.summary().category(), FailureCategory::UserComponent);
+        }
+        let fallback = events.missing_diagnostic_events();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].job_execution_id(), report.job_execution().id());
+        assert_eq!(fallback[0].source_node_id(), &id);
+        assert_eq!(
+            fallback[0].source_step_execution_id(),
+            Some(report.step_executions()[0].id())
+        );
+        let mut unit = repository.begin().await?;
+        assert_eq!(
+            unit.get_job_execution(report.job_execution().id()).await?,
+            Some(report.job_execution().clone())
+        );
+        assert_eq!(
+            unit.get_step_execution(report.step_executions()[0].id())
+                .await?,
+            Some(report.step_executions()[0].clone())
+        );
+        unit.rollback().await?;
+    }
+    Ok(())
+}
+
 // Derive the independent fixture owner and original no-checkpoint key
 // without using the runtime's private retry-key helper.
 fn initial_retry_identity(
