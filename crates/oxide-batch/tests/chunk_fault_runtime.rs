@@ -1727,8 +1727,7 @@ async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
         .expect("valid chunk job");
         let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
         let ids = DeterministicIds::new(NonZeroU64::MIN);
-        let repository =
-            InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
         let report = JobLauncher::new(&repository, &clock, &ids)
             .launch_chunk(&mut job, &JobParameters::new(), &stop)
             .await
