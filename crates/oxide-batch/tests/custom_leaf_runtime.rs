@@ -1900,7 +1900,7 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         .await?;
     let handler = Arc::new(FailOnceHandler(AtomicUsize::new(0)));
     let runtime = FaultRuntime::new(
-        policy,
+        policy.clone(),
         Arc::new(ImmediateSleeper),
         store.clone(),
         ChunkDeliveryMode::AtLeastOnce,
@@ -1913,7 +1913,9 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         handler.clone(),
     )
     .with_fault_runtime(runtime);
-    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let source_definition = plan.definition_identity().clone();
+    let job = FlowJob::new(name.clone(), plan)?
+        .with_custom_leaf_registration(id.clone(), registration)?;
     let (clock, ids, repository) = infrastructure();
     let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
     let parameters = JobParameters::new();
@@ -1959,6 +1961,69 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
     assert_eq!(second.step_executions(), []);
     assert_eq!(handler.0.load(Ordering::SeqCst), 0);
     assert_eq!(store.unresolved().await?, 1);
+
+    // A new fingerprint and step name must not evade a source legacy key.
+    let target_plan = FlowGraph::new(id.clone())
+        .with_node(FlowNode::custom_leaf(
+            CustomLeafNode::new(
+                id.clone(),
+                StepName::new("renamed-custom-step")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+            )
+            .with_fault_policy(policy.clone()),
+        ))
+        .with_sequence(id.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&name, DefinitionRevision::new("v2")?)?;
+    let edge = oxide_batch::DefinitionUpgrade::transformed(
+        oxide_batch::DefinitionUpgradeKey::new("legacy-upgrade")?,
+        oxide_batch::DefinitionUpgradeRevision::new("edge-v1")?,
+        source_definition,
+        target_plan.definition_identity().clone(),
+        [oxide_batch::DefinitionNodeUpgrade::new(id.clone(), id.clone())],
+        [],
+    )?;
+    let selected = oxide_batch::DefinitionUpgradeExecution::new(edge.clone(), [])?;
+    let target = FlowJob::new(name.clone(), target_plan)?.with_custom_leaf_registration(
+        id.clone(),
+        CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            handler.clone(),
+        )
+        .with_fault_runtime(FaultRuntime::new(
+            policy,
+            Arc::new(ImmediateSleeper),
+            store.clone(),
+            ChunkDeliveryMode::AtLeastOnce,
+        )?),
+    )?;
+    let mut unit = repository.begin().await?;
+    unit.register_definition_upgrade(&name, &edge).await?;
+    unit.commit().await?;
+    let result = launcher
+        .launch_compatible(&target, &selected, &parameters, &stop)
+        .await;
+    assert!(matches!(
+        result,
+        Err(oxide_batch::FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
+            node,
+            error: oxide_batch::FaultStateError::Unavailable,
+        }) if node == id
+    ));
+    assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+    assert_eq!(store.unresolved().await?, 1);
+    let mut unit = repository.begin().await?;
+    assert_eq!(
+        unit.latest_job_execution(first.instance().id()).await?.as_ref(),
+        Some(second.job_execution())
+    );
+    assert!(unit.latest_flow_step(first.instance().id(), &id).await?.is_none());
+    unit.rollback().await?;
 
     // Only the test fixture knows this explicit owner and resolved disposition.
     // The runtime does not migrate, clear, or infer ownership of legacy keys.
@@ -2328,6 +2393,66 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
         let mut unit = repository.begin().await?;
         unit.register_definition_upgrade(&name, &edge).await?;
         unit.commit().await?;
+        if lose_ack {
+            // Scoped retirement completed, but a foreign owner retains a
+            // legacy key from the committed source checkpoint.
+            let mut inspect = repository.begin().await?;
+            let source_state = inspect
+                .latest_flow_step(instance_id, &id)
+                .await?
+                .ok_or("source checkpoint missing")?;
+            inspect.rollback().await?;
+            let source_context = source_state.context().ok_or("source context missing")?;
+            let digest: [u8; 32] = Sha256::digest(source_context.to_json()?).into();
+            let mut hash = Sha256::new();
+            hash.update(b"oxide-batch/retry-key/1");
+            hash.update(source_definition.manifest_digest());
+            hash.update(11_u64.to_be_bytes());
+            hash.update(b"custom-step");
+            hash.update(FaultPhase::Process.as_str().as_bytes());
+            hash.update([0]);
+            hash.update(digest);
+            hash.update(0_u64.to_be_bytes());
+            let legacy = RetryKey::from_bytes(hash.finalize().into());
+            let fixture_owner = RetryKey::from_bytes([92; 32]);
+            store
+                .inner
+                .reserve_custom_leaf(
+                    fixture_owner,
+                    oxide_batch::RetryReservation::new(
+                        legacy,
+                        FaultPhase::Process,
+                        FailureCategory::UserComponent,
+                        RetryOrdinal::new(1)?,
+                    ),
+                )
+                .await?;
+            let rejected = launcher
+                .launch_compatible(&target, &selected, &parameters, &stop)
+                .await;
+            assert!(matches!(
+                rejected,
+                Err(FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
+                    node, error: FaultStateError::Unavailable,
+                }) if node == id
+            ));
+            assert_eq!(handler.0.load(Ordering::SeqCst), source_calls);
+            assert_eq!(downstream_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.unresolved().await?, 1);
+            let mut inspect = repository.begin().await?;
+            assert_eq!(
+                inspect.latest_job_execution(instance_id).await?.as_ref(),
+                Some(first.job_execution())
+            );
+            let current = inspect
+                .latest_flow_step(instance_id, &id)
+                .await?
+                .ok_or("source checkpoint missing after rejection")?;
+            assert_eq!(current.execution(), source_state.execution());
+            assert_eq!(current.context(), source_state.context());
+            inspect.rollback().await?;
+            store.inner.complete_custom_leaf(fixture_owner, legacy).await?;
+        }
         let result = launcher
             .launch_compatible(&target, &selected, &parameters, &stop)
             .await;

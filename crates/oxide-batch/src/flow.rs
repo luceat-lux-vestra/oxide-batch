@@ -5004,6 +5004,32 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
         }
+        // Capture source history before the upgrade inserts transformed target seeds.
+        let source_retry_keys = match upgrade {
+            Some(upgrade) => {
+                collect_upgrade_retry_keys(
+                    &mut *unit,
+                    instance.id(),
+                    prior_attempt.is_some(),
+                    upgrade,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        let expected_upgrade_attempt = if source_retry_keys.is_empty() {
+            None
+        } else {
+            let prior = match &prior_attempt {
+                Some(prior) => unit.job_execution_attempt(prior.id()).await?.get(),
+                None => 0,
+            };
+            Some(
+                prior
+                    .checked_add(1)
+                    .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+            )
+        };
         let execution = match (upgrade, plan.scoped_components().len() != 0) {
             (Some(upgrade), true) => {
                 unit.create_job_execution_with_upgrade_and_parameters(
@@ -5030,11 +5056,20 @@ impl<'a> FlowLauncher<'a> {
                     .await?
             }
         };
-        // The repository has accepted the exact direct edge in this unit.
-        // Do not publish the target attempt (and thereby change restart
-        // identity) while an old fingerprint still owns a charged reservation.
+        // The repository has accepted the exact edge and serialized the launch.
+        // Reject a changed source attempt rather than use stale retry keys.
+        if let Some(expected) = expected_upgrade_attempt {
+            let same_prior = match &prior_attempt {
+                Some(prior) => unit.get_job_execution(prior.id()).await?.as_ref() == Some(prior),
+                None => true,
+            };
+            if !same_prior || unit.job_execution_attempt(execution.id()).await?.get() != expected {
+                unit.rollback().await?;
+                return Err(RepositoryError::DefinitionUpgradeFailed.into());
+            }
+        }
         if let Some(upgrade) = upgrade
-            && let Err(error) = ensure_upgrade_retry_scopes_clear(job, instance.id(), upgrade).await
+            && let Err(error) = ensure_upgrade_retry_scopes_clear(job, upgrade, &source_retry_keys).await
         {
             unit.rollback().await?;
             return Err(error);
@@ -6685,15 +6720,7 @@ fn custom_leaf_retry_keys(
     compiled: &crate::CustomLeafNode,
     previous_state: Option<&crate::ExecutionContext>,
 ) -> Result<(crate::RetryKey, crate::RetryKey, crate::RetryKey), FlowRuntimeError> {
-    let state_digest = match previous_state {
-        Some(state) => {
-            let bytes = state
-                .to_json()
-                .map_err(|_| RepositoryError::FlowStateCorrupt)?;
-            Sha256::digest(bytes).into()
-        }
-        None => [0_u8; 32],
-    };
+    let state_digest = custom_leaf_retry_state_digest(previous_state)?;
     let scope_digest = custom_leaf_retry_scope_digest(fingerprint, instance_id, compiled.id());
     let key = crate::RetryKey::derive(
         &scope_digest,
@@ -6727,17 +6754,39 @@ fn custom_leaf_retry_scope_digest(
     scope.finalize().into()
 }
 
-async fn ensure_upgrade_retry_scopes_clear(
-    job: &FlowJob,
+fn custom_leaf_retry_state_digest(
+    state: Option<&crate::ExecutionContext>,
+) -> Result<[u8; 32], RepositoryError> {
+    match state {
+        Some(state) => {
+            let bytes = state
+                .to_json()
+                .map_err(|_| RepositoryError::FlowStateCorrupt)?;
+            Ok(Sha256::digest(bytes).into())
+        }
+        None => Ok([0_u8; 32]),
+    }
+}
+
+struct UpgradeRetryKeys {
+    node: NodeId,
+    scope: crate::RetryKey,
+    key: crate::RetryKey,
+    legacy_key: crate::RetryKey,
+}
+
+async fn collect_upgrade_retry_keys(
+    unit: &mut dyn crate::RepositoryUnitOfWork,
     instance_id: JobInstanceId,
+    has_prior_attempt: bool,
     upgrade: &crate::DefinitionUpgradeExecution,
-) -> Result<(), FlowRuntimeError> {
+) -> Result<Vec<UpgradeRetryKeys>, FlowRuntimeError> {
     let edge = upgrade.upgrade();
     let source = edge.from();
     // Only format 4 can declare custom leaves; its canonical node array
     // contains all logical graph nodes, including nested-flow members.
     if source.manifest_format() != oxide_batch_core::MANIFEST_FORMAT_ADVANCED_FLOW {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let manifest: Value = serde_json::from_slice(source.canonical_manifest())
         .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
@@ -6745,6 +6794,7 @@ async fn ensure_upgrade_retry_scopes_clear(
         .get("nodes")
         .and_then(Value::as_array)
         .ok_or(RepositoryError::DefinitionUpgradeFailed)?;
+    let mut keys = Vec::new();
     for declaration in nodes {
         if declaration.get("kind").and_then(Value::as_str) != Some("custom_leaf") {
             continue;
@@ -6762,31 +6812,81 @@ async fn ensure_upgrade_retry_scopes_clear(
                 .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
         )
         .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+        let step_name = StepName::new(
+            declaration
+                .get("step_name")
+                .and_then(Value::as_str)
+                .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+        )
+        .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+        let historical = if has_prior_attempt {
+            unit.latest_flow_step(instance_id, &source_node).await?
+        } else {
+            None
+        };
+        let state_digest = custom_leaf_retry_state_digest(
+            historical.as_ref().and_then(FlowStepState::context),
+        )?;
+        let scope_digest = custom_leaf_retry_scope_digest(
+            source.manifest_digest(),
+            instance_id,
+            &source_node,
+        );
+        let key = crate::RetryKey::derive(
+            &scope_digest,
+            &step_name,
+            FaultPhase::Process,
+            &state_digest,
+            0,
+        );
+        let legacy_key = crate::RetryKey::derive(
+            source.manifest_digest(),
+            &step_name,
+            FaultPhase::Process,
+            &state_digest,
+            0,
+        );
+        keys.push(UpgradeRetryKeys {
+            node: source_node,
+            scope: crate::RetryKey::from_bytes(scope_digest),
+            key,
+            legacy_key,
+        });
+    }
+    Ok(keys)
+}
+
+async fn ensure_upgrade_retry_scopes_clear(
+    job: &FlowJob,
+    upgrade: &crate::DefinitionUpgradeExecution,
+    keys: &[UpgradeRetryKeys],
+) -> Result<(), FlowRuntimeError> {
+    let edge = upgrade.upgrade();
+    for source in keys {
         let blocked = |error| FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
-            node: source_node.clone(),
+            node: source.node.clone(),
             error,
         };
         // The application must bind the same authoritative fault store
         // across the edge. No store/removed policy cannot prove absence.
         let store = edge
             .node_mapping()
-            .get(&source_node)
+            .get(&source.node)
             .and_then(|target| job.custom_leaves.get(target))
             .and_then(|registration| registration.fault_runtime())
             .ok_or_else(|| blocked(crate::FaultStateError::Unavailable))?
             .state();
-        let scope = crate::RetryKey::from_bytes(custom_leaf_retry_scope_digest(
-            source.manifest_digest(),
-            instance_id,
-            &source_node,
-        ));
-        // A charged retry can survive a stop or failure without a retirement
-        // intent. Inspect the entire source owner, not the target checkpoint.
-        // Reconciliation must occur under the source owner.
+        // Inspect all source-owned reservations and the legacy key derived
+        // from source history. Legacy key presence never establishes ownership.
         if store
-            .has_custom_leaf_reservations(scope)
+            .has_custom_leaf_reservations(source.scope)
             .await
             .map_err(&blocked)?
+            || store
+                .custom_leaf_ordinal(source.scope, source.key, source.legacy_key)
+                .await
+                .map_err(&blocked)?
+                .is_some()
         {
             return Err(blocked(crate::FaultStateError::StaleReservation));
         }
