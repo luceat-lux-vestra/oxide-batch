@@ -539,3 +539,17 @@ or runtime handle enters the public signature. The new fault-store operations
 are fail-closed by default and require an explicitly scoped implementation.
 This additive preview API is subject to exact-candidate tests and review; it
 does not certify a durable adapter or promote support.
+
+The staged remediation additionally introduces
+`FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
+inspection with a fail-closed default. It neither changes reservation state
+nor publishes a new facade export. The non-exhaustive
+`FlowRuntimeError::SplitSiblingUnresolved` variant retains the secondary
+error without claiming durable UNKNOWN for an active nested child.
+`InMemoryJobRepository::inject_second_job_terminal_commit_failure` extends
+the deterministic process-local fault fixture, not a production repository
+capability. The existing facade-name counts are unchanged. Lifecycle
+transition return values are documented to match persisted readback
+precision; no repository port signature or schema changes are introduced
+by that correction. Exact-candidate executable and review evidence remains
+pending.
