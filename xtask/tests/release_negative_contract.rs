@@ -179,16 +179,7 @@ fn rejects_a_missing_development_version_guard() {
         ("publish-dev-version", ".github/workflows/release.yml"),
     ] {
         serial_fixture(name, |fixture| {
-            fixture.replace_once(
-                workflow,
-                r#"case "${package_version%%+*}" in
-            *-dev|*-dev.*)
-              echo "::error::development versions cannot be released: ${package_version}" >&2
-              exit 1
-              ;;
-          esac"#,
-                "",
-            );
+            fixture.replace_once(workflow, "*-dev|*-dev.*)", "*-not-dev)");
             rejected(
                 &fixture.run_release_check(),
                 &[workflow, "must reject development versions"],

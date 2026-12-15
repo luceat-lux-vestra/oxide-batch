@@ -142,57 +142,62 @@ pub fn check() -> Result<Vec<String>, String> {
              a pre-M6 tag and when its SBOM attestation already exists"
         ));
     }
-    if let Err(violation) = check_development_version_guard(
-        &draft_text,
-        "Verify tag and package",
-        RELEASE_DRAFT_WORKFLOW,
-    ) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_verify_tag_and_package_not_flattened(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_attestation_coverage_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_provenance_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_sbom_coverage_gating(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_provenance_source_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_evidence_generation_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_draft_release_upload_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_recovery_downloads_existing_assets(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_recovered_sbom_content_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_workflow_dispatch_originates_from_main(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_checkout(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_head_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_verification(&draft_text) {
-        violations.push(violation);
-    }
+    check_draft_recovery_contract(&draft_text, &mut violations);
     violations.extend(check_v0_6_0_evidence_manifest(&root)?);
 
     violations.extend(check_release_workflow(&root)?);
 
     Ok(violations)
+}
+
+/// Collect draft and historical recovery checks without changing their order.
+fn check_draft_recovery_contract(draft_text: &str, violations: &mut Vec<String>) {
+    if let Err(violation) = check_development_version_guard(
+        draft_text,
+        "Verify tag and package",
+        RELEASE_DRAFT_WORKFLOW,
+    ) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_verify_tag_and_package_not_flattened(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_attestation_coverage_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_provenance_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_sbom_coverage_gating(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_provenance_source_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_evidence_generation_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_draft_release_upload_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_recovery_downloads_existing_assets(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_recovered_sbom_content_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_workflow_dispatch_originates_from_main(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_checkout(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_head_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_verification(draft_text) {
+        violations.push(violation);
+    }
 }
 
 /// Checks the immutable-tag, bootstrap, and idempotent publication contract.
@@ -856,14 +861,18 @@ fn check_verify_tag_and_package_not_flattened(text: &str) -> Result<(), String> 
 /// after comparing the package version with the immutable tag.
 fn check_development_version_guard(text: &str, step: &str, workflow: &str) -> Result<(), String> {
     let block = extract_step_block(text, step)?;
-    let guard = r#"test "v${package_version}" = "${RELEASE_TAG}"
-          case "${package_version%%+*}" in
-            *-dev|*-dev.*)
-              echo "::error::development versions cannot be released: ${package_version}" >&2
-              exit 1
-              ;;
-          esac"#;
-    if !block.contains(guard) {
+    let lines: Vec<_> = block.lines().map(str::trim).collect();
+    let guarded = lines.windows(7).any(|window| {
+        window[0] == r#"test "v${package_version}" = "${RELEASE_TAG}""#
+            && window[1] == r#"case "${package_version%%+*}" in"#
+            && window[2] == "*-dev|*-dev.*)"
+            && window[3].starts_with("echo ")
+            && window[3].ends_with(" >&2")
+            && window[4] == "exit 1"
+            && window[5] == ";;"
+            && window[6] == "esac"
+    });
+    if !guarded {
         return Err(format!(
             "{workflow} {step:?} must reject development versions before release operations"
         ));
@@ -1662,6 +1671,29 @@ mod tests {
         let error = extract_sbom_attestation_crates(&one_sbom_attestation(None))
             .expect_err("missing action is rejected");
         assert!(error.contains("without an action reference"), "{error}");
+    }
+
+    #[test]
+    fn development_guard_does_not_depend_on_error_wording() {
+        let fixture = r#"- name: Verify tag and package
+          test "v${package_version}" = "${RELEASE_TAG}"
+          case "${package_version%%+*}" in
+            *-dev|*-dev.*)
+              echo "reserved for development" >&2
+              exit 1
+              ;;
+          esac"#;
+        check_development_version_guard(fixture, "Verify tag and package", RELEASE_DRAFT_WORKFLOW)
+            .expect("diagnostic wording is not part of the version gate");
+        let weakened = fixture.replace("exit 1", "exit 0");
+        assert!(
+            check_development_version_guard(
+                &weakened,
+                "Verify tag and package",
+                RELEASE_DRAFT_WORKFLOW,
+            )
+            .is_err()
+        );
     }
 
     #[test]
