@@ -3064,7 +3064,9 @@ impl TracingListener {
         let failed = self.fail_at == Some(boundary);
         Box::pin(async move {
             if failed {
-                Err(ListenerError::new())
+                Err(ListenerError::from_error(std::io::Error::other(
+                    secrets::SENTINEL_SECRET,
+                )))
             } else {
                 Ok(())
             }
