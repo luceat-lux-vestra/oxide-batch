@@ -2877,7 +2877,76 @@ where
     inspection
         .rollback()
         .await
-        .map_err(|error| RepositoryContractFailure::new(backend, CASE, error.to_string()))
+        .map_err(|error| RepositoryContractFailure::new(backend, CASE, error.to_string()))?;
+
+    // A transition proposal is also the evidence used to reconcile an
+    // ambiguous commit. Exercise a timestamp finer than the database
+    // adapters' persisted precision; compare the entire fresh record.
+    let map_error = |error: RepositoryError| {
+        RepositoryContractFailure::new(backend, CASE, error.to_string())
+    };
+    let started_at = job
+        .metadata()
+        .timestamps()
+        .created_at()
+        .max(step.metadata().timestamps().created_at())
+        + Duration::from_nanos(1_000_123_456);
+    let ended_at = started_at + Duration::from_nanos(1_000_654_321);
+    let mut transition = repository.begin().await.map_err(map_error)?;
+    let started_job = transition
+        .transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, started_at),
+        )
+        .await
+        .map_err(map_error)?;
+    let started_step = transition
+        .transition_step_execution(
+            step.id(),
+            step.version(),
+            LifecycleTransition::new(BatchStatus::Started, started_at),
+        )
+        .await
+        .map_err(map_error)?;
+    transition.commit().await.map_err(map_error)?;
+
+    let mut terminal = repository.begin().await.map_err(map_error)?;
+    ensure(
+        terminal.get_job_execution(job.id()).await.map_err(map_error)? == Some(started_job.clone())
+            && terminal.get_step_execution(step.id()).await.map_err(map_error)?
+                == Some(started_step.clone()),
+        backend,
+        CASE,
+        "started transition snapshot differs from persisted record",
+    )?;
+    let completed_step = terminal
+        .transition_step_execution(
+            step.id(),
+            started_step.version(),
+            LifecycleTransition::new(BatchStatus::Completed, ended_at),
+        )
+        .await
+        .map_err(map_error)?;
+    let completed_job = terminal
+        .transition_job_execution(
+            job.id(),
+            started_job.version(),
+            LifecycleTransition::new(BatchStatus::Completed, ended_at),
+        )
+        .await
+        .map_err(map_error)?;
+    terminal.commit().await.map_err(map_error)?;
+
+    let mut fresh = repository.begin().await.map_err(map_error)?;
+    ensure(
+        fresh.get_job_execution(job.id()).await.map_err(map_error)? == Some(completed_job)
+            && fresh.get_step_execution(step.id()).await.map_err(map_error)? == Some(completed_step),
+        backend,
+        CASE,
+        "terminal transition snapshot differs from persisted record",
+    )?;
+    fresh.rollback().await.map_err(map_error)
 }
 
 async fn completed_instance_rejects_another_execution<R, F, Fut>(
