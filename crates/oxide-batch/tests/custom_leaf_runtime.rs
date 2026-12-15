@@ -946,6 +946,10 @@ async fn custom_leaf_invalid_state_survives_listener_id_exhaustion() -> Result<(
         .await?;
     assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
     assert_eq!(
+        report.outcome(),
+        &FlowExecutionOutcome::Failed(FlowFailure::CustomLeafState { node: id.clone() })
+    );
+    assert_eq!(
         report.job_execution().metadata().status(),
         BatchStatus::Failed
     );
@@ -1040,6 +1044,12 @@ async fn unclassified_leaf_failure_survives_missing_listener_id() -> Result<(), 
             .launch(&job, &JobParameters::new(), &stop)
             .await?;
         assert_eq!(injected.calls.load(Ordering::SeqCst), 3);
+        let expected = match mode {
+            Mode::Error => FlowFailure::Tasklet(TaskletFailure::Error),
+            Mode::WrongState => FlowFailure::CustomLeafState { node: id.clone() },
+            _ => unreachable!("only known-failure modes are tested"),
+        };
+        assert_eq!(report.outcome(), &FlowExecutionOutcome::Failed(expected));
         assert_eq!(
             report.job_execution().metadata().status(),
             BatchStatus::Failed

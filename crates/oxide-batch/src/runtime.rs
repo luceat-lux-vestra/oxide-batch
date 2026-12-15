@@ -1156,7 +1156,9 @@ impl<'a> JobLauncher<'a> {
                 .await?;
             let mut listener_failures = vec![failure];
             let mut original_outcome = None;
-            let after_job_failures = self.run_after_job(&job.listeners, context, outcome).await?;
+            let after_job_failures = self
+                .run_after_job(&job.listeners, context, outcome, true)
+                .await?;
             if !after_job_failures.is_empty() {
                 original_outcome = Some(outcome);
                 listener_failures.extend(after_job_failures);
@@ -1236,7 +1238,12 @@ impl<'a> JobLauncher<'a> {
         let mut outcome = provisional_outcome;
         let mut original_outcome = None;
         let mut listener_failures = self
-            .run_after_step(&job.step.listeners, context, outcome)
+            .run_after_step(
+                &job.step.listeners,
+                context,
+                outcome,
+                tasklet_failure.is_some(),
+            )
             .await?;
         if let Some(failure) = listener_failures.first()
             && outcome != TaskletExecutionOutcome::Unknown
@@ -1266,7 +1273,7 @@ impl<'a> JobLauncher<'a> {
             .map_err(|error| error.step_persistence(durable_step.id(), outcome))?;
 
         let after_job_failures = self
-            .run_after_job(&job.listeners, context, outcome)
+            .run_after_job(&job.listeners, context, outcome, step_failure.is_some())
             .await
             .map_err(|error| {
                 error.job_finalization(started_job.id(), step_execution.id(), outcome)
@@ -1776,13 +1783,19 @@ impl<'a> JobLauncher<'a> {
         listeners: &[Arc<dyn JobExecutionListener>],
         context: ListenerContext<'_>,
         outcome: TaskletExecutionOutcome,
+        existing_failure: bool,
     ) -> Result<Vec<ListenerFailure>, LaunchError> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_job(listener.as_ref(), context, outcome).await {
                 match self.listener_failure(ListenerPhase::AfterJob, index, kind, context) {
                     Ok(failure) => failures.push(failure),
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                    // Keep authoritative uncertainty or an allocated failure.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || existing_failure
+                            || !failures.is_empty() =>
+                    {
                         self.emit_event(
                             LifecycleEventKind::JobAfterListenerFailed,
                             context.correlation(),
@@ -1801,13 +1814,19 @@ impl<'a> JobLauncher<'a> {
         listeners: &[Arc<dyn StepExecutionListener>],
         context: ListenerContext<'_>,
         outcome: TaskletExecutionOutcome,
+        existing_failure: bool,
     ) -> Result<Vec<ListenerFailure>, LaunchError> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 match self.listener_failure(ListenerPhase::AfterStep, index, kind, context) {
                     Ok(failure) => failures.push(failure),
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                    // Keep authoritative uncertainty or an allocated failure.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || existing_failure
+                            || !failures.is_empty() =>
+                    {
                         self.emit_event(
                             LifecycleEventKind::StepAfterListenerFailed,
                             context.correlation(),

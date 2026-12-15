@@ -714,3 +714,157 @@ async fn unknown_survives_standalone_listener_id_exhaustion() -> Result<(), Box<
     ));
     Ok(())
 }
+
+struct OneFailureId<'a> {
+    delegate: &'a dyn oxide_batch::IdGenerator,
+    attempts: AtomicUsize,
+}
+
+impl oxide_batch::IdGenerator for OneFailureId<'_> {
+    fn next_job_instance_id(
+        &self,
+    ) -> Result<oxide_batch::JobInstanceId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_instance_id()
+    }
+
+    fn next_job_execution_id(
+        &self,
+    ) -> Result<oxide_batch::JobExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_execution_id()
+    }
+
+    fn next_step_execution_id(
+        &self,
+    ) -> Result<oxide_batch::StepExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_step_execution_id()
+    }
+
+    fn next_failure_id(&self) -> Result<oxide_batch::FailureId, oxide_batch::IdGenerationError> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.delegate.next_failure_id()
+        } else {
+            Err(oxide_batch::IdGenerationError::Exhausted {
+                kind: oxide_batch::IdentifierKind::Failure,
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::JobRepository as _;
+
+    // Prior tasklet, before-step, after-step or after-job failure evidence.
+    for (tasklet_fails, before_fails, step_after, job_after) in [
+        (true, false, 1, 1),
+        (false, true, 0, 1),
+        (false, false, 2, 1),
+        (false, false, 0, 2),
+    ] {
+        let fixture = Fixture::new()?;
+        let sink = CapturingSink::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let injected = OneFailureId {
+            delegate: &fixture.ids,
+            attempts: AtomicUsize::new(0),
+        };
+        let mut step_listeners = Vec::new();
+        if before_fails {
+            step_listeners.push(step_listener(
+                "before",
+                &calls,
+                Behavior::Error,
+                Behavior::Pass,
+            ));
+        }
+        for name in ["a", "b"].into_iter().take(step_after) {
+            step_listeners.push(step_listener(
+                name,
+                &calls,
+                Behavior::Pass,
+                Behavior::Error,
+            ));
+        }
+        let job_listeners = ["a", "b"]
+            .into_iter()
+            .take(job_after)
+            .map(|name| job_listener(name, &calls, Behavior::Pass, Behavior::Error));
+        let definition = job(
+            tasklet(&calls, &count, tasklet_fails),
+            step_listeners,
+            job_listeners,
+        )?;
+        let (_, stop) = StopSource::new();
+        let report = JobLauncher::new(&fixture.repository, &fixture.clock, &injected)
+            .with_event_sink(&sink)
+            .launch(&definition, &parameters("2026-07-29")?, &stop)
+            .await?;
+        let expected = if tasklet_fails {
+            TaskletFailure::Error
+        } else {
+            TaskletFailure::ListenerError
+        };
+        assert_eq!(report.outcome(), TaskletExecutionOutcome::Failed(expected));
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
+        let expected_step = if step_after == 0 && !before_fails {
+            BatchStatus::Completed
+        } else {
+            BatchStatus::Failed
+        };
+        assert_eq!(report.step_execution().metadata().status(), expected_step);
+        assert_eq!(count.load(Ordering::SeqCst), usize::from(!before_fails));
+        assert_eq!(
+            injected.attempts.load(Ordering::SeqCst),
+            usize::from(tasklet_fails || before_fails) + step_after + job_after
+        );
+        assert_eq!(
+            report.listener_failures().len(),
+            usize::from(!tasklet_fails)
+        );
+        let primary = report.job_execution().metadata().failure();
+        assert!(primary.is_some());
+        if expected_step == BatchStatus::Failed {
+            assert_eq!(report.step_execution().metadata().failure(), primary);
+        }
+        let events = sink.snapshot();
+        let missing = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind(),
+                    LifecycleEventKind::StepAfterListenerFailed
+                        | LifecycleEventKind::JobAfterListenerFailed
+                ) && event.failure().is_none()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            missing.len(),
+            injected.attempts.load(Ordering::SeqCst) - 1
+        );
+        for event in missing {
+            assert_eq!(
+                event.correlation().job_execution_id(),
+                report.job_execution().id()
+            );
+            assert_eq!(
+                event.correlation().step_execution_id(),
+                report.step_execution().id()
+            );
+        }
+        let mut unit = fixture.repository.begin().await?;
+        assert_eq!(
+            unit.get_job_execution(report.job_execution().id()).await?,
+            Some(report.job_execution().clone())
+        );
+        assert_eq!(
+            unit.get_step_execution(report.step_execution().id()).await?,
+            Some(report.step_execution().clone())
+        );
+        unit.rollback().await?;
+    }
+    Ok(())
+}
