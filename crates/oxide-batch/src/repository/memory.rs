@@ -53,6 +53,8 @@ pub struct InMemoryJobRepository {
     fail_next_partition_aggregate_commit: Arc<AtomicBool>,
     fail_next_partition_publication: Arc<AtomicBool>,
     reject_next_flow_step_start: Arc<AtomicBool>,
+    fail_next_job_terminal_commit: Arc<AtomicBool>,
+    lose_next_job_terminal_ack: Arc<AtomicBool>,
     fail_next_step_terminal_commit: Arc<AtomicBool>,
     lose_next_step_terminal_ack: Arc<AtomicBool>,
     fail_next_repeat_commit: Arc<AtomicBool>,
@@ -70,6 +72,8 @@ impl InMemoryJobRepository {
             fail_next_partition_aggregate_commit: Arc::new(AtomicBool::new(false)),
             fail_next_partition_publication: Arc::new(AtomicBool::new(false)),
             reject_next_flow_step_start: Arc::new(AtomicBool::new(false)),
+            fail_next_job_terminal_commit: Arc::new(AtomicBool::new(false)),
+            lose_next_job_terminal_ack: Arc::new(AtomicBool::new(false)),
             fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
             lose_next_step_terminal_ack: Arc::new(AtomicBool::new(false)),
             fail_next_repeat_commit: Arc::new(AtomicBool::new(false)),
@@ -98,6 +102,18 @@ impl InMemoryJobRepository {
     /// from the independent historical start-count enforcement.
     pub fn inject_next_flow_step_start_limit(&self) {
         self.reject_next_flow_step_start
+            .store(true, Ordering::Release);
+    }
+
+    /// Rejects the next terminal job commit before publishing its snapshot.
+    pub fn inject_next_job_terminal_commit_failure(&self) {
+        self.fail_next_job_terminal_commit
+            .store(true, Ordering::Release);
+    }
+
+    /// Publishes the next terminal job but loses its commit acknowledgment.
+    pub fn inject_next_job_terminal_commit_unknown(&self) {
+        self.lose_next_job_terminal_ack
             .store(true, Ordering::Release);
     }
 
@@ -189,6 +205,7 @@ impl JobRepository for InMemoryJobRepository {
                 upgrade_override: None,
                 created_partition_plans: BTreeSet::new(),
                 aggregated_partition_parent: false,
+                terminal_job: false,
                 terminal_step: TerminalStepWrite::Absent,
                 committed_repeat_iteration: false,
                 created_fork_lineage: false,
@@ -607,6 +624,7 @@ struct InMemoryUnitOfWork<'repository> {
     upgrade_override: Option<DefinitionUpgradeExecution>,
     created_partition_plans: BTreeSet<StepExecutionId>,
     aggregated_partition_parent: bool,
+    terminal_job: bool,
     terminal_step: TerminalStepWrite,
     committed_repeat_iteration: bool,
     created_fork_lineage: bool,
@@ -2469,6 +2487,16 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .get_mut(&id)
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            if matches!(
+                transition.target(),
+                BatchStatus::Completed
+                    | BatchStatus::Failed
+                    | BatchStatus::Stopped
+                    | BatchStatus::Unknown
+                    | BatchStatus::Abandoned
+            ) {
+                self.terminal_job = true;
+            }
             self.staged
                 .execution_updated_at
                 .insert(id, transition.transitioned_at());
@@ -4176,6 +4204,14 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             {
                 return Err(RepositoryError::Unavailable);
             }
+            if self.terminal_job
+                && self
+                    .repository
+                    .fail_next_job_terminal_commit
+                    .swap(false, Ordering::AcqRel)
+            {
+                return Err(RepositoryError::Unavailable);
+            }
             let mut staged = self.staged;
             staged.revision = current
                 .revision
@@ -4202,7 +4238,13 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .lose_next_step_terminal_ack
                     .swap(false, Ordering::AcqRel);
-            if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown {
+            let job_unknown = self.terminal_job
+                && self
+                    .repository
+                    .lose_next_job_terminal_ack
+                    .swap(false, Ordering::AcqRel);
+            if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown || job_unknown {
+
                 return Err(RepositoryError::CommitOutcomeUnknown);
             }
             Ok(())

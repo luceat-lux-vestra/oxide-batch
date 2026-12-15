@@ -742,6 +742,22 @@ impl LaunchReport {
 pub enum LaunchError {
     /// Metadata creation, transition, or commit failed.
     Repository(RepositoryError),
+    /// The step reported UNKNOWN but its terminal persistence is unconfirmed.
+    UnknownStepPersistence {
+        /// Step whose handler reported an uncertain outcome.
+        step_execution_id: StepExecutionId,
+        /// Error preventing terminal confirmation.
+        cause: Box<LaunchError>,
+    },
+    /// The step is durably UNKNOWN but job finalization is unconfirmed.
+    UnknownJobFinalization {
+        /// Job whose terminal persistence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Durably UNKNOWN step.
+        step_execution_id: StepExecutionId,
+        /// Error preventing terminal confirmation.
+        cause: Box<LaunchError>,
+    },
     /// The compiled plan could not route a produced exit outcome.
     Flow(FlowSelectionError),
     /// The launcher was given a plan it cannot execute.
@@ -762,6 +778,21 @@ impl fmt::Display for LaunchError {
             Self::Repository(error) => {
                 write!(formatter, "job repository operation failed: {error}")
             }
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } => write!(
+                formatter,
+                "step {step_execution_id} reported UNKNOWN but terminal persistence was not confirmed: {cause}"
+            ),
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause,
+            } => write!(
+                formatter,
+                "job {job_execution_id} finalization was not confirmed after durable UNKNOWN step {step_execution_id}: {cause}"
+            ),
             Self::Flow(error) => write!(formatter, "compiled plan could not route: {error}"),
             Self::UnsupportedPlan => {
                 formatter.write_str("this launcher executes one-step compatibility plans only")
@@ -778,8 +809,44 @@ impl Error for LaunchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Repository(error) => Some(error),
+            Self::UnknownStepPersistence { cause, .. }
+            | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
             Self::Flow(error) => Some(error),
             Self::UnsupportedPlan | Self::InvalidStopPollInterval | Self::ShuttingDown => None,
+        }
+    }
+}
+
+impl LaunchError {
+    fn step_persistence(
+        self,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn job_finalization(
+        self,
+        job_execution_id: JobExecutionId,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause: Box::new(self),
+            }
+        } else {
+            self
         }
     }
 }
@@ -1166,7 +1233,10 @@ impl<'a> JobLauncher<'a> {
             .first()
             .map(|failure| failure.summary())
             .or(tasklet_failure);
-        let durable_step = self.reload_step(started_step.id()).await?;
+        let durable_step = self
+            .reload_step(started_step.id())
+            .await
+            .map_err(|error| error.step_persistence(started_step.id(), outcome))?;
         let step_execution = self
             .finish_step(
                 &durable_step,
@@ -1176,9 +1246,13 @@ impl<'a> JobLauncher<'a> {
                 terminal_rollback.load(Ordering::Acquire),
                 &graph.correlation,
             )
-            .await?;
+            .await
+            .map_err(|error| error.step_persistence(durable_step.id(), outcome))?;
 
-        let after_job_failures = self.run_after_job(&job.listeners, context, outcome).await?;
+        let after_job_failures = self
+            .run_after_job(&job.listeners, context, outcome)
+            .await
+            .map_err(|error| error.job_finalization(started_job.id(), step_execution.id(), outcome))?;
         if !after_job_failures.is_empty() {
             if original_outcome.is_none() && outcome != TaskletExecutionOutcome::Unknown {
                 original_outcome = Some(outcome);
@@ -1203,7 +1277,8 @@ impl<'a> JobLauncher<'a> {
                 job_failure,
                 &graph.correlation,
             )
-            .await?;
+            .await
+            .map_err(|error| error.job_finalization(started_job.id(), step_execution.id(), outcome))?;
 
         Ok(LaunchReport {
             instance: graph.instance,
@@ -1511,7 +1586,18 @@ impl<'a> JobLauncher<'a> {
         let job = unit
             .transition_job_execution(job.id(), job.version(), transition)
             .await?;
-        unit.commit().await?;
+        match unit.commit().await {
+            Ok(()) => {}
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                let mut inspection = self.repository.begin().await?;
+                let durable = inspection.get_job_execution(job.id()).await?;
+                inspection.rollback().await?;
+                if durable.as_ref() != Some(&job) {
+                    return Err(RepositoryError::CommitOutcomeUnknown.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.emit_event(job_event_kind(status), correlation, failure);
         Ok(job)
     }
@@ -1539,7 +1625,15 @@ impl<'a> JobLauncher<'a> {
         let step = unit
             .transition_step_execution(step.id(), step.version(), transition)
             .await?;
-        unit.commit().await?;
+        match unit.commit().await {
+            Ok(()) => {}
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                if self.reload_step(step.id()).await? != step {
+                    return Err(RepositoryError::CommitOutcomeUnknown.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.emit_final_event(outcome, correlation, failure);
         Ok(step)
     }

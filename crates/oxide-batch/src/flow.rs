@@ -1564,6 +1564,35 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
+    /// A step reported UNKNOWN, but its terminal persistence was not confirmed.
+    ///
+    /// The execution must not be replayed or treated as durably terminal.
+    UnknownStepPersistence {
+        /// Execution whose handler reported uncertainty.
+        step_execution_id: StepExecutionId,
+        /// Error preventing confirmation of the terminal record.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// A durable UNKNOWN child was observed, but parent finalization failed.
+    UnknownPartitionFinalization {
+        /// Parent step whose terminal persistence was not confirmed.
+        step_execution_id: StepExecutionId,
+        /// Original worker error, when present.
+        prior: Option<Box<FlowRuntimeError>>,
+        /// Error preventing parent finalization.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// A durable UNKNOWN was observed, but job finalization was not confirmed.
+    UnknownJobFinalization {
+        /// Job whose terminal persistence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Original parallel or nested execution error, when present.
+        prior: Option<Box<FlowRuntimeError>>,
+        /// Original value-redacted flow diagnostic, when available.
+        diagnostic: Option<Box<FlowFailure>>,
+        /// Error preventing job finalization.
+        cause: Box<FlowRuntimeError>,
+    },
     /// A split observed a durable UNKNOWN branch and a sibling error.
     ///
     /// The job must be finalized as UNKNOWN rather than reporting a
@@ -1651,6 +1680,36 @@ impl fmt::Display for FlowRuntimeError {
             }
             Self::Repository(error) => {
                 write!(formatter, "flow repository operation failed: {error}")
+            }
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } => write!(
+                formatter,
+                "step {step_execution_id} reported UNKNOWN but terminal persistence was not confirmed: {cause}"
+            ),
+            Self::UnknownPartitionFinalization {
+                step_execution_id,
+                prior,
+                cause,
+            } => {
+                write!(formatter, "partition parent {step_execution_id} finalization was not confirmed after durable UNKNOWN: {cause}")?;
+                if let Some(prior) = prior {
+                    write!(formatter, "; original error: {prior}")?;
+                }
+                Ok(())
+            }
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                prior,
+                cause,
+                ..
+            } => {
+                write!(formatter, "job {job_execution_id} has confirmed UNKNOWN work but finalization was not confirmed: {cause}")?;
+                if let Some(prior) = prior {
+                    write!(formatter, "; original error: {prior}")?;
+                }
+                Ok(())
             }
             Self::SplitSiblingUnknown { sibling } => {
                 write!(
@@ -1742,6 +1801,9 @@ impl Error for FlowRuntimeError {
             Self::Job(error) => Some(error),
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
+            Self::UnknownStepPersistence { cause, .. }
+            | Self::UnknownPartitionFinalization { cause, .. }
+            | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
             Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
             Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::DecisionSequenceExhausted
@@ -1760,11 +1822,38 @@ impl Error for FlowRuntimeError {
 }
 
 impl FlowRuntimeError {
+    fn step_persistence(
+        self,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn uncertainty_priority(&self) -> u8 {
+        if self.carries_confirmed_unknown() {
+            2
+        } else if matches!(self, Self::UnknownStepPersistence { .. }) {
+            1
+        } else {
+            0
+        }
+    }
+
     fn carries_confirmed_unknown(&self) -> bool {
         matches!(
             self,
             Self::SplitSiblingUnknown { .. }
                 | Self::ParallelChildUnknown { .. }
+                | Self::UnknownPartitionFinalization { .. }
+                | Self::UnknownJobFinalization { .. }
                 | Self::UnresolvedPartitionOutcome { .. }
                 | Self::Repository(RepositoryError::NestedJobChildUnresolved {
                     status: BatchStatus::Unknown,
@@ -2119,9 +2208,15 @@ impl<'a> FlowLauncher<'a> {
         let mut run = match run_result {
             Ok(run) => run,
             Err(error) if error.carries_confirmed_unknown() => {
-                self.finish_job(&execution, BatchStatus::Unknown, None)
-                    .await?;
-                return Err(error);
+                return match self.finish_job(&execution, BatchStatus::Unknown, None).await {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id: execution.id(),
+                        prior: Some(Box::new(error)),
+                        diagnostic: None,
+                        cause: Box::new(cause),
+                    }),
+                };
             }
             Err(
                 error @ FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
@@ -2131,9 +2226,15 @@ impl<'a> FlowLauncher<'a> {
                 // The restart attempt is already STARTED when a prior child
                 // is found unresolved. Preserve the durable ambiguity on the
                 // parent instead of leaving a misleading active execution.
-                self.finish_job(&execution, BatchStatus::Unknown, None)
-                    .await?;
-                return Err(error);
+                return match self.finish_job(&execution, BatchStatus::Unknown, None).await {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id: execution.id(),
+                        prior: Some(Box::new(error)),
+                        diagnostic: None,
+                        cause: Box::new(cause),
+                    }),
+                };
             }
             Err(error) if is_scope_assembly_failure(&error) => {
                 let summary =
@@ -2177,7 +2278,18 @@ impl<'a> FlowLauncher<'a> {
             Some(ScopeFailure::Allocated(summary)) => Some(summary),
             None => None,
         };
-        let final_job = self.finish_job(&execution, run.status, failure).await?;
+        let final_job = match self.finish_job(&execution, run.status, failure).await {
+            Ok(finished) => finished,
+            Err(cause) if run.status == BatchStatus::Unknown => {
+                return Err(FlowRuntimeError::UnknownJobFinalization {
+                    job_execution_id: execution.id(),
+                    prior: None,
+                    diagnostic: run.flow_failure.map(Box::new),
+                    cause: Box::new(cause),
+                });
+            }
+            Err(cause) => return Err(cause),
+        };
         Ok(FlowLaunchReport {
             instance,
             job_execution: final_job,
@@ -3457,8 +3569,7 @@ impl<'a> FlowLauncher<'a> {
                         Err(error) => {
                             split_stop_source.request_stop();
                             if first_error.as_ref().is_none_or(|prior| {
-                                !prior.carries_confirmed_unknown()
-                                    && error.carries_confirmed_unknown()
+                                error.uncertainty_priority() > prior.uncertainty_priority()
                             }) {
                                 first_error = Some(error);
                             }
@@ -3897,8 +4008,7 @@ impl<'a> FlowLauncher<'a> {
                         Err(error) => {
                             partition_stop_source.request_stop();
                             if first_error.as_ref().is_none_or(|prior: &FlowRuntimeError| {
-                                !prior.carries_confirmed_unknown()
-                                    && error.carries_confirmed_unknown()
+                                error.uncertainty_priority() > prior.uncertainty_priority()
                             }) {
                                 first_error = Some(error);
                             }
@@ -3919,7 +4029,7 @@ impl<'a> FlowLauncher<'a> {
                 .is_some_and(FlowRuntimeError::carries_confirmed_unknown);
 
         if confirmed_unknown {
-            self.finish_unknown_partition_parent(
+            if let Err(cause) = self.finish_unknown_partition_parent(
                 job,
                 compiled.id(),
                 instance_id,
@@ -3927,7 +4037,15 @@ impl<'a> FlowLauncher<'a> {
                 attempt,
                 &parent,
             )
-            .await?;
+            .await
+            {
+                // A durable child was observed independently of the parent write.
+                return Err(FlowRuntimeError::UnknownPartitionFinalization {
+                    step_execution_id: parent.id(),
+                    prior: first_error.map(Box::new),
+                    cause: Box::new(cause),
+                });
+            }
 
             if let Some(cause) = first_error {
                 if cause.carries_confirmed_unknown() {
@@ -4774,8 +4892,20 @@ impl<'a> FlowLauncher<'a> {
         let finished = unit
             .transition_job_execution(enriched.id(), enriched.version(), transition)
             .await?;
-        unit.commit().await?;
-        Ok(finished)
+        match unit.commit().await {
+            Ok(()) => Ok(finished),
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                let mut inspection = self.repository.begin().await?;
+                let durable = inspection.get_job_execution(finished.id()).await?;
+                inspection.rollback().await?;
+                if durable.as_ref() == Some(&finished) {
+                    Ok(finished)
+                } else {
+                    Err(RepositoryError::CommitOutcomeUnknown.into())
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn create_step(
@@ -5288,7 +5418,7 @@ impl<'a> FlowLauncher<'a> {
                     if let Some(scope) = step_scope.as_mut() {
                         let _ = scope.close().await;
                     }
-                    return Err(error);
+                    return Err(error.step_persistence(durable.id(), outcome));
                 }
             };
         }
@@ -5395,7 +5525,8 @@ impl<'a> FlowLauncher<'a> {
                 failure,
                 terminal_rollback.load(Ordering::Acquire),
             )
-            .await?;
+            .await
+            .map_err(|error| error.step_persistence(durable.id(), outcome))?;
         self.emit_flow_event(&FlowEvent::new(
             FlowEventKind::StepResultCommitted,
             correlation.job_name().clone(),
@@ -5757,7 +5888,10 @@ impl<'a> FlowLauncher<'a> {
             .map(|failure| failure.summary())
             .or(tasklet_summary)
             .or(cleanup_summary);
-        let durable = self.reload_step(started.id()).await?;
+        let durable = self
+            .reload_step(started.id())
+            .await
+            .map_err(|error| error.step_persistence(started.id(), outcome))?;
         let execution = self
             .finish_step(
                 &durable,
@@ -5766,7 +5900,8 @@ impl<'a> FlowLauncher<'a> {
                 failure,
                 terminal_rollback.load(Ordering::Acquire),
             )
-            .await?;
+            .await
+            .map_err(|error| error.step_persistence(durable.id(), outcome))?;
         self.emit_flow_event(&FlowEvent::new(
             FlowEventKind::StepResultCommitted,
             correlation.job_name().clone(),

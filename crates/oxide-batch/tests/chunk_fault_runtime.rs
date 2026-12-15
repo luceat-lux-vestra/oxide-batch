@@ -46,7 +46,8 @@ use oxide_batch::{
     FaultStateStore, FlowExecutionOutcome, FlowGraph, FlowJob, FlowLauncher, FlowNode, FlowTarget,
     InMemoryFaultState, InMemoryJobRepository, InheritedStepProgress, ItemListenerContext,
     ItemListenerSet, ItemProcessor, ItemReader, ItemWriter, JobExecutionId, JobInstanceId,
-    JobLauncher, JobName, JobParameters, LifecycleEvent, LifecycleEventKind, LifecycleEventSink,
+    JobLauncher, JobName, JobParameters, JobRepository, LifecycleEvent, LifecycleEventKind,
+    LifecycleEventSink,
     ListenerError, NodeId, ProcessContext, ProcessListener, ProcessOutcome, ProcessorError,
     ReadContext, ReadListener, ReadOutcome, ReaderError, RepeatCallbackError, RepeatContext,
     RepeatDefinition, RepeatId, RepeatInterceptor, RepeatInterceptorDefinition,
@@ -2237,14 +2238,29 @@ impl UnknownDiagnosticSink {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnknownPersistenceFault {
+    None,
+    StepReject,
+    StepAck,
+    JobReject,
+    JobAck,
+}
+
 #[tokio::test]
 async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
-    for (repeat, step_listener, diagnostic_ids_available) in [
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
-        (false, true, false),
-        (true, true, false),
+    use oxide_batch::{BatchStatus, FlowRuntimeError, RepositoryError};
+
+    for (repeat, step_listener, diagnostic_ids_available, persistence_fault) in [
+        (false, true, true, UnknownPersistenceFault::None),
+        (true, false, true, UnknownPersistenceFault::None),
+        (true, true, true, UnknownPersistenceFault::None),
+        (false, true, false, UnknownPersistenceFault::None),
+        (true, true, false, UnknownPersistenceFault::None),
+        (false, true, true, UnknownPersistenceFault::StepReject),
+        (false, true, true, UnknownPersistenceFault::StepAck),
+        (true, true, true, UnknownPersistenceFault::JobReject),
+        (true, true, true, UnknownPersistenceFault::JobAck),
     ] {
         let trace = Trace::default();
         let (writer, _batches) = Writer::new(trace.clone());
@@ -2296,7 +2312,7 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         if repeat {
             job = job
                 .with_repeat_registration(
-                    node,
+                    node.clone(),
                     unknown_repeat_registration(trace.clone(), Arc::clone(&policy_calls)),
                 )
                 .expect("repeat registration matches the plan");
@@ -2314,10 +2330,62 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         let launcher = FlowLauncher::new(&repository, &clock, launch_ids).with_event_sink(&events);
         let (_source, stop) = StopSource::new();
         let parameters = JobParameters::new();
-        let report = launcher
-            .launch(&job, &parameters, &stop)
-            .await
-            .expect("unknown flow produces a report");
+        match persistence_fault {
+            UnknownPersistenceFault::None => {}
+            UnknownPersistenceFault::StepReject => repository.inject_next_step_terminal_commit_failure(),
+            UnknownPersistenceFault::StepAck => repository.inject_next_step_terminal_commit_unknown(),
+            UnknownPersistenceFault::JobReject => repository.inject_next_job_terminal_commit_failure(),
+            UnknownPersistenceFault::JobAck => repository.inject_next_job_terminal_commit_unknown(),
+        }
+        let result = launcher.launch(&job, &parameters, &stop).await;
+        if matches!(persistence_fault, UnknownPersistenceFault::StepReject | UnknownPersistenceFault::JobReject) {
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let job_execution_id = match (persistence_fault, result) {
+                (UnknownPersistenceFault::StepReject, Err(FlowRuntimeError::UnknownStepPersistence {
+                    step_execution_id, cause,
+                })) => {
+                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+                    let step = inspection.get_step_execution(step_execution_id).await
+                        .expect("read step").expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Started);
+                    step.job_execution_id()
+                }
+                (UnknownPersistenceFault::JobReject, Err(FlowRuntimeError::UnknownJobFinalization {
+                    job_execution_id, prior, diagnostic, cause,
+                })) => {
+                    assert!(prior.is_none());
+                    assert!(matches!(diagnostic.as_deref(), Some(oxide_batch::FlowFailure::Repeat { .. })));
+                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+                    let step = inspection.flow_step_execution(job_execution_id, &node).await
+                        .expect("read step").expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    job_execution_id
+                }
+                _ => panic!("terminal rejection must preserve the original uncertainty"),
+            };
+            let durable_job = inspection.get_job_execution(job_execution_id).await
+                .expect("read job").expect("job exists");
+            assert_eq!(durable_job.metadata().status(), BatchStatus::Started);
+            inspection.rollback().await.expect("close inspection");
+            assert!(matches!(
+                launcher.launch(&job, &parameters, &stop).await,
+                Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive { .. }))
+            ));
+            assert_eq!(trace.count("writer"), 1);
+            assert_eq!(trace.count("rollback"), 0);
+            continue;
+        }
+        let report = result.expect("unknown flow produces a report");
+        let mut inspection = repository.begin().await.expect("fresh inspection");
+        let durable_job = inspection.get_job_execution(report.job_execution().id()).await
+            .expect("read job").expect("job exists");
+        let durable_step = inspection.flow_step_execution(durable_job.id(), &node).await
+            .expect("read step").expect("step exists");
+        assert_eq!(durable_job.metadata().status(), BatchStatus::Unknown);
+        assert_eq!(durable_step.metadata().status(), BatchStatus::Unknown);
+        assert_eq!(&durable_job, report.job_execution());
+        assert_eq!(&durable_step, &report.step_executions()[0]);
+        inspection.rollback().await.expect("close inspection");
         assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
         assert_eq!(
             report.job_execution().metadata().status(),
