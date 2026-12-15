@@ -154,7 +154,9 @@ pub fn check() -> Result<Vec<String>, String> {
 fn check_draft_recovery_contract(draft_text: &str, violations: &mut Vec<String>) {
     if let Err(violation) = check_development_version_guard(
         draft_text,
+        "prepare",
         "Verify tag and package",
+        "package",
         RELEASE_DRAFT_WORKFLOW,
     ) {
         violations.push(violation);
@@ -230,7 +232,9 @@ fn check_release_workflow_text(release_text: &str) -> Result<Vec<String>, String
     }
     if let Err(violation) = check_development_version_guard(
         release_text,
+        "verify",
         "Verify release tag and select publication mode",
+        "release",
         RELEASE_WORKFLOW,
     ) {
         violations.push(violation);
@@ -857,22 +861,41 @@ fn check_verify_tag_and_package_not_flattened(text: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// The version gate must reject the reserved development suffix immediately
-/// after comparing the package version with the immutable tag.
-fn check_development_version_guard(text: &str, step: &str, workflow: &str) -> Result<(), String> {
-    let block = extract_step_block(text, step)?;
-    let lines: Vec<_> = block.lines().map(str::trim).collect();
-    let guarded = lines.windows(7).any(|window| {
-        window[0] == r#"test "v${package_version}" = "${RELEASE_TAG}""#
-            && window[1] == r#"case "${package_version%%+*}" in"#
-            && window[2] == "*-dev|*-dev.*)"
-            && window[3].starts_with("echo ")
-            && window[3].ends_with(" >&2")
-            && window[4] == "exit 1"
-            && window[5] == ";;"
-            && window[6] == "esac"
+/// First executable commands in each version-verification step. Checking the
+/// tag is equivalent to checking the package version once their equality is
+/// verified by the remaining immutable-tag and metadata checks.
+const DEVELOPMENT_GUARD_PREFIX: &str = r#"          set -euo pipefail
+          case "${RELEASE_TAG%%+*}" in
+            *-dev|*-dev.*) exit 1 ;;
+          esac
+"#;
+
+/// Require the guard at the start of the actual run block in the expected job,
+/// not a later diagnostic, heredoc or conditional branch. No shell command
+/// precedes the rejecting case except enabling strict shell options.
+fn check_development_version_guard(
+    text: &str,
+    job: &str,
+    step: &str,
+    id: &str,
+    workflow: &str,
+) -> Result<(), String> {
+    let job_block = extract_job_block(text, job, workflow)?;
+    let marker = format!("\n      - name: {step}\n");
+    let header = format!("        id: {id}\n        run: |\n");
+    let valid = job_block.split_once(&marker).is_some_and(|(_, after)| {
+        let body = after.split("\n      - name:").next().unwrap_or_default();
+        body.strip_prefix(&header)
+            .and_then(|script| script.strip_prefix(DEVELOPMENT_GUARD_PREFIX))
+            .is_some_and(|rest| {
+                rest.lines().all(|line| {
+                    line.trim().is_empty()
+                        || line.starts_with("          ")
+                        || line.starts_with("      #")
+                })
+            })
     });
-    if !guarded {
+    if !valid {
         return Err(format!(
             "{workflow} {step:?} must reject development versions before release operations"
         ));
@@ -1674,26 +1697,55 @@ mod tests {
     }
 
     #[test]
-    fn development_guard_does_not_depend_on_error_wording() {
-        let fixture = r#"- name: Verify tag and package
-          test "v${package_version}" = "${RELEASE_TAG}"
-          case "${package_version%%+*}" in
-            *-dev|*-dev.*)
-              echo "reserved for development" >&2
-              exit 1
-              ;;
-          esac"#;
-        check_development_version_guard(fixture, "Verify tag and package", RELEASE_DRAFT_WORKFLOW)
-            .expect("diagnostic wording is not part of the version gate");
-        let weakened = fixture.replace("exit 1", "exit 0");
-        assert!(
+    fn development_guard_must_be_the_first_executable_commands() {
+        let step = "Verify tag and package";
+        let fixture = format!(
+            "jobs:\n  prepare:\n    steps:\n      - name: {step}\n        id: package\n        run: |\n{DEVELOPMENT_GUARD_PREFIX}          echo ready\n"
+        );
+        let check = |text: &str| {
             check_development_version_guard(
-                &weakened,
-                "Verify tag and package",
+                text,
+                "prepare",
+                step,
+                "package",
                 RELEASE_DRAFT_WORKFLOW,
             )
-            .is_err()
-        );
+        };
+        check(&fixture).expect("executable guard accepted");
+        for broken in [
+            fixture.replace("exit 1", "exit 0"),
+            fixture.replace("exit 1", "echo ignored >&2 && exit 0 >&2; exit 1"),
+            fixture.replace("        run: |\n", "        run: |\n          cat <<'EOF'\n")
+                + "          EOF\n",
+            fixture.replace("        run: |\n", "        env:\n          MESSAGE: |\n"),
+            fixture.replace("        id: package\n", "        if: false\n        id: package\n"),
+            fixture.clone() + "        continue-on-error: true\n",
+        ] {
+            assert!(check(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_guard_shell_rejects_only_reserved_versions() {
+        for (tag, accepted) in [
+            ("v0.8.0-dev", false),
+            ("v0.8.0-dev.1", false),
+            ("v0.8.0-dev+build", false),
+            ("v0.8.0-dev.2+build", false),
+            ("v0.8.0", true),
+            ("v0.8.0-rc.1", true),
+            ("v0.7.0", true),
+            ("v0.6.0", true),
+            ("v0.5.0", true),
+        ] {
+            let status = Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", DEVELOPMENT_GUARD_PREFIX])
+                .env("RELEASE_TAG", tag)
+                .status()
+                .expect("bash runs the isolated guard");
+            assert_eq!(status.success(), accepted, "{tag}");
+        }
     }
 
     #[test]
