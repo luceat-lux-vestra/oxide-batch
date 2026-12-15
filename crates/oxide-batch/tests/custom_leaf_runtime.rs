@@ -910,7 +910,21 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
             oxide_batch::ParameterRole::Identifying,
         ),
     )?;
-    let second = launcher.launch(&job, &second_params, &stop).await?;
+    let second = if exhausted {
+        // One ID for the job admission boundary and one for the handler fault.
+        // Capacity rejection must not allocate a second handler diagnostic.
+        let limited = LimitedFailureIds {
+            delegate: ids.as_ref(),
+            remaining: AtomicUsize::new(2),
+        };
+        let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+            .launch(&job, &second_params, &stop)
+            .await?;
+        assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+        report
+    } else {
+        launcher.launch(&job, &second_params, &stop).await?
+    };
     assert_ne!(first.instance().id(), second.instance().id());
     let (b_owner, b_key, b_legacy) =
         initial_retry_identity(&fingerprint, second.instance().id(), &id);
