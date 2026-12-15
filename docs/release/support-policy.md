@@ -17,6 +17,20 @@ passes.
 All public workspace crates use one coordinated version initially. Public
 crates are published in dependency order and the facade is published last.
 
+The development workspace identifies the next planned release line at
+milestone activation, using a SemVer development prerelease suffix
+(e.g. `0.8.0-dev` for M8). All six publishable crate versions, exact
+internal path dependency requirements, local package entries in
+`Cargo.lock`, and the independent release-order version check advance
+together. Non-publishable tools and spikes retain their own versions.
+The development identifier is not a published prerelease, release
+qualification, or a support claim. At release preparation, replace it
+with the approved release version and validate the exact composition
+under the release checklist. The release workflows reject versions ending in
+`-dev` or using the `-dev.*` prerelease suffix, including build metadata;
+ordinary workspace checks and packaging dry-runs still accept them. Historical
+tags and evidence remain unchanged.
+
 ## Release channels
 
 - alpha: architecture and API exploration; no compatibility promise;

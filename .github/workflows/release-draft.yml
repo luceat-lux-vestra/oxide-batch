@@ -93,6 +93,9 @@ jobs:
         id: package
         run: |
           set -euo pipefail
+          case "${RELEASE_TAG%%+*}" in
+            *-dev|*-dev.*) exit 1 ;;
+          esac
           tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"
           test "$(git rev-parse HEAD)" = "${tag_commit}"
           versions="$(cargo metadata --no-deps --format-version 1 \

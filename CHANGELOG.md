@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+The development workspace uses `0.8.0-dev` for M8. This is not a publication
+or qualification claim. The historical development-line comparison below
+retains its existing base because v0.7.0 was published from a separate
+lineage; final release-note reconciliation belongs to #758.
+
 ### Compiler support transition for next pre-1.0 minor
 
 - Rust development, CI, and future release validation now track floating
