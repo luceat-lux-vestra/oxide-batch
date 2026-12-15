@@ -56,6 +56,8 @@ pub struct InMemoryJobRepository {
     fail_next_job_terminal_commit: Arc<AtomicBool>,
     lose_next_job_terminal_ack: Arc<AtomicBool>,
     terminal_ack_loss_observed: Arc<AtomicBool>,
+    observe_terminal_step_reload: Arc<AtomicBool>,
+    terminal_step_reload: Arc<Mutex<Option<StepExecution>>>,
     reject_terminal_ack_inspection: Arc<AtomicBool>,
     reject_next_begin: Arc<AtomicBool>,
     fail_next_step_terminal_commit: Arc<AtomicBool>,
@@ -78,6 +80,8 @@ impl InMemoryJobRepository {
             fail_next_job_terminal_commit: Arc::new(AtomicBool::new(false)),
             lose_next_job_terminal_ack: Arc::new(AtomicBool::new(false)),
             terminal_ack_loss_observed: Arc::new(AtomicBool::new(false)),
+            observe_terminal_step_reload: Arc::new(AtomicBool::new(false)),
+            terminal_step_reload: Arc::new(Mutex::new(None)),
             reject_terminal_ack_inspection: Arc::new(AtomicBool::new(false)),
             reject_next_begin: Arc::new(AtomicBool::new(false)),
             fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
@@ -129,6 +133,20 @@ impl InMemoryJobRepository {
     #[must_use]
     pub fn terminal_ack_loss_observed(&self) -> bool {
         self.terminal_ack_loss_observed.load(Ordering::Acquire)
+    }
+
+    /// Enables terminal by-ID read observation for a sequential test.
+    pub fn observe_terminal_step_reloads(&self) {
+        self.observe_terminal_step_reload.store(true, Ordering::Release);
+    }
+
+    /// Last terminal step returned by a by-ID read on this reference store.
+    ///
+    /// Test observation only; reads of logical history are not included.
+    #[must_use]
+    pub fn observed_terminal_step_reload(&self) -> Option<StepExecution> {
+        self.terminal_step_reload.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Rejects the next unit of work opened after a terminal ACK is lost.
@@ -2688,7 +2706,19 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         &mut self,
         id: StepExecutionId,
     ) -> BoxFuture<'_, Result<Option<StepExecution>, RepositoryError>> {
-        Box::pin(async move { Ok(self.staged.step_executions.get(&id).cloned()) })
+        Box::pin(async move {
+            let step = self.staged.step_executions.get(&id).cloned();
+            if self.repository.observe_terminal_step_reload.load(Ordering::Acquire)
+                && let Some(step) = step.as_ref()
+                && matches!(step.metadata().status(),
+                    BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped |
+                    BatchStatus::Unknown | BatchStatus::Abandoned)
+            {
+                *self.repository.terminal_step_reload.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step.clone());
+            }
+            Ok(step)
+        })
     }
 
     fn flow_step_execution<'a>(

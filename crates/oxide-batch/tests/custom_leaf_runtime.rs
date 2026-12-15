@@ -431,25 +431,32 @@ impl CustomLeafHandler for UncertainLeaf {
 }
 
 #[derive(Default)]
-struct UnknownDiagnosticSink(std::sync::Mutex<Vec<oxide_batch::FlowEventKind>>);
+struct UnknownDiagnosticSink(std::sync::Mutex<Vec<oxide_batch::FlowEvent>>);
 
 impl oxide_batch::FlowEventSink for UnknownDiagnosticSink {
     fn emit(&self, event: &oxide_batch::FlowEvent) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event.kind());
+            .push(event.clone());
     }
 }
 
 impl UnknownDiagnosticSink {
-    fn missing_diagnostic_events(&self) -> usize {
+    fn committed_events(&self) -> Vec<oxide_batch::FlowEvent> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().filter(|event| event.kind() == oxide_batch::FlowEventKind::StepResultCommitted)
+            .cloned().collect()
+    }
+
+    fn missing_diagnostic_events(&self) -> Vec<oxide_batch::FlowEvent> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .filter(|kind| **kind == oxide_batch::FlowEventKind::StepAfterListenerFailed)
-            .count()
+            .filter(|event| event.kind() == oxide_batch::FlowEventKind::StepAfterListenerFailed)
+            .cloned()
+            .collect()
     }
 }
 
@@ -513,10 +520,19 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
                 report.listener_failures().len(),
                 usize::from(listener_fails && diagnostic_ids_available)
             );
-            assert_eq!(
-                events.missing_diagnostic_events(),
-                usize::from(listener_fails && !diagnostic_ids_available)
-            );
+            for failure in report.listener_failures() {
+                assert_eq!(failure.phase(), oxide_batch::ListenerPhase::AfterStep);
+                assert_eq!(failure.kind(), oxide_batch::ListenerFailureKind::Error);
+                assert_eq!(failure.registration_index(), 0);
+                assert_eq!(failure.summary().category(), FailureCategory::UserComponent);
+            }
+            let fallback = events.missing_diagnostic_events();
+            assert_eq!(fallback.len(), usize::from(listener_fails && !diagnostic_ids_available));
+            for event in fallback {
+                assert_eq!(event.job_execution_id(), report.job_execution().id());
+                assert_eq!(event.source_node_id(), &id);
+                assert_eq!(event.source_step_execution_id(), Some(report.step_executions()[0].id()));
+            }
             assert_eq!(report.decisions(), []);
             if wrong_state {
                 assert!(matches!(
@@ -529,6 +545,12 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
                 .latest_flow_step(report.instance().id(), &id)
                 .await?
                 .ok_or("custom-leaf step missing")?;
+            assert_eq!(durable.execution(), &report.step_executions()[0]);
+            assert_eq!(durable.execution().metadata().status(), BatchStatus::Unknown);
+            let parent = unit.get_job_execution(report.job_execution().id()).await?
+                .ok_or("job missing")?;
+            assert_eq!(&parent, report.job_execution());
+            assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
             assert_eq!(
                 durable.context().and_then(context_value),
                 if wrong_state { None } else { Some(7) }
@@ -725,20 +747,55 @@ async fn custom_leaf_capacity_rejection_finalizes_known_failure() -> Result<(), 
     exercise_custom_leaf_retry_capacity(true).await
 }
 
+// Derive the independent fixture owner and original no-checkpoint key
+// without using the runtime's private retry-key helper.
+fn initial_retry_identity(
+    fingerprint: &[u8; 32],
+    instance: oxide_batch::JobInstanceId,
+    node: &oxide_batch::NodeId,
+) -> (oxide_batch::RetryKey, oxide_batch::RetryKey, oxide_batch::RetryKey) {
+    use oxide_batch::RetryKey;
+    use sha2::{Digest, Sha256};
+    let mut scope = Sha256::new();
+    scope.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
+    scope.update(32_u64.to_be_bytes());
+    scope.update(fingerprint);
+    scope.update(instance.get().to_be_bytes());
+    scope.update((node.as_str().len() as u64).to_be_bytes());
+    scope.update(node.as_str().as_bytes());
+    let owner: [u8; 32] = scope.finalize().into();
+    let derive = |digest: &[u8; 32]| {
+        let mut hash = Sha256::new();
+        hash.update(b"oxide-batch/retry-key/1");
+        hash.update(digest);
+        hash.update(11_u64.to_be_bytes());
+        hash.update(b"custom-step");
+        hash.update(FaultPhase::Process.as_str().as_bytes());
+        hash.update([0]);
+        hash.update([0_u8; 32]);
+        hash.update(0_u64.to_be_bytes());
+        RetryKey::from_bytes(hash.finalize().into())
+    };
+    (RetryKey::from_bytes(owner), derive(&owner), derive(fingerprint))
+}
+
 async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
     let (name, id, plan) = node("custom-leaf-uncertain-retry", None, Some(policy.clone()))?;
     let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
-    let state: Arc<dyn oxide_batch::FaultStateStore> = Arc::new(
+    let fingerprint = *plan.fingerprint();
+    let state = Arc::new(RetirementFailureStore::new(
         InMemoryFaultState::new_custom_leaf(
             policy.retry_state_limit(),
             RetryStateLimit::new(if exhausted { 1 } else { 8 })?,
         ),
-    );
+        false,
+        false,
+    ));
     let runtime = FaultRuntime::new(
         policy,
         Arc::new(ImmediateSleeper),
-        Arc::clone(&state),
+        state.clone(),
         ChunkDeliveryMode::AtLeastOnce,
     )?;
     let registration = CustomLeafRegistration::new(
@@ -767,6 +824,17 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
     assert_eq!(first.decisions(), []);
     assert_eq!(handler.0.load(Ordering::SeqCst), 2);
     assert_eq!(state.unresolved().await?, 1);
+    let (a_owner, a_key, a_legacy) = initial_retry_identity(&fingerprint, first.instance().id(), &id);
+    let mut unit = repository.begin().await?;
+    let a = unit.latest_flow_step(first.instance().id(), &id).await?.ok_or("A missing")?;
+    assert_eq!(a.execution(), &first.step_executions()[0]);
+    assert_eq!(a.execution().metadata().status(), BatchStatus::Unknown);
+    assert_eq!(a.context().and_then(context_value), Some(7));
+    unit.rollback().await?;
+    assert_eq!(state.inner.custom_leaf_ordinal(a_owner, a_key, a_legacy).await?, Some(RetryOrdinal::new(1)?));
+    assert_eq!(state.inner.pending_custom_leaf_retirement(a_owner).await?, None);
+    assert!(state.preparation_calls().is_empty());
+    assert!(state.retirement_calls().is_empty());
     assert!(matches!(
         launcher.launch(&job, &first_params, &stop).await,
         Err(oxide_batch::FlowRuntimeError::Repository(
@@ -787,6 +855,8 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
     )?;
     let second = launcher.launch(&job, &second_params, &stop).await?;
     assert_ne!(first.instance().id(), second.instance().id());
+    let (b_owner, b_key, b_legacy) = initial_retry_identity(&fingerprint, second.instance().id(), &id);
+    assert_ne!(a_key, b_key);
     if exhausted {
         assert!(matches!(
             second.outcome(),
@@ -822,8 +892,132 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
         assert_eq!(second.outcome(), &FlowExecutionOutcome::Completed);
     }
     assert_eq!(handler.0.load(Ordering::SeqCst), 4);
-    // The second instance consumed and cleared its own retry, not the first's.
+    assert_eq!(state.inner.custom_leaf_ordinal(a_owner, a_key, a_legacy).await?, Some(RetryOrdinal::new(1)?));
+    assert_eq!(state.inner.pending_custom_leaf_retirement(a_owner).await?, None);
+    assert_eq!(state.inner.custom_leaf_ordinal(b_owner, b_key, b_legacy).await?, None);
+    assert_eq!(state.inner.pending_custom_leaf_retirement(b_owner).await?, None);
+    assert!(state.preparation_calls().iter().all(|(owner, _)| *owner != a_owner));
+    let retired = state.retirement_calls();
+    if exhausted {
+        assert!(retired.is_empty());
+    } else {
+        assert_eq!(retired.len(), 1);
+        let (owner, proof) = retired[0];
+        assert_eq!(owner, b_owner);
+        assert_eq!(proof.key, b_key);
+        assert_eq!(proof.job_execution_id, second.job_execution().id());
+        assert_eq!(proof.step_execution_id, second.step_executions()[0].id());
+        assert_eq!(proof.terminal_version, second.step_executions()[0].version());
+        assert_eq!(proof.terminal_status, Some(BatchStatus::Completed));
+    }
+    assert_eq!(state.bypass_calls.load(Ordering::SeqCst), 0);
     assert_eq!(state.unresolved().await?, 1);
+    Ok(())
+}
+
+struct RetryAfterCapacityRelease(AtomicUsize);
+
+impl CustomLeafHandler for RetryAfterCapacityRelease {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 | 2 | 3 => Err(TaskletError::new()),
+                _ => Ok(CustomLeafResult::new(TaskletOutcome::Completed)
+                    .with_state(crate_context(1).map_err(TaskletError::from_error)?)),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn capacity_rejected_instance_retries_after_proof_gated_release()
+-> Result<(), Box<dyn Error>> {
+    let policy = retry_policy()?;
+    let (name, id, plan) = node("custom-leaf-capacity-release", None, Some(policy.clone()))?;
+    let fingerprint = *plan.fingerprint();
+    let store = Arc::new(RetirementFailureStore::new(
+        InMemoryFaultState::new_custom_leaf(policy.retry_state_limit(), RetryStateLimit::new(1)?),
+        true,
+        false,
+    ));
+    let handler = Arc::new(RetryAfterCapacityRelease(AtomicUsize::new(0)));
+    let runtime = FaultRuntime::new(
+        policy, Arc::new(ImmediateSleeper), store.clone(), ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(
+        id.clone(),
+        CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            handler.clone(),
+        ).with_fault_runtime(runtime),
+    )?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+    let a_params = JobParameters::new();
+    let a = launcher.launch(&job, &a_params, &stop).await?;
+    assert!(matches!(a.outcome(), FlowExecutionOutcome::Failed(
+        FlowFailure::CustomLeafRetryRetirement { .. })));
+    let (a_owner, a_key, a_legacy) = initial_retry_identity(&fingerprint, a.instance().id(), &id);
+    let a_proof = store.inner.pending_custom_leaf_retirement(a_owner).await?.ok_or("A intent missing")?;
+    assert_eq!(a_proof.key, a_key);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    let mut b_params = JobParameters::new();
+    b_params.insert(
+        oxide_batch::ParameterName::new("instance")?,
+        oxide_batch::JobParameter::new(
+            oxide_batch::ParameterValue::from(2_u64),
+            oxide_batch::ParameterRole::Identifying,
+        ),
+    )?;
+    let b = launcher.launch(&job, &b_params, &stop).await?;
+    assert!(matches!(b.outcome(), FlowExecutionOutcome::Failed(
+        FlowFailure::CustomLeafRetryAdmission {
+            error: oxide_batch::FaultStateError::CapacityExhausted { max: 1 }, ..
+        })));
+    assert_eq!(b.decisions(), []);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 3);
+    let (b_owner, b_key, b_legacy) = initial_retry_identity(&fingerprint, b.instance().id(), &id);
+    assert_eq!(store.inner.pending_custom_leaf_retirement(a_owner).await?, Some(a_proof));
+    assert_eq!(store.inner.custom_leaf_ordinal(b_owner, b_key, b_legacy).await?, None);
+    let mut unit = repository.begin().await?;
+    let b_job = unit.get_job_execution(b.job_execution().id()).await?.ok_or("B job missing")?;
+    let b_step = unit.get_step_execution(b.step_executions()[0].id()).await?.ok_or("B step missing")?;
+    assert_eq!(b_job.metadata().status(), BatchStatus::Failed);
+    assert_eq!(b_step.metadata().status(), BatchStatus::Failed);
+    unit.rollback().await?;
+    // Normal admission of A proves its known committed step and clears its
+    // exact sealed intent. No UNKNOWN reservation or operator bypass is used.
+    let recovered_a = launcher.launch(&job, &a_params, &stop).await?;
+    assert_eq!(recovered_a.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 3);
+    assert_eq!(store.retirement_calls(), vec![(a_owner, a_proof); 2]);
+    assert_eq!(store.reservations.lock().expect("reservation log").len(), 1);
+    assert_eq!(store.inner.custom_leaf_ordinal(a_owner, a_key, a_legacy).await?, None);
+    assert_eq!(store.unresolved().await?, 0);
+    let restarted_b = launcher.launch(&job, &b_params, &stop).await?;
+    assert_eq!(restarted_b.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(restarted_b.instance().id(), b.instance().id());
+    assert_eq!(handler.0.load(Ordering::SeqCst), 5);
+    let retired = store.retirement_calls();
+    assert_eq!(retired.len(), 3);
+    assert_eq!(retired[2].0, b_owner);
+    assert_eq!(retired[2].1.key, b_key);
+    assert_eq!(retired[2].1.step_execution_id, restarted_b.step_executions()[0].id());
+    let reserved = store.reservations.lock().expect("reservation log").clone();
+    assert_eq!(reserved.len(), 2);
+    assert_eq!(reserved[1].0, b_owner);
+    assert_eq!(reserved[1].1.key(), b_key);
+    assert_eq!(reserved[1].1.ordinal(), RetryOrdinal::new(1)?);
+    assert_eq!(store.inner.custom_leaf_ordinal(b_owner, b_key, b_legacy).await?, None);
+    assert_eq!(store.unresolved().await?, 0);
+    assert_eq!(store.bypass_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1148,11 +1342,46 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
     Ok(())
 }
 
+type RetirementCall = (oxide_batch::RetryKey, oxide_batch::CustomLeafRetirement);
+
 struct RetirementFailureStore {
     inner: InMemoryFaultState,
     completion_calls: AtomicUsize,
+    bypass_calls: AtomicUsize,
+    prepared: Mutex<Vec<RetirementCall>>,
+    retired: Mutex<Vec<RetirementCall>>,
+    reservations: Mutex<Vec<(oxide_batch::RetryKey, oxide_batch::RetryReservation)>>,
+    reload_at_retirement: Mutex<Vec<Option<oxide_batch::StepExecution>>>,
+    observed_repository: Mutex<Option<InMemoryJobRepository>>,
+    fail_first_removal: bool,
     lose_ack: bool,
     tamper_recovery: AtomicBool,
+}
+
+impl RetirementFailureStore {
+    fn new(inner: InMemoryFaultState, fail_first_removal: bool, lose_ack: bool) -> Self {
+        Self {
+            inner,
+            completion_calls: AtomicUsize::new(0),
+            bypass_calls: AtomicUsize::new(0),
+            prepared: Mutex::new(Vec::new()),
+            retired: Mutex::new(Vec::new()),
+            reservations: Mutex::new(Vec::new()),
+            reload_at_retirement: Mutex::new(Vec::new()),
+            observed_repository: Mutex::new(None),
+            fail_first_removal,
+            lose_ack,
+            tamper_recovery: AtomicBool::new(false),
+        }
+    }
+
+    fn retirement_calls(&self) -> Vec<RetirementCall> {
+        self.retired.lock().expect("retirement log").clone()
+    }
+
+    fn preparation_calls(&self) -> Vec<RetirementCall> {
+        self.prepared.lock().expect("preparation log").clone()
+    }
 }
 
 impl oxide_batch::FaultStateStore for RetirementFailureStore {
@@ -1208,7 +1437,11 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         scope: oxide_batch::RetryKey,
         reservation: oxide_batch::RetryReservation,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
-        self.inner.reserve_custom_leaf(scope, reservation)
+        Box::pin(async move {
+            self.inner.reserve_custom_leaf(scope, reservation).await?;
+            self.reservations.lock().expect("reservation log").push((scope, reservation));
+            Ok(())
+        })
     }
 
     fn pending_custom_leaf_retirement(
@@ -1234,6 +1467,7 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         scope: oxide_batch::RetryKey,
         proof: oxide_batch::CustomLeafRetirement,
     ) -> BoxFuture<'_, Result<bool, oxide_batch::FaultStateError>> {
+        self.prepared.lock().expect("preparation log").push((scope, proof));
         self.inner.prepare_custom_leaf_retirement(scope, proof)
     }
 
@@ -1243,7 +1477,11 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         proof: oxide_batch::CustomLeafRetirement,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         Box::pin(async move {
-            if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.retired.lock().expect("retirement log").push((scope, proof));
+            let reload = self.observed_repository.lock().expect("repository observer")
+                .as_ref().and_then(InMemoryJobRepository::observed_terminal_step_reload);
+            self.reload_at_retirement.lock().expect("reload log").push(reload);
+            if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 && self.fail_first_removal {
                 if self.lose_ack {
                     self.inner.retire_custom_leaf(scope, proof).await?;
                 }
@@ -1255,15 +1493,11 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
 
     fn complete_custom_leaf(
         &self,
-        scope: oxide_batch::RetryKey,
-        key: oxide_batch::RetryKey,
+        _scope: oxide_batch::RetryKey,
+        _key: oxide_batch::RetryKey,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
-        Box::pin(async move {
-            if self.completion_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(oxide_batch::FaultStateError::Unavailable);
-            }
-            self.inner.complete_custom_leaf(scope, key).await
-        })
+        self.bypass_calls.fetch_add(1, Ordering::SeqCst);
+        panic!("runtime bypassed proof-gated retirement")
     }
 }
 
@@ -1300,15 +1534,10 @@ async fn compatible_upgrade_blocks_pending_source_retirement_before_publication(
         let (name, id, source_plan) = node(
             "custom-leaf-upgrade-retirement", None, Some(policy.clone()),
         )?;
-        let store = Arc::new(RetirementFailureStore {
-            inner: InMemoryFaultState::new_custom_leaf(
+        let store = Arc::new(RetirementFailureStore::new(InMemoryFaultState::new_custom_leaf(
                 policy.retry_state_limit(),
                 RetryStateLimit::new(1)?,
-            ),
-            completion_calls: AtomicUsize::new(0),
-            lose_ack,
-            tamper_recovery: AtomicBool::new(false),
-        });
+            ), true, lose_ack));
         let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
         let registration = || -> Result<CustomLeafRegistration, Box<dyn Error>> {
             Ok(CustomLeafRegistration::new(
@@ -1501,15 +1730,10 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         None,
         Some(policy.clone()),
     )?;
-    let store = Arc::new(RetirementFailureStore {
-        inner: InMemoryFaultState::new_custom_leaf(
+    let store = Arc::new(RetirementFailureStore::new(InMemoryFaultState::new_custom_leaf(
             policy.retry_state_limit(),
             RetryStateLimit::new(1)?,
-        ),
-        completion_calls: AtomicUsize::new(0),
-        lose_ack,
-        tamper_recovery: AtomicBool::new(false),
-    });
+        ), true, lose_ack));
     let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
     let runtime = FaultRuntime::new(
         policy,
@@ -1525,8 +1749,11 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         handler.clone(),
     )
     .with_fault_runtime(runtime);
-    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let fingerprint = *plan.fingerprint();
+    let job = FlowJob::new(name.clone(), plan)?.with_custom_leaf_registration(id.clone(), registration)?;
     let (clock, ids, repository) = infrastructure();
+    repository.observe_terminal_step_reloads();
+    *store.observed_repository.lock().expect("repository observer") = Some(repository.clone());
     let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
     let parameters = JobParameters::new();
     let (_, stop) = StopSource::new();
@@ -1558,12 +1785,15 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
     if matches!(fault, RetirementFault::TerminalAck) {
         repository.inject_next_step_terminal_commit_unknown();
     }
+    let events = UnknownDiagnosticSink::default();
     let first = FlowLauncher::new(&repository, clock.as_ref(), launch_ids)
+        .with_event_sink(&events)
         .launch(&job, &parameters, &stop)
         .await;
     if matches!(fault, RetirementFault::DiagnosticExhaustion) {
         assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
     }
+    assert_eq!(repository.terminal_ack_loss_observed(), matches!(fault, RetirementFault::TerminalAck));
     if matches!(fault, RetirementFault::TerminalCommit) {
         assert!(matches!(
             first,
@@ -1573,6 +1803,24 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         ));
         assert_eq!(store.unresolved().await?, 1);
         assert_eq!(store.completion_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.bypass_calls.load(Ordering::SeqCst), 0);
+        assert!(store.retirement_calls().is_empty());
+        assert!(events.committed_events().is_empty());
+        let mut unit = repository.begin().await?;
+        let instance = unit.find_job_instance(&oxide_batch::JobInstanceKey::new(name, &parameters))
+            .await?.ok_or("instance missing")?;
+        let step = unit.latest_flow_step(instance.id(), &id).await?.ok_or("step missing")?;
+        assert_eq!(step.execution().metadata().status(), BatchStatus::Started);
+        assert_eq!(step.context().and_then(context_value), Some(1));
+        let parent = unit.get_job_execution(step.execution().job_execution_id()).await?
+            .ok_or("job missing")?;
+        assert_eq!(parent.metadata().status(), BatchStatus::Started);
+        unit.rollback().await?;
+        let (owner, key, _) = initial_retry_identity(&fingerprint, instance.id(), &id);
+        let proof = store.inner.pending_custom_leaf_retirement(owner).await?.ok_or("intent missing")?;
+        assert_eq!(proof.key, key);
+        assert_eq!(proof.step_execution_id, step.execution().id());
+        assert_ne!(proof.terminal_version, step.execution().version());
         assert_eq!(handler.0.load(Ordering::SeqCst), 2);
         assert!(matches!(
             launcher.launch(&job, &parameters, &stop).await,
@@ -1615,6 +1863,28 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
     );
     assert_eq!(committed.context().and_then(context_value), Some(1));
     unit.rollback().await?;
+    let (owner, key, _) = initial_retry_identity(&fingerprint, first.instance().id(), &id);
+    let committed_events = events.committed_events();
+    assert_eq!(committed_events.len(), 1);
+    assert_eq!(committed_events[0].job_execution_id(), first.job_execution().id());
+    assert_eq!(committed_events[0].source_node_id(), &id);
+    assert_eq!(committed_events[0].source_step_execution_id(), Some(committed.execution().id()));
+    let original_calls = store.retirement_calls();
+    assert_eq!(original_calls.len(), 1);
+    let (called_owner, original_proof) = original_calls[0];
+    assert_eq!(called_owner, owner);
+    assert_eq!(original_proof.key, key);
+    assert_eq!(original_proof.job_execution_id, first.job_execution().id());
+    assert_eq!(original_proof.step_execution_id, committed.execution().id());
+    assert_eq!(original_proof.terminal_version, committed.execution().version());
+    assert_eq!(original_proof.terminal_status, Some(BatchStatus::Completed));
+    let observed = store.reload_at_retirement.lock().expect("reload log").clone();
+    assert_eq!(observed, vec![if matches!(fault, RetirementFault::TerminalAck) {
+        Some(committed.execution().clone())
+    } else {
+        None
+    }]);
+    assert_eq!(store.inner.pending_custom_leaf_retirement(owner).await?, (!lose_ack).then_some(original_proof));
 
     if !lose_ack {
         // A mismatched context proof must not release capacity or re-run
@@ -1628,6 +1898,8 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         assert_eq!(blocked.decisions(), []);
         assert_eq!(blocked.step_executions(), []);
         assert_eq!(store.unresolved().await?, 1);
+        assert_eq!(store.retirement_calls(), original_calls);
+        assert_eq!(store.bypass_calls.load(Ordering::SeqCst), 0);
         assert_eq!(handler.0.load(Ordering::SeqCst), 2);
         store.tamper_recovery.store(false, Ordering::SeqCst);
     }
@@ -1645,6 +1917,9 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         store.completion_calls.load(Ordering::SeqCst),
         if lose_ack { 1 } else { 2 }
     );
+    assert_eq!(store.bypass_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.retirement_calls(), vec![(owner, original_proof); if lose_ack { 1 } else { 2 }]);
+    assert_eq!(store.inner.pending_custom_leaf_retirement(owner).await?, None);
     Ok(())
 }
 
@@ -1714,15 +1989,10 @@ async fn split_join_cannot_route_custom_leaf_retirement_failure() -> Result<(), 
             FlowTarget::Terminal(TerminalKind::Complete),
         ))
         .compile(&name, DefinitionRevision::new("v1")?)?;
-    let store = Arc::new(RetirementFailureStore {
-        inner: InMemoryFaultState::new_custom_leaf(
+    let store = Arc::new(RetirementFailureStore::new(InMemoryFaultState::new_custom_leaf(
             policy.retry_state_limit(),
             RetryStateLimit::new(1)?,
-        ),
-        completion_calls: AtomicUsize::new(0),
-        lose_ack: false,
-        tamper_recovery: AtomicBool::new(false),
-    });
+        ), true, false));
     let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
     let other_handler = Arc::new(FailOnceHandler(AtomicUsize::new(0)));
     let runtime = FaultRuntime::new(
