@@ -1615,6 +1615,13 @@ impl WriteListener<i32> for SuspendUnknownCleanup {
 }
 
 impl ChunkListener for SuspendUnknownCleanup {
+    fn before_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn after_chunk<'a>(
         &'a self,
         _context: oxide_batch::ChunkListenerContext<'a>,
@@ -1643,7 +1650,10 @@ async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
         let mut transactions = Transactions::new(trace.clone());
         match phase {
             Some(FaultPhase::Read) => {
-                reader = reader.failing(1, ReaderError::with_category(FailureCategory::UnknownCommit));
+                reader = reader.failing(
+                    1,
+                    ReaderError::with_category(FailureCategory::UnknownCommit),
+                );
             }
             Some(FaultPhase::Process) => {
                 processor = processor.failing(
@@ -1653,7 +1663,10 @@ async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
                 );
             }
             Some(FaultPhase::Write) => {
-                writer = writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit));
+                writer = writer.failing(
+                    1,
+                    WriterError::with_category(FailureCategory::UnknownCommit),
+                );
             }
             None => {
                 transactions =
@@ -1692,7 +1705,14 @@ async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
         }
         assert_eq!(trace.count("rollback"), 0);
         let prior = trace.entries();
-        let report = step.execute(&correlation, &stop).await;
+        let report = {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(execution.as_mut(), &mut context) {
+                std::task::Poll::Ready(report) => report,
+                std::task::Poll::Pending => panic!("blocked step entered async work again"),
+            }
+        };
         assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
         assert_eq!(report.committed_counts(), ChunkCounts::default());
         assert_eq!(report.committed_chunks(), oxide_batch::ChunkCount::ZERO);
