@@ -894,22 +894,23 @@ fn check_development_version_guard(
     let job_block = extract_job_block(text, job, workflow)?;
     let marker = format!("\n      - name: {step}\n");
     let header = format!("        id: {id}\n        run: |\n");
-    let valid = job_block.split_once(&marker).is_some_and(|(_, after)| {
-        let body = after.split("\n      - name:").next().unwrap_or_default();
-        body.strip_prefix(&header)
-            .and_then(|script| script.strip_prefix(DEVELOPMENT_GUARD_PREFIX))
-            .and_then(|script| script.strip_prefix(RELEASE_IDENTITY_PREFIX))
-            .is_some_and(|rest| {
-                rest.lines().all(|line| {
-                    line.trim().is_empty()
-                        || line.starts_with("          ")
-                        || line.starts_with("      #")
-                })
-            })
-    });
-    if !valid {
+    let guard_error = || {
+        format!("{workflow} {step:?} must reject development versions before release operations")
+    };
+    let (_, after) = job_block.split_once(&marker).ok_or_else(guard_error)?;
+    let body = after.split("\n      - ").next().unwrap_or_default();
+    let script = body.strip_prefix(&header).ok_or_else(guard_error)?;
+    if !script.lines().all(|line| {
+        line.trim().is_empty() || line.starts_with("          ") || line.starts_with("      #")
+    }) {
+        return Err(guard_error());
+    }
+    let rest = script
+        .strip_prefix(DEVELOPMENT_GUARD_PREFIX)
+        .ok_or_else(guard_error)?;
+    if !rest.starts_with(RELEASE_IDENTITY_PREFIX) {
         return Err(format!(
-            "{workflow} {step:?} must reject development versions before release operations"
+            "{workflow} {step:?} must verify immutable checkout and tag/package identity"
         ));
     }
     Ok(())
@@ -1724,6 +1725,8 @@ mod tests {
             )
         };
         check(&fixture).expect("executable guard accepted");
+        let next_step = format!("{fixture}      - run: echo next\n");
+        check(&next_step).expect("unnamed following step accepted");
         for broken in [
             fixture.replace("exit 1", "exit 0"),
             fixture.replace("exit 1", "echo ignored >&2 && exit 0 >&2; exit 1"),
@@ -1737,13 +1740,16 @@ mod tests {
                 "        if: false\n        id: package\n",
             ),
             fixture.clone() + "        continue-on-error: true\n",
-            fixture.replace(RELEASE_IDENTITY_PREFIX, ""),
-            fixture.replace(
-                r#"test "v${package_version}" = "${RELEASE_TAG}""#,
-                "true",
-            ),
         ] {
-            assert!(check(&broken).is_err(), "{broken}");
+            let error = check(&broken).expect_err("invalid guard rejected");
+            assert!(error.contains("must reject development versions"), "{error}");
+        }
+        for broken in [
+            fixture.replace(RELEASE_IDENTITY_PREFIX, ""),
+            fixture.replace(r#"test "v${package_version}" = "${RELEASE_TAG}""#, "true"),
+        ] {
+            let error = check(&broken).expect_err("invalid identity rejected");
+            assert!(error.contains("must verify immutable checkout"), "{error}");
         }
     }
 
