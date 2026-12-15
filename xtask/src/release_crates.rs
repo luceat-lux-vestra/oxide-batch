@@ -870,6 +870,17 @@ const DEVELOPMENT_GUARD_PREFIX: &str = r#"          set -euo pipefail
           esac
 "#;
 
+/// Keep the immutable checkout, metadata-derived version and tag comparison
+/// together with the development guard, before any packaging or release output.
+const RELEASE_IDENTITY_PREFIX: &str = r#"          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          test "$(git rev-parse HEAD)" = "${tag_commit}"
+          versions="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[] | select((.publish // []) | length > 0) | .version] | unique | .[]')"
+          test "$(wc -l <<<"${versions}" | tr -d ' ')" = "1"
+          package_version="${versions}"
+          test "v${package_version}" = "${RELEASE_TAG}"
+"#;
+
 /// Require the guard at the start of the actual run block in the expected job,
 /// not a later diagnostic, heredoc or conditional branch. No shell command
 /// precedes the rejecting case except enabling strict shell options.
@@ -887,6 +898,7 @@ fn check_development_version_guard(
         let body = after.split("\n      - name:").next().unwrap_or_default();
         body.strip_prefix(&header)
             .and_then(|script| script.strip_prefix(DEVELOPMENT_GUARD_PREFIX))
+            .and_then(|script| script.strip_prefix(RELEASE_IDENTITY_PREFIX))
             .is_some_and(|rest| {
                 rest.lines().all(|line| {
                     line.trim().is_empty()
@@ -1700,7 +1712,7 @@ mod tests {
     fn development_guard_must_be_the_first_executable_commands() {
         let step = "Verify tag and package";
         let fixture = format!(
-            "jobs:\n  prepare:\n    steps:\n      - name: {step}\n        id: package\n        run: |\n{DEVELOPMENT_GUARD_PREFIX}          echo ready\n"
+            "jobs:\n  prepare:\n    steps:\n      - name: {step}\n        id: package\n        run: |\n{DEVELOPMENT_GUARD_PREFIX}{RELEASE_IDENTITY_PREFIX}          echo ready\n"
         );
         let check = |text: &str| {
             check_development_version_guard(
@@ -1715,11 +1727,21 @@ mod tests {
         for broken in [
             fixture.replace("exit 1", "exit 0"),
             fixture.replace("exit 1", "echo ignored >&2 && exit 0 >&2; exit 1"),
-            fixture.replace("        run: |\n", "        run: |\n          cat <<'EOF'\n")
-                + "          EOF\n",
+            fixture.replace(
+                "        run: |\n",
+                "        run: |\n          cat <<'EOF'\n",
+            ) + "          EOF\n",
             fixture.replace("        run: |\n", "        env:\n          MESSAGE: |\n"),
-            fixture.replace("        id: package\n", "        if: false\n        id: package\n"),
+            fixture.replace(
+                "        id: package\n",
+                "        if: false\n        id: package\n",
+            ),
             fixture.clone() + "        continue-on-error: true\n",
+            fixture.replace(RELEASE_IDENTITY_PREFIX, ""),
+            fixture.replace(
+                r#"test "v${package_version}" = "${RELEASE_TAG}""#,
+                "true",
+            ),
         ] {
             assert!(check(&broken).is_err(), "{broken}");
         }
