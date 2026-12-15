@@ -20,7 +20,7 @@ use oxide_batch::{
     ExecutionContext, FailureCategory, FaultAction, FaultClassifier, FaultPhase, FaultPolicy,
     FaultRule, FaultRuntime, FlowExecutionOutcome, FlowFailure, FlowGraph, FlowJob, FlowLauncher,
     FlowNode, FlowTarget, InMemoryFaultState, InMemoryJobRepository, JobName, JobParameters,
-    JobRepository, ListenerContext, ListenerError, RetryLimit, RetryStateLimit,
+    JobRepository, ListenerContext, ListenerError, RetryLimit, RetryOrdinal, RetryStateLimit,
     SequentialIdGenerator, SkipLimit, StartControls, StartLimit, StateLimits, StateSchemaId,
     StateSchemaVersion, StepExecutionListener, StepName, StopSource, StopToken, TaskletError,
     TaskletExecutionOutcome, TaskletFailure, TaskletOutcome, TerminalKind,

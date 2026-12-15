@@ -34,9 +34,9 @@ futures-util = "0.3.31"
 # BSON 3 avoids BSON 2.x enabling serde_json/preserve_order globally, which would
 # change OxideBatch canonical manifest ordering and durable identity digests.
 mongodb = { version = "3.10.1", default-features = false, optional = true, features = ["compat-3-3-0", "bson-3", "rustls-tls"] }
-oxide-batch-core = { path = "../oxide-batch-core", version = "=0.6.0" }
-oxide-batch-plan = { path = "../oxide-batch-plan", version = "=0.6.0" }
-oxide-batch-repository = { path = "../oxide-batch-repository", version = "=0.6.0" }
+oxide-batch-core = { path = "../oxide-batch-core", version = "=0.8.0-dev" }
+oxide-batch-plan = { path = "../oxide-batch-plan", version = "=0.8.0-dev" }
+oxide-batch-repository = { path = "../oxide-batch-repository", version = "=0.8.0-dev" }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 sqlx = { version = "0.9.0", default-features = false, optional = true, features = [

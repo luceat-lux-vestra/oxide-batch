@@ -51,9 +51,10 @@ const EXPECTED_RELEASED_CRATES: &[&str] = &[
     "oxide-batch-test",
 ];
 
-/// The release candidate prepared by this change. A stale lockstep update
-/// must fail before packaging or publication.
-const EXPECTED_RELEASE_VERSION: &str = "0.6.0";
+/// Current coordinated workspace version, including the development suffix.
+/// A stale lockstep update must fail before packaging or publication. Update
+/// this independent check together with the manifests at version transitions.
+const EXPECTED_RELEASE_VERSION: &str = "0.8.0-dev";
 
 /// The in-toto predicate type GitHub's `actions/attest` records for a plain
 /// `subject-path`-only call (no `sbom-path`), confirmed against a real
@@ -141,50 +142,64 @@ pub fn check() -> Result<Vec<String>, String> {
              a pre-M6 tag and when its SBOM attestation already exists"
         ));
     }
-    if let Err(violation) = check_verify_tag_and_package_not_flattened(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_attestation_coverage_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_provenance_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_sbom_coverage_gating(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_provenance_source_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_evidence_generation_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_draft_release_upload_gated_to_tag_push(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_recovery_downloads_existing_assets(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_recovered_sbom_content_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_workflow_dispatch_originates_from_main(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_checkout(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_head_verification(&draft_text) {
-        violations.push(violation);
-    }
-    if let Err(violation) = check_reviewed_evidence_manifest_verification(&draft_text) {
-        violations.push(violation);
-    }
+    check_draft_recovery_contract(&draft_text, &mut violations);
     violations.extend(check_v0_6_0_evidence_manifest(&root)?);
 
     violations.extend(check_release_workflow(&root)?);
 
     Ok(violations)
+}
+
+/// Collect draft and historical recovery checks without changing their order.
+fn check_draft_recovery_contract(draft_text: &str, violations: &mut Vec<String>) {
+    if let Err(violation) = check_development_version_guard(
+        draft_text,
+        "prepare",
+        "Verify tag and package",
+        "package",
+        RELEASE_DRAFT_WORKFLOW,
+    ) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_verify_tag_and_package_not_flattened(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_attestation_coverage_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_provenance_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_sbom_coverage_gating(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_provenance_source_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_evidence_generation_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_draft_release_upload_gated_to_tag_push(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_recovery_downloads_existing_assets(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_recovered_sbom_content_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_workflow_dispatch_originates_from_main(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_checkout(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_head_verification(draft_text) {
+        violations.push(violation);
+    }
+    if let Err(violation) = check_reviewed_evidence_manifest_verification(draft_text) {
+        violations.push(violation);
+    }
 }
 
 /// Checks the immutable-tag, bootstrap, and idempotent publication contract.
@@ -214,6 +229,15 @@ fn check_release_workflow_text(release_text: &str) -> Result<Vec<String>, String
                 "{RELEASE_WORKFLOW} job {job_name:?} must verify the checked-out immutable tag exactly once"
             ));
         }
+    }
+    if let Err(violation) = check_development_version_guard(
+        release_text,
+        "verify",
+        "Verify release tag and select publication mode",
+        "release",
+        RELEASE_WORKFLOW,
+    ) {
+        violations.push(violation);
     }
     let verify_block = extract_step_block(release_text, "Verify packages")?;
     if !verify_block.contains("cargo publish --workspace --locked --dry-run") {
@@ -837,6 +861,61 @@ fn check_verify_tag_and_package_not_flattened(text: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// First executable commands in each version-verification step. Checking the
+/// tag is equivalent to checking the package version once their equality is
+/// verified by the remaining immutable-tag and metadata checks.
+const DEVELOPMENT_GUARD_PREFIX: &str = r#"          set -euo pipefail
+          case "${RELEASE_TAG%%+*}" in
+            *-dev|*-dev.*) exit 1 ;;
+          esac
+"#;
+
+/// Keep the immutable checkout, metadata-derived version and tag comparison
+/// together with the development guard, before any packaging or release output.
+const RELEASE_IDENTITY_PREFIX: &str = r#"          tag_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          test "$(git rev-parse HEAD)" = "${tag_commit}"
+          versions="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[] | select((.publish // []) | length > 0) | .version] | unique | .[]')"
+          test "$(wc -l <<<"${versions}" | tr -d ' ')" = "1"
+          package_version="${versions}"
+          test "v${package_version}" = "${RELEASE_TAG}"
+"#;
+
+/// Require the guard at the start of the actual run block in the expected job,
+/// not a later diagnostic, heredoc or conditional branch. No shell command
+/// precedes the rejecting case except enabling strict shell options.
+fn check_development_version_guard(
+    text: &str,
+    job: &str,
+    step: &str,
+    id: &str,
+    workflow: &str,
+) -> Result<(), String> {
+    let job_block = extract_job_block(text, job, workflow)?;
+    let marker = format!("\n      - name: {step}\n");
+    let header = format!("        id: {id}\n        run: |\n");
+    let guard_error = || {
+        format!("{workflow} {step:?} must reject development versions before release operations")
+    };
+    let (_, after) = job_block.split_once(&marker).ok_or_else(guard_error)?;
+    let body = after.split("\n      - ").next().unwrap_or_default();
+    let script = body.strip_prefix(&header).ok_or_else(guard_error)?;
+    if !script.lines().all(|line| {
+        line.trim().is_empty() || line.starts_with("          ") || line.starts_with("      #")
+    }) {
+        return Err(guard_error());
+    }
+    let rest = script
+        .strip_prefix(DEVELOPMENT_GUARD_PREFIX)
+        .ok_or_else(guard_error)?;
+    if !rest.starts_with(RELEASE_IDENTITY_PREFIX) {
+        return Err(format!(
+            "{workflow} {step:?} must verify immutable checkout and tag/package identity"
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the runtime fail-closed attestation-coverage step added for #212.
 ///
 /// A crate's `Attest ... SBOM` step above can be skipped by a broken `if:`
@@ -1024,7 +1103,7 @@ fn check_provenance_source_verification(text: &str) -> Result<(), String> {
              computed earlier in the job"
         ));
     }
-    for hardcoded in [EXPECTED_RELEASE_VERSION, "v0.6.0"] {
+    for hardcoded in [EXPECTED_RELEASE_VERSION, "0.6.0", "0.7.0"] {
         if block.contains(hardcoded) {
             return Err(format!(
                 "{RELEASE_DRAFT_WORKFLOW} \"Verify attestation coverage for every released \
@@ -1312,7 +1391,7 @@ fn check_reviewed_evidence_manifest_verification(text: &str) -> Result<(), Strin
             ));
         }
     }
-    for hardcoded in [EXPECTED_RELEASE_VERSION, "v0.6.0"] {
+    for hardcoded in [EXPECTED_RELEASE_VERSION, "0.6.0", "0.7.0"] {
         if block.contains(hardcoded) {
             return Err(format!(
                 "{RELEASE_DRAFT_WORKFLOW} \"Verify downloaded evidence against the reviewed \
@@ -1628,6 +1707,76 @@ mod tests {
         let error = extract_sbom_attestation_crates(&one_sbom_attestation(None))
             .expect_err("missing action is rejected");
         assert!(error.contains("without an action reference"), "{error}");
+    }
+
+    #[test]
+    fn development_guard_must_be_the_first_executable_commands() {
+        let step = "Verify tag and package";
+        let fixture = format!(
+            "jobs:\n  prepare:\n    steps:\n      - name: {step}\n        id: package\n        run: |\n{DEVELOPMENT_GUARD_PREFIX}{RELEASE_IDENTITY_PREFIX}          echo ready\n"
+        );
+        let check = |text: &str| {
+            check_development_version_guard(
+                text,
+                "prepare",
+                step,
+                "package",
+                RELEASE_DRAFT_WORKFLOW,
+            )
+        };
+        check(&fixture).expect("executable guard accepted");
+        let next_step = format!("{fixture}      - run: echo next\n");
+        check(&next_step).expect("unnamed following step accepted");
+        for broken in [
+            fixture.replace("exit 1", "exit 0"),
+            fixture.replace("exit 1", "echo ignored >&2 && exit 0 >&2; exit 1"),
+            fixture.replace(
+                "        run: |\n",
+                "        run: |\n          cat <<'EOF'\n",
+            ) + "          EOF\n",
+            fixture.replace("        run: |\n", "        env:\n          MESSAGE: |\n"),
+            fixture.replace(
+                "        id: package\n",
+                "        if: false\n        id: package\n",
+            ),
+            fixture.clone() + "        continue-on-error: true\n",
+        ] {
+            let error = check(&broken).expect_err("invalid guard rejected");
+            assert!(
+                error.contains("must reject development versions"),
+                "{error}"
+            );
+        }
+        for broken in [
+            fixture.replace(RELEASE_IDENTITY_PREFIX, ""),
+            fixture.replace(r#"test "v${package_version}" = "${RELEASE_TAG}""#, "true"),
+        ] {
+            let error = check(&broken).expect_err("invalid identity rejected");
+            assert!(error.contains("must verify immutable checkout"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn development_guard_shell_rejects_only_reserved_versions() {
+        for (tag, accepted) in [
+            ("v0.8.0-dev", false),
+            ("v0.8.0-dev.1", false),
+            ("v0.8.0-dev+build", false),
+            ("v0.8.0-dev.2+build", false),
+            ("v0.8.0", true),
+            ("v0.8.0-rc.1", true),
+            ("v0.7.0", true),
+            ("v0.6.0", true),
+            ("v0.5.0", true),
+        ] {
+            let status = Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", DEVELOPMENT_GUARD_PREFIX])
+                .env("RELEASE_TAG", tag)
+                .status()
+                .expect("bash runs the isolated guard");
+            assert_eq!(status.success(), accepted, "{tag}");
+        }
     }
 
     #[test]
