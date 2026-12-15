@@ -2022,8 +2022,9 @@ where
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
-                let superseding_failure = stopped_failure
-                    .or_else(|| retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped));
+                let superseding_failure = stopped_failure.or_else(|| {
+                    retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped)
+                });
                 let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,

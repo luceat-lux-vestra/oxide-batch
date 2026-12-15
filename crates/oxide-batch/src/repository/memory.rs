@@ -145,7 +145,8 @@ impl InMemoryJobRepository {
 
     /// Enables terminal by-ID read observation for a sequential test.
     pub fn observe_terminal_step_reloads(&self) {
-        self.observe_terminal_step_reload.store(true, Ordering::Release);
+        self.observe_terminal_step_reload
+            .store(true, Ordering::Release);
     }
 
     /// Last terminal step returned by a by-ID read on this reference store.
@@ -153,8 +154,10 @@ impl InMemoryJobRepository {
     /// Test observation only; reads of logical history are not included.
     #[must_use]
     pub fn observed_terminal_step_reload(&self) -> Option<StepExecution> {
-        self.terminal_step_reload.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.terminal_step_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Loses the next terminal step ACK and returns its pre-commit record
@@ -2729,12 +2732,23 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         id: StepExecutionId,
     ) -> BoxFuture<'_, Result<Option<StepExecution>, RepositoryError>> {
         Box::pin(async move {
-            let step = if self.repository.stale_step_read_ready.load(Ordering::Acquire) {
-                let mut stale = self.repository.stale_step_read.lock()
+            let step = if self
+                .repository
+                .stale_step_read_ready
+                .load(Ordering::Acquire)
+            {
+                let mut stale = self
+                    .repository
+                    .stale_step_read
+                    .lock()
                     .map_err(|_| RepositoryError::Unavailable)?;
                 if stale.as_ref().is_some_and(|record| record.id() == id) {
-                    self.repository.stale_step_read_observed.store(true, Ordering::Release);
-                    self.repository.stale_step_read_ready.store(false, Ordering::Release);
+                    self.repository
+                        .stale_step_read_observed
+                        .store(true, Ordering::Release);
+                    self.repository
+                        .stale_step_read_ready
+                        .store(false, Ordering::Release);
                     stale.take()
                 } else {
                     self.staged.step_executions.get(&id).cloned()
@@ -2742,13 +2756,24 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             } else {
                 self.staged.step_executions.get(&id).cloned()
             };
-            if self.repository.observe_terminal_step_reload.load(Ordering::Acquire)
+            if self
+                .repository
+                .observe_terminal_step_reload
+                .load(Ordering::Acquire)
                 && let Some(step) = step.as_ref()
-                && matches!(step.metadata().status(),
-                    BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped |
-                    BatchStatus::Unknown | BatchStatus::Abandoned)
+                && matches!(
+                    step.metadata().status(),
+                    BatchStatus::Completed
+                        | BatchStatus::Failed
+                        | BatchStatus::Stopped
+                        | BatchStatus::Unknown
+                        | BatchStatus::Abandoned
+                )
             {
-                *self.repository.terminal_step_reload.lock()
+                *self
+                    .repository
+                    .terminal_step_reload
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step.clone());
             }
             Ok(step)
@@ -4312,18 +4337,34 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .lose_next_step_terminal_ack
                     .swap(false, Ordering::AcqRel);
-            if terminal_unknown && self.repository.stale_terminal_ack_read.swap(false, Ordering::AcqRel) {
+            if terminal_unknown
+                && self
+                    .repository
+                    .stale_terminal_ack_read
+                    .swap(false, Ordering::AcqRel)
+            {
                 let previous = staged.step_executions.iter().find_map(|(id, next)| {
                     let old = current.step_executions.get(id)?;
-                    (old != next && matches!(next.metadata().status(),
-                        BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped |
-                        BatchStatus::Unknown | BatchStatus::Abandoned))
-                        .then(|| old.clone())
+                    (old != next
+                        && matches!(
+                            next.metadata().status(),
+                            BatchStatus::Completed
+                                | BatchStatus::Failed
+                                | BatchStatus::Stopped
+                                | BatchStatus::Unknown
+                                | BatchStatus::Abandoned
+                        ))
+                    .then(|| old.clone())
                 });
                 let ready = previous.is_some();
-                *self.repository.stale_step_read.lock()
+                *self
+                    .repository
+                    .stale_step_read
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
-                self.repository.stale_step_read_ready.store(ready, Ordering::Release);
+                self.repository
+                    .stale_step_read_ready
+                    .store(ready, Ordering::Release);
             }
             *current = staged;
             let partition_unknown = self.aggregated_partition_parent
@@ -4351,11 +4392,22 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 self.repository
                     .terminal_ack_loss_observed
                     .store(true, Ordering::Release);
-                if self.repository.reject_terminal_ack_inspection.swap(false, Ordering::AcqRel) {
-                    self.repository.reject_next_begin.store(true, Ordering::Release);
+                if self
+                    .repository
+                    .reject_terminal_ack_inspection
+                    .swap(false, Ordering::AcqRel)
+                {
+                    self.repository
+                        .reject_next_begin
+                        .store(true, Ordering::Release);
                 }
             }
-            if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown || job_unknown {
+            if partition_unknown
+                || repeat_unknown
+                || fork_unknown
+                || terminal_unknown
+                || job_unknown
+            {
                 return Err(RepositoryError::CommitOutcomeUnknown);
             }
             Ok(())

@@ -47,10 +47,9 @@ use oxide_batch::{
     InMemoryFaultState, InMemoryJobRepository, InheritedStepProgress, ItemListenerContext,
     ItemListenerSet, ItemProcessor, ItemReader, ItemWriter, JobExecutionId, JobInstanceId,
     JobLauncher, JobName, JobParameters, JobRepository, LifecycleEvent, LifecycleEventKind,
-    LifecycleEventSink,
-    ListenerError, NodeId, ProcessContext, ProcessListener, ProcessOutcome, ProcessorError,
-    ReadContext, ReadListener, ReadOutcome, ReaderError, RepeatCallbackError, RepeatContext,
-    RepeatDefinition, RepeatId, RepeatInterceptor, RepeatInterceptorDefinition,
+    LifecycleEventSink, ListenerError, NodeId, ProcessContext, ProcessListener, ProcessOutcome,
+    ProcessorError, ReadContext, ReadListener, ReadOutcome, ReaderError, RepeatCallbackError,
+    RepeatContext, RepeatDefinition, RepeatId, RepeatInterceptor, RepeatInterceptorDefinition,
     RepeatInterceptorId, RepeatInterceptorKind, RepeatInterceptorRegistration, RepeatPolicy,
     RepeatPolicyConfiguration, RepeatPolicyDefinition, RepeatPolicyKind, RepeatPolicyOutcome,
     RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema, RetryCounts,
@@ -1534,7 +1533,10 @@ fn direct_unknown_blocks_reuse_without_new_component_work() {
         let trace = Trace::default();
         let (writer, batches) = Writer::new(trace.clone());
         let writer = if writer_unknown {
-            writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit))
+            writer.failing(
+                1,
+                WriterError::with_category(FailureCategory::UnknownCommit),
+            )
         } else {
             writer
         };
@@ -1545,8 +1547,12 @@ fn direct_unknown_blocks_reuse_without_new_component_work() {
             transactions.failing_commit(ChunkTransactionError::CommitOutcomeUnknown)
         };
         let mut step = ChunkStep::new(
-            step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
-            Processor::new(trace.clone()), writer, Arc::new(transactions),
+            step_name(),
+            chunk_size(1),
+            Reader::new([1, 1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer,
+            Arc::new(transactions),
             Arc::new(Completion),
         );
         let (_, stop) = StopSource::new();
@@ -1570,7 +1576,9 @@ fn direct_known_rollback_allows_reuse() {
     let trace = Trace::default();
     let (writer, batches) = Writer::new(trace.clone());
     let mut step = ChunkStep::new(
-        step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
+        step_name(),
+        chunk_size(1),
+        Reader::new([1, 1], trace.clone()),
         Processor::new(trace.clone()),
         writer.failing(1, WriterError::new()),
         Arc::new(Transactions::new(trace.clone())),
@@ -1594,29 +1602,45 @@ async fn direct_unknown_cannot_be_cleared_by_job_binding() {
     let trace = Trace::default();
     let (writer, _) = Writer::new(trace.clone());
     let mut step = ChunkStep::new(
-        step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
+        step_name(),
+        chunk_size(1),
+        Reader::new([1, 1], trace.clone()),
         Processor::new(trace.clone()),
-        writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit)),
+        writer.failing(
+            1,
+            WriterError::with_category(FailureCategory::UnknownCommit),
+        ),
         Arc::new(Transactions::new(trace.clone())),
         Arc::new(Completion),
     );
     let (_, stop) = StopSource::new();
-    assert_eq!(step.execute(&correlation(), &stop).await.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(
+        step.execute(&correlation(), &stop).await.outcome(),
+        ChunkExecutionOutcome::Unknown
+    );
     let prior = trace.entries();
     let mut job = ChunkJob::new(
         JobName::new("direct_unknown_binding").expect("valid name"),
         step,
         DefinitionRevision::new("v1").expect("valid revision"),
         &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
-    ).expect("valid chunk job");
+    )
+    .expect("valid chunk job");
     let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
     let ids = DeterministicIds::new(NonZeroU64::MIN);
     let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
     let report = JobLauncher::new(&repository, &clock, &ids)
-        .launch_chunk(&mut job, &JobParameters::new(), &stop).await
+        .launch_chunk(&mut job, &JobParameters::new(), &stop)
+        .await
         .expect("blocked report");
-    assert_eq!(report.launch().outcome(), oxide_batch::TaskletExecutionOutcome::Unknown);
-    assert_eq!(report.chunk().expect("chunk report").outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(
+        report.launch().outcome(),
+        oxide_batch::TaskletExecutionOutcome::Unknown
+    );
+    assert_eq!(
+        report.chunk().expect("chunk report").outcome(),
+        ChunkExecutionOutcome::Unknown
+    );
     assert_eq!(trace.entries(), prior);
 }
 
@@ -2106,59 +2130,110 @@ async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault)
     fault.inject(&repository);
     let result = launcher.launch_chunk(&mut job, &parameters, &stop).await;
     assert_eq!(repository.terminal_ack_loss_observed(), fault.loses_ack());
-    assert_eq!(repository.stale_terminal_ack_read_observed(), matches!(fault, UnknownPersistenceFault::StepAckMismatch));
+    assert_eq!(
+        repository.stale_terminal_ack_read_observed(),
+        matches!(fault, UnknownPersistenceFault::StepAckMismatch)
+    );
     let report = match (fault, result) {
-        (UnknownPersistenceFault::StepReject | UnknownPersistenceFault::StepAckInspectionFailure | UnknownPersistenceFault::StepAckMismatch,
-            Err(LaunchError::UnknownStepPersistence { step_execution_id, cause })) => {
-            let (expected_step, expected_cause) = if matches!(fault, UnknownPersistenceFault::StepReject) {
-                (BatchStatus::Started, LaunchError::Repository(RepositoryError::Unavailable))
-            } else if matches!(fault, UnknownPersistenceFault::StepAckMismatch) {
-                (BatchStatus::Unknown, LaunchError::Repository(RepositoryError::CommitOutcomeUnknown))
-            } else {
-                (BatchStatus::Unknown, LaunchError::CommitReconciliation {
-                    cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
-                })
-            };
+        (
+            UnknownPersistenceFault::StepReject
+            | UnknownPersistenceFault::StepAckInspectionFailure
+            | UnknownPersistenceFault::StepAckMismatch,
+            Err(LaunchError::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            }),
+        ) => {
+            let (expected_step, expected_cause) =
+                if matches!(fault, UnknownPersistenceFault::StepReject) {
+                    (
+                        BatchStatus::Started,
+                        LaunchError::Repository(RepositoryError::Unavailable),
+                    )
+                } else if matches!(fault, UnknownPersistenceFault::StepAckMismatch) {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::Repository(RepositoryError::CommitOutcomeUnknown),
+                    )
+                } else {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::CommitReconciliation {
+                            cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
+                        },
+                    )
+                };
             assert_eq!(*cause, expected_cause);
             let mut inspection = repository.begin().await.expect("fresh inspection");
-            let step = inspection.get_step_execution(step_execution_id).await
-                .expect("read step").expect("step exists");
-            let parent = inspection.get_job_execution(step.job_execution_id()).await
-                .expect("read job").expect("job exists");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let parent = inspection
+                .get_job_execution(step.job_execution_id())
+                .await
+                .expect("read job")
+                .expect("job exists");
             assert_eq!(step.metadata().status(), expected_step);
             assert_eq!(parent.metadata().status(), BatchStatus::Started);
             inspection.rollback().await.expect("close inspection");
             None
         }
-        (UnknownPersistenceFault::JobReject | UnknownPersistenceFault::JobAckInspectionFailure,
-            Err(LaunchError::UnknownJobFinalization { job_execution_id, step_execution_id, cause })) => {
-            let (expected_job, expected_cause) = if matches!(fault, UnknownPersistenceFault::JobReject) {
-                (BatchStatus::Started, LaunchError::Repository(RepositoryError::Unavailable))
-            } else {
-                (BatchStatus::Unknown, LaunchError::CommitReconciliation {
-                    cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
-                })
-            };
+        (
+            UnknownPersistenceFault::JobReject | UnknownPersistenceFault::JobAckInspectionFailure,
+            Err(LaunchError::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause,
+            }),
+        ) => {
+            let (expected_job, expected_cause) =
+                if matches!(fault, UnknownPersistenceFault::JobReject) {
+                    (
+                        BatchStatus::Started,
+                        LaunchError::Repository(RepositoryError::Unavailable),
+                    )
+                } else {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::CommitReconciliation {
+                            cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
+                        },
+                    )
+                };
             assert_eq!(*cause, expected_cause);
             let mut inspection = repository.begin().await.expect("fresh inspection");
-            let step = inspection.get_step_execution(step_execution_id).await
-                .expect("read step").expect("step exists");
-            let parent = inspection.get_job_execution(job_execution_id).await
-                .expect("read job").expect("job exists");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let parent = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
             assert_eq!(step.job_execution_id(), job_execution_id);
             assert_eq!(step.metadata().status(), BatchStatus::Unknown);
             assert_eq!(parent.metadata().status(), expected_job);
             inspection.rollback().await.expect("close inspection");
             None
         }
-        (UnknownPersistenceFault::None | UnknownPersistenceFault::StepAck | UnknownPersistenceFault::JobAck,
-            Ok(report)) => Some(report),
+        (
+            UnknownPersistenceFault::None
+            | UnknownPersistenceFault::StepAck
+            | UnknownPersistenceFault::JobAck,
+            Ok(report),
+        ) => Some(report),
         _ => panic!("unexpected standalone UNKNOWN persistence result"),
     };
     let Some(report) = report else {
         assert!(matches!(
             launcher.launch_chunk(&mut job, &parameters, &stop).await,
-            Err(LaunchError::Repository(RepositoryError::ExecutionAlreadyActive { .. }))
+            Err(LaunchError::Repository(
+                RepositoryError::ExecutionAlreadyActive { .. }
+            ))
         ));
         assert_eq!(trace.count("writer"), 1);
         assert_eq!(trace.count("rollback"), 0);
@@ -2166,10 +2241,16 @@ async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault)
     };
 
     let mut inspection = repository.begin().await.expect("fresh inspection");
-    let durable_step = inspection.get_step_execution(report.launch().step_execution().id()).await
-        .expect("read step").expect("step exists");
-    let durable_job = inspection.get_job_execution(report.launch().job_execution().id()).await
-        .expect("read job").expect("job exists");
+    let durable_step = inspection
+        .get_step_execution(report.launch().step_execution().id())
+        .await
+        .expect("read step")
+        .expect("step exists");
+    let durable_job = inspection
+        .get_job_execution(report.launch().job_execution().id())
+        .await
+        .expect("read job")
+        .expect("job exists");
     assert_eq!(&durable_step, report.launch().step_execution());
     assert_eq!(&durable_job, report.launch().job_execution());
     inspection.rollback().await.expect("close inspection");
@@ -2441,7 +2522,10 @@ impl UnknownPersistenceFault {
                 repository.inject_next_job_terminal_commit_unknown();
             }
         }
-        if matches!(self, Self::StepAckInspectionFailure | Self::JobAckInspectionFailure) {
+        if matches!(
+            self,
+            Self::StepAckInspectionFailure | Self::JobAckInspectionFailure
+        ) {
             repository.inject_next_terminal_ack_inspection_failure();
         }
     }
@@ -2449,7 +2533,11 @@ impl UnknownPersistenceFault {
     const fn loses_ack(self) -> bool {
         matches!(
             self,
-            Self::StepAck | Self::JobAck | Self::StepAckInspectionFailure | Self::StepAckMismatch | Self::JobAckInspectionFailure
+            Self::StepAck
+                | Self::JobAck
+                | Self::StepAckInspectionFailure
+                | Self::StepAckMismatch
+                | Self::JobAckInspectionFailure
         )
     }
 }
@@ -2468,9 +2556,19 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         (false, true, true, UnknownPersistenceFault::StepAck),
         (true, true, true, UnknownPersistenceFault::JobReject),
         (true, true, true, UnknownPersistenceFault::JobAck),
-        (false, true, true, UnknownPersistenceFault::StepAckInspectionFailure),
+        (
+            false,
+            true,
+            true,
+            UnknownPersistenceFault::StepAckInspectionFailure,
+        ),
         (false, true, true, UnknownPersistenceFault::StepAckMismatch),
-        (true, true, true, UnknownPersistenceFault::JobAckInspectionFailure),
+        (
+            true,
+            true,
+            true,
+            UnknownPersistenceFault::JobAckInspectionFailure,
+        ),
     ] {
         let trace = Trace::default();
         let (writer, _batches) = Writer::new(trace.clone());
@@ -2542,70 +2640,146 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         let parameters = JobParameters::new();
         persistence_fault.inject(&repository);
         let result = launcher.launch(&job, &parameters, &stop).await;
-        assert_eq!(repository.terminal_ack_loss_observed(), persistence_fault.loses_ack());
-        assert_eq!(repository.stale_terminal_ack_read_observed(), matches!(persistence_fault, UnknownPersistenceFault::StepAckMismatch));
-        if matches!(persistence_fault,
-            UnknownPersistenceFault::StepReject | UnknownPersistenceFault::JobReject |
-            UnknownPersistenceFault::StepAckInspectionFailure | UnknownPersistenceFault::StepAckMismatch | UnknownPersistenceFault::JobAckInspectionFailure
+        assert_eq!(
+            repository.terminal_ack_loss_observed(),
+            persistence_fault.loses_ack()
+        );
+        assert_eq!(
+            repository.stale_terminal_ack_read_observed(),
+            matches!(persistence_fault, UnknownPersistenceFault::StepAckMismatch)
+        );
+        if matches!(
+            persistence_fault,
+            UnknownPersistenceFault::StepReject
+                | UnknownPersistenceFault::JobReject
+                | UnknownPersistenceFault::StepAckInspectionFailure
+                | UnknownPersistenceFault::StepAckMismatch
+                | UnknownPersistenceFault::JobAckInspectionFailure
         ) {
             let mut inspection = repository.begin().await.expect("fresh inspection");
             let job_execution_id = match (persistence_fault, result) {
-                (UnknownPersistenceFault::StepReject, Err(FlowRuntimeError::UnknownStepPersistence {
-                    step_execution_id, cause,
-                })) => {
-                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
-                    let step = inspection.get_step_execution(step_execution_id).await
-                        .expect("read step").expect("step exists");
+                (
+                    UnknownPersistenceFault::StepReject,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        cause,
+                    }),
+                ) => {
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Started);
                     step.job_execution_id()
                 }
-                (UnknownPersistenceFault::JobReject, Err(FlowRuntimeError::UnknownJobFinalization {
-                    job_execution_id, confirmed_unknown: true, prior, diagnostic, cause,
-                })) => {
+                (
+                    UnknownPersistenceFault::JobReject,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: true,
+                        prior,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
                     assert!(prior.is_none());
-                    assert!(matches!(diagnostic.as_deref(), Some(oxide_batch::FlowFailure::Repeat { .. })));
-                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
-                    let step = inspection.flow_step_execution(job_execution_id, &node).await
-                        .expect("read step").expect("step exists");
+                    assert!(matches!(
+                        diagnostic.as_deref(),
+                        Some(oxide_batch::FlowFailure::Repeat { .. })
+                    ));
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .flow_step_execution(job_execution_id, &node)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Unknown);
                     job_execution_id
                 }
-                (UnknownPersistenceFault::StepAckMismatch, Err(FlowRuntimeError::UnknownStepPersistence {
-                    step_execution_id, cause,
-                })) => {
-                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown));
-                    let step = inspection.get_step_execution(step_execution_id).await
-                        .expect("read step").expect("step exists");
+                (
+                    UnknownPersistenceFault::StepAckMismatch,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        cause,
+                    }),
+                ) => {
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Unknown);
                     step.job_execution_id()
                 }
-                (UnknownPersistenceFault::StepAckInspectionFailure, Err(FlowRuntimeError::UnknownStepPersistence {
-                    step_execution_id, cause,
-                })) => {
-                    assert!(matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
-                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable)));
-                    let step = inspection.get_step_execution(step_execution_id).await
-                        .expect("read step").expect("step exists");
+                (
+                    UnknownPersistenceFault::StepAckInspectionFailure,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        cause,
+                    }),
+                ) => {
+                    assert!(
+                        matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
+                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Unknown);
                     step.job_execution_id()
                 }
-                (UnknownPersistenceFault::JobAckInspectionFailure, Err(FlowRuntimeError::UnknownJobFinalization {
-                    job_execution_id, confirmed_unknown: true, prior, diagnostic, cause,
-                })) => {
+                (
+                    UnknownPersistenceFault::JobAckInspectionFailure,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: true,
+                        prior,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
                     assert!(prior.is_none());
-                    assert!(matches!(diagnostic.as_deref(), Some(oxide_batch::FlowFailure::Repeat { .. })));
-                    assert!(matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
-                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable)));
-                    let step = inspection.flow_step_execution(job_execution_id, &node).await
-                        .expect("read step").expect("step exists");
+                    assert!(matches!(
+                        diagnostic.as_deref(),
+                        Some(oxide_batch::FlowFailure::Repeat { .. })
+                    ));
+                    assert!(
+                        matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
+                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    );
+                    let step = inspection
+                        .flow_step_execution(job_execution_id, &node)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Unknown);
                     job_execution_id
                 }
                 _ => panic!("terminal rejection must preserve the original uncertainty"),
             };
-            let durable_job = inspection.get_job_execution(job_execution_id).await
-                .expect("read job").expect("job exists");
-            let expected_job_status = if matches!(persistence_fault, UnknownPersistenceFault::JobAckInspectionFailure) {
+            let durable_job = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
+            let expected_job_status = if matches!(
+                persistence_fault,
+                UnknownPersistenceFault::JobAckInspectionFailure
+            ) {
                 BatchStatus::Unknown
             } else {
                 BatchStatus::Started
@@ -2614,7 +2788,9 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
             inspection.rollback().await.expect("close inspection");
             assert!(matches!(
                 launcher.launch(&job, &parameters, &stop).await,
-                Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive { .. }))
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive { .. }
+                ))
             ));
             assert_eq!(trace.count("writer"), 1);
             assert_eq!(trace.count("rollback"), 0);
@@ -2622,10 +2798,16 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         }
         let report = result.expect("unknown flow produces a report");
         let mut inspection = repository.begin().await.expect("fresh inspection");
-        let durable_job = inspection.get_job_execution(report.job_execution().id()).await
-            .expect("read job").expect("job exists");
-        let durable_step = inspection.flow_step_execution(durable_job.id(), &node).await
-            .expect("read step").expect("step exists");
+        let durable_job = inspection
+            .get_job_execution(report.job_execution().id())
+            .await
+            .expect("read job")
+            .expect("job exists");
+        let durable_step = inspection
+            .flow_step_execution(durable_job.id(), &node)
+            .await
+            .expect("read step")
+            .expect("step exists");
         assert_eq!(durable_job.metadata().status(), BatchStatus::Unknown);
         assert_eq!(durable_step.metadata().status(), BatchStatus::Unknown);
         assert_eq!(&durable_job, report.job_execution());

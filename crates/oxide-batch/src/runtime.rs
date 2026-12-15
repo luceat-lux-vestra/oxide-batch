@@ -1268,7 +1268,9 @@ impl<'a> JobLauncher<'a> {
         let after_job_failures = self
             .run_after_job(&job.listeners, context, outcome)
             .await
-            .map_err(|error| error.job_finalization(started_job.id(), step_execution.id(), outcome))?;
+            .map_err(|error| {
+                error.job_finalization(started_job.id(), step_execution.id(), outcome)
+            })?;
         if !after_job_failures.is_empty() {
             if original_outcome.is_none() && outcome != TaskletExecutionOutcome::Unknown {
                 original_outcome = Some(outcome);
@@ -1294,7 +1296,9 @@ impl<'a> JobLauncher<'a> {
                 &graph.correlation,
             )
             .await
-            .map_err(|error| error.job_finalization(started_job.id(), step_execution.id(), outcome))?;
+            .map_err(|error| {
+                error.job_finalization(started_job.id(), step_execution.id(), outcome)
+            })?;
 
         Ok(LaunchReport {
             instance: graph.instance,
@@ -1605,11 +1609,18 @@ impl<'a> JobLauncher<'a> {
         match unit.commit().await {
             Ok(()) => {}
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                let mut inspection = self.repository.begin().await
+                let mut inspection = self
+                    .repository
+                    .begin()
+                    .await
                     .map_err(|error| LaunchError::from(error).reconciliation())?;
-                let durable = inspection.get_job_execution(job.id()).await
+                let durable = inspection
+                    .get_job_execution(job.id())
+                    .await
                     .map_err(|error| LaunchError::from(error).reconciliation())?;
-                inspection.rollback().await
+                inspection
+                    .rollback()
+                    .await
                     .map_err(|error| LaunchError::from(error).reconciliation())?;
                 if durable.as_ref() != Some(&job) {
                     return Err(RepositoryError::CommitOutcomeUnknown.into());
@@ -1647,7 +1658,12 @@ impl<'a> JobLauncher<'a> {
         match unit.commit().await {
             Ok(()) => {}
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                if self.reload_step(step.id()).await.map_err(LaunchError::reconciliation)? != step {
+                if self
+                    .reload_step(step.id())
+                    .await
+                    .map_err(LaunchError::reconciliation)?
+                    != step
+                {
                     return Err(RepositoryError::CommitOutcomeUnknown.into());
                 }
             }

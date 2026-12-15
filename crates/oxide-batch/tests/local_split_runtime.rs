@@ -1026,24 +1026,38 @@ async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<d
                 prior: Some(prior),
                 cause,
                 ..
-            }) = result else {
+            }) = result
+            else {
                 return Err("job rejection discarded split UNKNOWN evidence".into());
             };
-            assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
-            assert!(matches!(*prior, FlowRuntimeError::SplitSiblingUnknown { sibling }
-                if matches!(*sibling, FlowRuntimeError::Repository(RepositoryError::Identifier(_)))));
+            assert_eq!(
+                *cause,
+                FlowRuntimeError::Repository(RepositoryError::Unavailable)
+            );
+            assert!(
+                matches!(*prior, FlowRuntimeError::SplitSiblingUnknown { sibling }
+                if matches!(*sibling, FlowRuntimeError::Repository(RepositoryError::Identifier(_))))
+            );
             let mut unit = repository.begin().await?;
-            let durable = unit.get_job_execution(job_execution_id).await?.ok_or("job missing")?;
-            let step = unit.flow_step_execution(job_execution_id, &NodeId::new("first")?).await?
+            let durable = unit
+                .get_job_execution(job_execution_id)
+                .await?
+                .ok_or("job missing")?;
+            let step = unit
+                .flow_step_execution(job_execution_id, &NodeId::new("first")?)
+                .await?
                 .ok_or("UNKNOWN branch missing")?;
             assert_eq!(durable.metadata().status(), BatchStatus::Started);
             assert_eq!(step.metadata().status(), BatchStatus::Unknown);
             unit.rollback().await?;
             assert!(matches!(
                 launcher.launch(&job, &JobParameters::new(), &stop).await,
-                Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
-                    status: BatchStatus::Started, ..
-                }))
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Started,
+                        ..
+                    }
+                ))
             ));
             assert_eq!(first_calls.load(Ordering::SeqCst), 1);
             assert_eq!(second_calls.load(Ordering::SeqCst), 1);
