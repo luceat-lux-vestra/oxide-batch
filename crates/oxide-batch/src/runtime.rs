@@ -1302,12 +1302,7 @@ impl<'a> JobLauncher<'a> {
             Self::terminal_status_for_exit(plan, outcome, step_execution.metadata().exit_status())?
         };
         let job_execution = self
-            .finish_job(
-                &started_job,
-                job_status,
-                job_failure,
-                &graph.correlation,
-            )
+            .finish_job(&started_job, job_status, job_failure, &graph.correlation)
             .await
             .map_err(|error| {
                 error.job_finalization(started_job.id(), step_execution.id(), outcome)
