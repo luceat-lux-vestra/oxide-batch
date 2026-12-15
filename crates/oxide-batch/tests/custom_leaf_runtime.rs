@@ -902,6 +902,81 @@ async fn custom_leaf_retry_exhaustion_reuses_classified_failure() -> Result<(), 
     Ok(())
 }
 
+#[tokio::test]
+async fn custom_leaf_invalid_state_survives_listener_id_exhaustion() -> Result<(), Box<dyn Error>> {
+    let policy = retry_policy()?;
+    let revision = ComponentRevision::new("listener-v1")?;
+    let (name, id, plan) = node(
+        "custom-leaf-invalid-state-id-exhaustion",
+        Some(revision.clone()),
+        Some(policy.clone()),
+    )?;
+    let state = Arc::new(InMemoryFaultState::new_custom_leaf(
+        policy.retry_state_limit(),
+        RetryStateLimit::new(1)?,
+    ));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        state,
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        Arc::new(OutcomeHandler(Mode::WrongState)),
+    )
+    .with_fault_runtime(runtime)
+    .with_listener(revision, Arc::new(FailOnFailedAfter));
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let (clock, ids, repository) = infrastructure();
+    // One job boundary ID and one for invalid-state validation. The handler
+    // returned Ok, so no fault classification summary was allocated.
+    let limited = LimitedFailureIds {
+        delegate: ids.as_ref(),
+        remaining: AtomicUsize::new(2),
+    };
+    let events = UnknownDiagnosticSink::default();
+    let (_, stop) = StopSource::new();
+    let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+        .with_event_sink(&events)
+        .launch(&job, &JobParameters::new(), &stop)
+        .await?;
+    assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        report.job_execution().metadata().status(),
+        BatchStatus::Failed
+    );
+    assert_eq!(
+        report.step_executions()[0].metadata().status(),
+        BatchStatus::Failed
+    );
+    assert_eq!(report.listener_failures(), []);
+    let fallback = events.missing_diagnostic_events();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].job_execution_id(), report.job_execution().id());
+    assert_eq!(fallback[0].source_node_id(), &id);
+    assert_eq!(
+        fallback[0].source_step_execution_id(),
+        Some(report.step_executions()[0].id())
+    );
+    let mut unit = repository.begin().await?;
+    assert_eq!(
+        unit.get_job_execution(report.job_execution().id()).await?,
+        Some(report.job_execution().clone())
+    );
+    let durable = unit
+        .latest_flow_step(report.instance().id(), &id)
+        .await?
+        .ok_or("custom-leaf step missing")?;
+    assert_eq!(durable.execution(), &report.step_executions()[0]);
+    assert!(durable.context().is_none());
+    unit.rollback().await?;
+    Ok(())
+}
+
 // Derive the independent fixture owner and original no-checkpoint key
 // without using the runtime's private retry-key helper.
 fn initial_retry_identity(
