@@ -1571,6 +1571,122 @@ fn direct_unknown_blocks_reuse_without_new_component_work() {
     }
 }
 
+struct RecordingAttemptPolicy(Trace);
+
+impl oxide_batch::CompletionPolicy for RecordingAttemptPolicy {
+    fn begin_chunk(&self) {
+        self.0.record("policy_begin");
+    }
+
+    fn is_complete(&self, _items_read: oxide_batch::ChunkCount) -> bool {
+        false
+    }
+
+    fn end_chunk(&self, outcome: oxide_batch::ChunkAttemptOutcome) {
+        self.0.record(format!("policy_end:{outcome:?}"));
+    }
+}
+
+struct SuspendAttemptCleanup(Trace);
+
+impl ChunkListener for SuspendAttemptCleanup {
+    fn before_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+        outcome: oxide_batch::ChunkAttemptOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        self.0.record(format!("cleanup_pending:{outcome:?}"));
+        Box::pin(std::future::pending())
+    }
+}
+
+impl oxide_batch::RetryListener for SuspendAttemptCleanup {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.0.record("retry_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn dropped_attempt_cleanup_preserves_established_policy_disposition() {
+    for (writer_failure, retry, expected) in [
+        (false, false, "Committed"),
+        (true, false, "RolledBack"),
+        (true, true, "RolledBack"),
+    ] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let writer = if writer_failure {
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout))
+        } else {
+            writer
+        };
+        let listener = Arc::new(SuspendAttemptCleanup(trace.clone()));
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer,
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_completion_policy(Arc::new(RecordingAttemptPolicy(trace.clone())))
+        .with_chunk_listener(listener.clone());
+        if retry {
+            step = step
+                .with_fault_runtime(runtime(
+                    policy(
+                        [rule(
+                            FaultPhase::Write,
+                            FailureCategory::Timeout,
+                            FaultAction::retry(),
+                        )],
+                        3,
+                        0,
+                        BackoffPolicy::none(),
+                    ),
+                    Arc::new(RecordingSleeper::new()),
+                    ChunkDeliveryMode::AtLeastOnce,
+                ))
+                .with_item_listeners(
+                    ItemListenerSet::new()
+                        .with_retry_listener(listener)
+                        .expect("bounded registration"),
+                );
+        }
+        let (_, stop) = StopSource::new();
+        let correlation = correlation();
+        {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(execution.as_mut(), &mut context).is_pending());
+            if retry {
+                assert_eq!(trace.count("retry_cleanup_pending"), 1);
+            } else {
+                assert_eq!(trace.count(&format!("cleanup_pending:{expected}")), 1);
+            }
+            assert_eq!(trace.count("policy_begin"), 1);
+            assert_eq!(trace.count(&format!("policy_end:{expected}")), 0);
+        }
+        assert_eq!(trace.count(&format!("policy_end:{expected}")), 1);
+        assert_eq!(trace.count("policy_end:Unknown"), 0);
+        assert_eq!(trace.count("commit"), usize::from(!writer_failure));
+        assert_eq!(trace.count("rollback"), usize::from(writer_failure));
+    }
+}
+
 struct SuspendUnknownCleanup {
     trace: Trace,
 }

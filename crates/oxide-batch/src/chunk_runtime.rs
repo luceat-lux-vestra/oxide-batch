@@ -2276,7 +2276,7 @@ where
     // once one has) owes exactly one `begin_chunk`/`end_chunk` pair,
     // regardless of what happens afterward in this attempt -- see the
     // lifecycle contract on `CompletionPolicy::begin_chunk`.
-    let policy_attempt = CompletionPolicyAttempt::begin(components.completion_policy);
+    let mut policy_attempt = CompletionPolicyAttempt::begin(components.completion_policy);
 
     let verdict = 'body: {
         if policy_attempt.begin_panicked() {
@@ -2334,7 +2334,17 @@ where
             .await
         }
         Verdict::Retry(request) => {
-            schedule_retry(components, scope, buffer, state, transaction, request, emit).await
+            schedule_retry(
+                components,
+                scope,
+                buffer,
+                state,
+                transaction,
+                request,
+                emit,
+                &mut policy_attempt,
+            )
+            .await
         }
         Verdict::Replay => match transaction.rollback().await {
             Ok(()) => AttemptResult::Replay,
@@ -2348,6 +2358,21 @@ where
             Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
         },
     };
+    let disposition = match &result {
+        AttemptResult::Committed { .. } => ChunkAttemptOutcome::Committed,
+        AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped)
+        | AttemptResult::RolledBackStopped(_) => ChunkAttemptOutcome::Stopped,
+        AttemptResult::Replay | AttemptResult::RolledBack(_) => ChunkAttemptOutcome::RolledBack,
+        AttemptResult::RollbackFailed(_) | AttemptResult::Unknown => ChunkAttemptOutcome::Unknown,
+    };
+    policy_attempt.record(disposition);
+    // The commit already superseded durable retry keys. Record its disposition
+    // before pruning process-local bookkeeping, which can suspend.
+    if matches!(&result, AttemptResult::Committed { .. })
+        && let Some(fault) = components.fault
+    {
+        let _ = fault.state().clear_resolved().await;
+    }
     (result, policy_attempt)
 }
 
@@ -3136,12 +3161,6 @@ where
             state.no_rollback_count = state
                 .no_rollback_count
                 .saturating_add(accepted.no_rollbacks());
-            // The commit that advanced the checkpoint superseded every retry
-            // key of the previous generation, so the durable clear is already
-            // authoritative and this only prunes process-local bookkeeping.
-            if let Some(fault) = components.fault {
-                let _ = fault.state().clear_resolved().await;
-            }
             AttemptResult::Committed { counts, receipt }
         }
         Err(
@@ -3164,7 +3183,7 @@ where
 /// Rolls back, reserves the retry ordinal durably, then waits for backoff.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the retry scope needs components, scope, buffer, state, transaction, request, and events"
+    reason = "retry needs components, scope, buffer, state, transaction, request, events, and policy lifecycle"
 )]
 async fn schedule_retry<I, O, E, P, W>(
     components: &Components<'_, I, O, P, W>,
@@ -3174,6 +3193,7 @@ async fn schedule_retry<I, O, E, P, W>(
     transaction: &mut dyn ChunkTransaction,
     request: RetryRequest,
     emit: &mut E,
+    policy_attempt: &mut CompletionPolicyAttempt<'_>,
 ) -> AttemptResult
 where
     I: Send + Sync,
@@ -3194,6 +3214,8 @@ where
         }
         Err(_) => return AttemptResult::RollbackFailed(None),
     }
+    // Rollback is known even if reservation, callbacks, or backoff are dropped.
+    policy_attempt.record(ChunkAttemptOutcome::RolledBack);
     let listener_context =
         ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
 
@@ -3789,15 +3811,14 @@ fn invoke_completion_policy_end(
 /// without the runtime later owing a matching `end_chunk`.
 ///
 /// Dropping an attempt that began successfully but was never explicitly
-/// [`finish`](Self::finish)ed -- reachable only by a future bug in this
-/// module, never by any call path today -- still invokes `end_chunk`, with
-/// [`ChunkAttemptOutcome::Unknown`] standing in for whatever outcome was
-/// never reported. A missed call site therefore fails safe (a possibly
-/// imprecise outcome) rather than silently leaking the lifecycle.
+/// [`finish`](Self::finish)ed (including cancellation during async cleanup)
+/// still invokes `end_chunk` with its last recorded disposition, or
+/// [`ChunkAttemptOutcome::Unknown`] if no disposition was established.
 struct CompletionPolicyAttempt<'a> {
     policy: Option<&'a dyn CompletionPolicy>,
     began: bool,
     finished: bool,
+    disposition: Option<ChunkAttemptOutcome>,
 }
 
 impl<'a> CompletionPolicyAttempt<'a> {
@@ -3815,6 +3836,7 @@ impl<'a> CompletionPolicyAttempt<'a> {
             policy,
             began,
             finished: false,
+            disposition: None,
         }
     }
 
@@ -3827,6 +3849,7 @@ impl<'a> CompletionPolicyAttempt<'a> {
             policy,
             began: false,
             finished: false,
+            disposition: None,
         }
     }
 
@@ -3835,6 +3858,11 @@ impl<'a> CompletionPolicyAttempt<'a> {
     /// all, which also leaves nothing owed but is not a failure.
     const fn begin_panicked(&self) -> bool {
         self.policy.is_some() && !self.began
+    }
+
+    /// Records an established disposition before any further suspension.
+    fn record(&mut self, outcome: ChunkAttemptOutcome) {
+        self.disposition = Some(outcome);
     }
 
     /// Calls `end_chunk` with `outcome`, exactly once, only when this
@@ -3857,6 +3885,9 @@ impl Drop for CompletionPolicyAttempt<'_> {
         if self.finished || !self.began {
             return;
         }
-        let _ = invoke_completion_policy_end(self.policy, ChunkAttemptOutcome::Unknown);
+        let _ = invoke_completion_policy_end(
+            self.policy,
+            self.disposition.unwrap_or(ChunkAttemptOutcome::Unknown),
+        );
     }
 }
