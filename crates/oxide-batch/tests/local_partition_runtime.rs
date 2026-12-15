@@ -816,11 +816,26 @@ async fn partition_committed_unknown_survives_sibling_error() -> Result<(), Box<
     assert_eq!(parent.execution().metadata().status(), BatchStatus::Unknown,);
 
     let children = unit.step_partition_plan(parent.execution().id()).await?;
-    assert!(
-        children
+    assert_eq!(children.len(), 2);
+    for (key, expected_status) in [
+        ("alpha", BatchStatus::Unknown),
+        ("beta", BatchStatus::Started),
+    ] {
+        let child = children
             .iter()
-            .any(|child| child.status() == BatchStatus::Unknown)
-    );
+            .find(|child| child.key().as_str() == key)
+            .ok_or("partition missing")?;
+        assert_eq!(child.status(), expected_status);
+        let worker_id = child.worker_step_execution_id().ok_or("worker missing")?;
+        let worker = unit
+            .get_step_execution(worker_id)
+            .await?
+            .ok_or("worker execution missing")?;
+        assert_eq!(worker.metadata().status(), expected_status);
+    }
+    // Beta invoked its failing tasklet, but WithoutFailureIds prevents
+    // constructing a FAILED transition. It must not fabricate a terminal
+    // failure or erase alpha's independently durable UNKNOWN.
     unit.rollback().await?;
 
     assert_eq!(calls.load(Ordering::SeqCst), 2);
