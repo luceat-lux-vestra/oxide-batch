@@ -1186,6 +1186,7 @@ async fn terminal_commit_fixtures_cover_partition_aggregation() -> Result<(), Bo
         } else {
             assert_eq!(result?.outcome(), &FlowExecutionOutcome::Completed);
         }
+        assert_eq!(repository.terminal_ack_loss_observed(), !reject);
         let key = oxide_batch::JobInstanceKey::new(name, &parameters);
         let mut unit = repository.begin().await?;
         let instance = unit
