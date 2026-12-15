@@ -815,8 +815,7 @@ impl StepExecutionListener for FailOnFailedAfter {
 }
 
 #[tokio::test]
-async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
--> Result<(), Box<dyn Error>> {
+async fn custom_leaf_retry_exhaustion_reuses_classified_failure() -> Result<(), Box<dyn Error>> {
     for listener_fails in [false, true] {
         let policy = retry_policy()?;
         let revision = ComponentRevision::new("listener-v1")?;
