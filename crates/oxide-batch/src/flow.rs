@@ -1564,9 +1564,9 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
-    /// The source custom-leaf retirement scope could not be cleared for upgrade.
+    /// The source custom-leaf retry scope could not be cleared for upgrade.
     DefinitionUpgradeRetirementBlocked {
-        /// Source node whose retirement must be reconciled before upgrading.
+        /// Source node whose reservations must be reconciled before upgrading.
         node: NodeId,
         /// Value-redacted fault-state rejection.
         error: crate::FaultStateError,
@@ -1716,7 +1716,7 @@ impl fmt::Display for FlowRuntimeError {
             }
             Self::DefinitionUpgradeRetirementBlocked { node, error } => write!(
                 formatter,
-                "definition upgrade blocked by source custom-leaf retirement at {}: {error}",
+                "definition upgrade blocked by source custom-leaf retry state at {}: {error}",
                 node.as_str()
             ),
             Self::CommitReconciliation { cause } => write!(
@@ -4927,9 +4927,9 @@ impl<'a> FlowLauncher<'a> {
         };
         // The repository has accepted the exact direct edge in this unit.
         // Do not publish the target attempt (and thereby change restart
-        // identity) while an old fingerprint still owns retirement evidence.
+        // identity) while an old fingerprint still owns a charged reservation.
         if let Some(upgrade) = upgrade
-            && let Err(error) = ensure_upgrade_retirements_clear(job, instance.id(), upgrade).await
+            && let Err(error) = ensure_upgrade_retry_scopes_clear(job, instance.id(), upgrade).await
         {
             unit.rollback().await?;
             return Err(error);
@@ -6611,7 +6611,7 @@ fn custom_leaf_retry_scope_digest(
     scope.finalize().into()
 }
 
-async fn ensure_upgrade_retirements_clear(
+async fn ensure_upgrade_retry_scopes_clear(
     job: &FlowJob,
     instance_id: JobInstanceId,
     upgrade: &crate::DefinitionUpgradeExecution,
@@ -6664,13 +6664,13 @@ async fn ensure_upgrade_retirements_clear(
             instance_id,
             &source_node,
         ));
-        // Refuse rather than guessing a source checkpoint from transformed
-        // target history. Reconciliation must occur under the source owner.
+        // A charged retry can survive a stop or failure without a retirement
+        // intent. Inspect the entire source owner, not the target checkpoint.
+        // Reconciliation must occur under the source owner.
         if store
-            .pending_custom_leaf_retirement(scope)
+            .has_custom_leaf_reservations(scope)
             .await
             .map_err(&blocked)?
-            .is_some()
         {
             return Err(blocked(crate::FaultStateError::StaleReservation));
         }
