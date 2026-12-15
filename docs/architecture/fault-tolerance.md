@@ -140,8 +140,11 @@ A compatible definition upgrade changes the retry scope fingerprint even
 when the logical node maps to itself. Before publishing the target attempt,
 the flow launcher checks each fault-enabled source custom leaf in the
 registered direct edge using the source fingerprint, instance and node
-identity. A pending retirement, unavailable inspection, or missing mapped
-fault-store binding rejects the upgrade without publishing an attempt.
+identity. Any retained source reservation, including a charged retry without
+a retirement intent, rejects the upgrade without publishing an attempt.
+The store must implement authoritative owner-scoped `has_custom_leaf_reservations`
+inspection; unavailable inspection or a missing mapped fault-store binding
+also rejects the upgrade. Other owners' reservations do not block this check.
 The application must supply the same authoritative scoped store across the
 edge; substituting an empty store is not reconciliation. Resolve pending
 evidence under its original source owner through the existing recovery
