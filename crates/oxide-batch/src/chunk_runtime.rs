@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,7 +75,7 @@ pub struct ChunkStep<I, O, R, P, W> {
     streams: Vec<StreamRegistration>,
     in_flight_policy: InFlightPolicy,
     definition_digest: [u8; 32],
-    direct_unknown: bool,
+    direct_unknown: AtomicBool,
 }
 
 impl<I, O, R, P, W> ChunkStep<I, O, R, P, W>
@@ -112,7 +113,7 @@ where
             streams: Vec::new(),
             in_flight_policy: InFlightPolicy::FinishChunk,
             definition_digest: [0; 32],
-            direct_unknown: false,
+            direct_unknown: AtomicBool::new(false),
         }
     }
 
@@ -272,8 +273,9 @@ where
     /// item, retry, and skip listeners; it never reaches a component.
     ///
     /// Direct execution has no repository-backed admission or recovery.
-    /// Once a call returns UNKNOWN, this step instance is blocked: further
-    /// calls return UNKNOWN with zero new work and invoke no components.
+    /// Once UNKNOWN is observed, this step instance is blocked, even if the
+    /// caller drops the execution future during subsequent async cleanup.
+    /// Further calls return UNKNOWN with zero new work and invoke no components.
     /// After independently reconciling the uncertain effects, construct a
     /// fresh step with components positioned at the reconciled checkpoint.
     /// Moving the blocked step into a job does not clear this guard.
@@ -287,11 +289,7 @@ where
         I: Send + Sync,
         O: Send + Sync,
     {
-        let report = execute_chunk_step(self, correlation, stop, None, |_| {}).await;
-        if report.outcome() == ChunkExecutionOutcome::Unknown {
-            self.direct_unknown = true;
-        }
-        report
+        execute_chunk_step(self, correlation, stop, None, |_| {}).await
     }
 }
 
@@ -1468,6 +1466,15 @@ struct Components<'a, I, O, P, W> {
     definition_digest: [u8; 32],
     size: ChunkSize,
     completion_policy: Option<&'a dyn CompletionPolicy>,
+    direct_unknown: Option<&'a AtomicBool>,
+}
+
+impl<I, O, P, W> Components<'_, I, O, P, W> {
+    fn latch_direct_unknown(&self) {
+        if let Some(latch) = self.direct_unknown {
+            latch.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Borrowed call state for one chunk attempt.
@@ -1538,7 +1545,7 @@ where
 {
     // A direct call has no durable execution record to reconcile. This
     // guard also covers a previously direct-executed step moved into a job.
-    if step.direct_unknown {
+    if step.direct_unknown.load(Ordering::Relaxed) {
         return ExecutionState::new().report(ChunkExecutionOutcome::Unknown, None);
     }
     let ChunkStep {
@@ -1556,6 +1563,7 @@ where
         streams,
         in_flight_policy,
         definition_digest,
+        direct_unknown,
         ..
     } = step;
     let components = Components {
@@ -1568,6 +1576,7 @@ where
         definition_digest: *definition_digest,
         size: *size,
         completion_policy: completion_policy.as_deref(),
+        direct_unknown: transaction_context.is_none().then_some(&*direct_unknown),
     };
 
     let (inherited, opened) = match inherited_progress(
@@ -1584,6 +1593,9 @@ where
             outcome,
             close_failed,
         } => {
+            if outcome == ChunkExecutionOutcome::Unknown {
+                components.latch_direct_unknown();
+            }
             let report = ExecutionState::new().report(outcome, None);
             return if close_failed {
                 report.with_stream_close_failure()
@@ -1613,6 +1625,9 @@ where
     )
     .await;
 
+    if report.outcome() == ChunkExecutionOutcome::Unknown {
+        components.latch_direct_unknown();
+    }
     close_opened_streams(&opened, stop, report).await
 }
 
@@ -1771,6 +1786,7 @@ where
                 .await;
             }
             Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                components.latch_direct_unknown();
                 let _ = close_pending_retry(
                     components,
                     ItemListenerContext::new(correlation, sequence, stop),
@@ -1824,6 +1840,9 @@ where
             &mut emit,
         )
         .await;
+        if matches!(&result, AttemptResult::Unknown) {
+            components.latch_direct_unknown();
+        }
         drop(transaction);
         let retry_context = ItemListenerContext::new(correlation, sequence, stop);
 
@@ -2472,6 +2491,9 @@ where
                 };
                 let advanced = !panicked && error.has_checkpoint_advanced();
                 let unknown = error.category() == FailureCategory::UnknownCommit;
+                if unknown {
+                    components.latch_direct_unknown();
+                }
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2696,6 +2718,9 @@ where
                     ChunkFailure::Processor
                 };
                 let unknown = error.category() == FailureCategory::UnknownCommit;
+                if unknown {
+                    components.latch_direct_unknown();
+                }
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2898,6 +2923,9 @@ where
                     .filter(|index| *index < outputs.values.len())
             };
             let unknown = error.category() == FailureCategory::UnknownCommit;
+            if unknown {
+                components.latch_direct_unknown();
+            }
             let Some(fault) = descriptor(
                 components,
                 state,
