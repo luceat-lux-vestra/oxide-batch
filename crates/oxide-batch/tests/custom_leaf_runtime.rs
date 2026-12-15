@@ -1706,31 +1706,31 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
             lose_ack,
         ));
         let handler = Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0)));
-        let registration = |sleeper: Arc<dyn BackoffSleeper>| -> Result<CustomLeafRegistration, Box<dyn Error>> {
-            Ok(CustomLeafRegistration::new(
-                CustomLeafKind::new("example.handler")?,
-                ComponentRevision::new("handler-v1")?,
-                StateSchemaId::new("example.state")?,
-                StateSchemaVersion::new(1)?,
-                handler.clone(),
-            )
-            .with_fault_runtime(FaultRuntime::new(
-                policy.clone(),
-                sleeper,
-                store.clone(),
-                ChunkDeliveryMode::AtLeastOnce,
-            )?))
-        };
+        let registration =
+            |sleeper: Arc<dyn BackoffSleeper>| -> Result<CustomLeafRegistration, Box<dyn Error>> {
+                Ok(CustomLeafRegistration::new(
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?,
+                    StateSchemaVersion::new(1)?,
+                    handler.clone(),
+                )
+                .with_fault_runtime(FaultRuntime::new(
+                    policy.clone(),
+                    sleeper,
+                    store.clone(),
+                    ChunkDeliveryMode::AtLeastOnce,
+                )?))
+            };
         let source_definition = source_plan.definition_identity().clone();
-        let source = FlowJob::new(name.clone(), source_plan)?
-            .with_custom_leaf_registration(
-                id.clone(),
-                registration(if stopped {
-                    Arc::new(StopOnceSleeper(AtomicUsize::new(0)))
-                } else {
-                    Arc::new(ImmediateSleeper)
-                })?,
-            )?;
+        let source = FlowJob::new(name.clone(), source_plan)?.with_custom_leaf_registration(
+            id.clone(),
+            registration(if stopped {
+                Arc::new(StopOnceSleeper(AtomicUsize::new(0)))
+            } else {
+                Arc::new(ImmediateSleeper)
+            })?,
+        )?;
         let downstream = NodeId::new("downstream")?;
         let target_plan = FlowGraph::new(id.clone())
             .with_node(FlowNode::custom_leaf(
@@ -1790,13 +1790,19 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
         let first = launcher.launch(&source, &parameters, &stop).await?;
         if stopped {
             assert_eq!(first.outcome(), &FlowExecutionOutcome::Stopped);
-            assert_eq!(first.job_execution().metadata().status(), BatchStatus::Stopped);
+            assert_eq!(
+                first.job_execution().metadata().status(),
+                BatchStatus::Stopped
+            );
         } else {
             assert!(matches!(
                 first.outcome(),
                 FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryRetirement { .. })
             ));
-            assert_eq!(first.job_execution().metadata().status(), BatchStatus::Failed);
+            assert_eq!(
+                first.job_execution().metadata().status(),
+                BatchStatus::Failed
+            );
         }
         let source_calls = if stopped { 1 } else { 2 };
         assert_eq!(handler.0.load(Ordering::SeqCst), source_calls);
@@ -1811,12 +1817,18 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
         let owner = RetryKey::from_bytes(hash.finalize().into());
         let pending = store.inner.pending_custom_leaf_retirement(owner).await?;
         assert_eq!(pending.is_some(), !lose_ack && !stopped);
-        assert_eq!(store.inner.has_custom_leaf_reservations(owner).await?, !lose_ack);
+        assert_eq!(
+            store.inner.has_custom_leaf_reservations(owner).await?,
+            !lose_ack
+        );
         let (_, original, legacy) =
             initial_retry_identity(source_definition.manifest_digest(), instance_id, &id);
         if stopped {
             assert_eq!(
-                store.inner.custom_leaf_ordinal(owner, original, legacy).await?,
+                store
+                    .inner
+                    .custom_leaf_ordinal(owner, original, legacy)
+                    .await?,
                 Some(RetryOrdinal::new(1)?)
             );
         }
@@ -1854,7 +1866,10 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
                 .await?
                 .ok_or("source step missing")?;
             assert_eq!(state.execution(), &first.step_executions()[0]);
-            assert_eq!(state.context().and_then(context_value), if stopped { None } else { Some(1) });
+            assert_eq!(
+                state.context().and_then(context_value),
+                if stopped { None } else { Some(1) }
+            );
             unit.rollback().await?;
             assert_eq!(
                 store.inner.pending_custom_leaf_retirement(owner).await?,
@@ -1862,8 +1877,14 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
             );
         }
         assert_eq!(handler.0.load(Ordering::SeqCst), source_calls);
-        assert_eq!(store.completion_calls.load(Ordering::SeqCst), usize::from(!stopped));
-        assert_eq!(store.inner.has_custom_leaf_reservations(owner).await?, !lose_ack);
+        assert_eq!(
+            store.completion_calls.load(Ordering::SeqCst),
+            usize::from(!stopped)
+        );
+        assert_eq!(
+            store.inner.has_custom_leaf_reservations(owner).await?,
+            !lose_ack
+        );
         assert_eq!(store.unresolved().await?, u32::from(!lose_ack));
     }
     Ok(())
