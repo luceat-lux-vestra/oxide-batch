@@ -1866,11 +1866,11 @@ impl Error for FlowRuntimeError {
             | Self::NestedUnresolvedFinalization { cause, .. }
             | Self::UnknownStepPersistence { cause, .. }
             | Self::UnknownPartitionFinalization { cause, .. }
-            | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
+            | Self::UnknownJobFinalization { cause, .. }
+            | Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::NestedLaunchUncertainty { cause } => Some(cause.as_ref()),
             Self::ParallelUncertainty { primary, .. } => Some(primary.as_ref()),
             Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
-            Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::DecisionSequenceExhausted
             | Self::CountExhausted
             | Self::ShuttingDown
@@ -1937,20 +1937,19 @@ impl FlowRuntimeError {
         }
         if self.carries_confirmed_unknown() {
             2
-        } else if matches!(
-            self,
-            Self::UnknownStepPersistence { .. }
-                | Self::UnknownJobFinalization {
-                    confirmed_unknown: false,
-                    ..
-                }
-                | Self::NestedUnresolvedFinalization { .. }
-                | Self::NestedLaunchUncertainty { .. }
-                | Self::CommitReconciliation { .. }
-        ) {
-            1
         } else {
-            0
+            u8::from(matches!(
+                self,
+                Self::UnknownStepPersistence { .. }
+                    | Self::UnknownJobFinalization {
+                        confirmed_unknown: false,
+                        ..
+                    }
+                    | Self::NestedUnresolvedFinalization { .. }
+                    | Self::NestedLaunchUncertainty { .. }
+                    | Self::CommitReconciliation { .. }
+                    | Self::Repository(RepositoryError::CommitOutcomeUnknown)
+            ))
         }
     }
 
@@ -1986,6 +1985,20 @@ impl FlowRuntimeError {
 #[allow(clippy::expect_used)]
 mod uncertainty_priority_tests {
     use super::*;
+
+    #[test]
+    fn raw_commit_uncertainty_outranks_ordinary_error_in_either_order() {
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        for (first, second) in [
+            (ordinary.clone(), uncertain.clone()),
+            (uncertain.clone(), ordinary),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert_eq!(merged, uncertain);
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
 
     #[test]
     fn parallel_uncertainty_retains_both_errors_in_either_order() {

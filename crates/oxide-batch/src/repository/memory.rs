@@ -274,8 +274,8 @@ impl JobRepository for InMemoryJobRepository {
                 upgrade_override: None,
                 created_partition_plans: BTreeSet::new(),
                 aggregated_partition_parent: false,
-                terminal_job: false,
-                terminal_step: TerminalStepWrite::Absent,
+                terminal_job: TerminalWrite::Absent,
+                terminal_step: TerminalWrite::Absent,
                 committed_repeat_iteration: false,
                 created_fork_lineage: false,
             }) as Box<dyn RepositoryUnitOfWork + 'a>)
@@ -680,7 +680,7 @@ struct MemoryUpgradeNodeSeed {
 }
 
 #[derive(Clone, Copy)]
-enum TerminalStepWrite {
+enum TerminalWrite {
     Absent,
     Staged,
 }
@@ -693,8 +693,8 @@ struct InMemoryUnitOfWork<'repository> {
     upgrade_override: Option<DefinitionUpgradeExecution>,
     created_partition_plans: BTreeSet<StepExecutionId>,
     aggregated_partition_parent: bool,
-    terminal_job: bool,
-    terminal_step: TerminalStepWrite,
+    terminal_job: TerminalWrite,
+    terminal_step: TerminalWrite,
     committed_repeat_iteration: bool,
     created_fork_lineage: bool,
 }
@@ -2564,7 +2564,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     | BatchStatus::Unknown
                     | BatchStatus::Abandoned
             ) {
-                self.terminal_job = true;
+                self.terminal_job = TerminalWrite::Staged;
             }
             self.staged
                 .execution_updated_at
@@ -2611,7 +2611,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     | BatchStatus::Unknown
                     | BatchStatus::Abandoned
             ) {
-                self.terminal_step = TerminalStepWrite::Staged;
+                self.terminal_step = TerminalWrite::Staged;
             }
             Ok(execution.clone())
         })
@@ -3857,7 +3857,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .step_executions
                 .insert(step_execution_id, aggregated.clone());
             self.aggregated_partition_parent = true;
-            self.terminal_step = TerminalStepWrite::Staged;
+            self.terminal_step = TerminalWrite::Staged;
             Ok(aggregated)
         })
     }
@@ -3921,7 +3921,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             self.staged.job_executions.insert(id, recovered.clone());
             for child in recovered_children {
                 self.staged.step_executions.insert(child.id(), child);
-                self.terminal_step = TerminalStepWrite::Staged;
+                self.terminal_step = TerminalWrite::Staged;
             }
             self.staged.execution_updated_at.insert(id, decided_at);
             self.staged
@@ -4311,7 +4311,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             if current.revision != self.base_revision {
                 return Err(RepositoryError::ConcurrentModification);
             }
-            if matches!(self.terminal_step, TerminalStepWrite::Staged)
+            if matches!(self.terminal_step, TerminalWrite::Staged)
                 && self
                     .repository
                     .fail_next_step_terminal_commit
@@ -4319,7 +4319,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
             {
                 return Err(RepositoryError::Unavailable);
             }
-            if self.terminal_job
+            if matches!(self.terminal_job, TerminalWrite::Staged)
                 && self
                     .repository
                     .fail_next_job_terminal_commit
@@ -4332,7 +4332,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .revision
                 .checked_add(1)
                 .ok_or(RepositoryError::ConcurrentModification)?;
-            let terminal_unknown = matches!(self.terminal_step, TerminalStepWrite::Staged)
+            let terminal_unknown = matches!(self.terminal_step, TerminalWrite::Staged)
                 && self
                     .repository
                     .lose_next_step_terminal_ack
@@ -4383,7 +4383,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .fail_next_fork_commit
                     .swap(false, Ordering::AcqRel);
 
-            let job_unknown = self.terminal_job
+            let job_unknown = matches!(self.terminal_job, TerminalWrite::Staged)
                 && self
                     .repository
                     .lose_next_job_terminal_ack
