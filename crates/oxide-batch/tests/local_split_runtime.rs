@@ -1043,12 +1043,12 @@ async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<d
                 .get_job_execution(job_execution_id)
                 .await?
                 .ok_or("job missing")?;
-            let step = unit
+            let branch_execution = unit
                 .flow_step_execution(job_execution_id, &NodeId::new("first")?)
                 .await?
                 .ok_or("UNKNOWN branch missing")?;
             assert_eq!(durable.metadata().status(), BatchStatus::Started);
-            assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+            assert_eq!(branch_execution.metadata().status(), BatchStatus::Unknown);
             unit.rollback().await?;
             assert!(matches!(
                 launcher.launch(&job, &JobParameters::new(), &stop).await,
