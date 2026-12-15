@@ -3361,19 +3361,30 @@ async fn fault_events_are_non_authoritative_and_bounded() {
     assert!(!rendered.contains("item reader failed"));
 }
 
-struct StopAfterRetry {
+struct StopAtRetryBoundary {
     trace: Trace,
     source: StopSource,
+    before: bool,
+    fail: bool,
 }
 
-impl oxide_batch::RetryListener for StopAfterRetry {
+impl oxide_batch::RetryListener for StopAtRetryBoundary {
     fn before_retry<'a>(
         &'a self,
         _fault: FaultDescriptor,
         _context: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
         self.trace.record("before_retry");
-        Box::pin(async { Ok(()) })
+        if self.before {
+            self.source.request_stop();
+        }
+        Box::pin(async move {
+            if self.before && self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn after_retry<'a>(
@@ -3383,8 +3394,16 @@ impl oxide_batch::RetryListener for StopAfterRetry {
         _context: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
         self.trace.record(format!("after_retry:{outcome:?}"));
-        self.source.request_stop();
-        Box::pin(async { Ok(()) })
+        if !self.before {
+            self.source.request_stop();
+        }
+        Box::pin(async move {
+            if !self.before && self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -3507,12 +3526,33 @@ fn replay_retry_boundary_terminal_rollback_unknown() {
 }
 #[test]
 fn replay_retry_boundary_callback_stop() {
+    exercise_retry_boundary_callback_stop(false, false);
+}
+
+#[test]
+fn replay_retry_boundary_callback_stop_with_error() {
+    exercise_retry_boundary_callback_stop(false, true);
+}
+
+#[test]
+fn before_retry_callback_stop() {
+    exercise_retry_boundary_callback_stop(true, false);
+}
+
+#[test]
+fn before_retry_callback_stop_with_error() {
+    exercise_retry_boundary_callback_stop(true, true);
+}
+
+fn exercise_retry_boundary_callback_stop(before: bool, fail: bool) {
     let trace = Trace::default();
     let (source, stop) = StopSource::new();
     let listeners = ItemListenerSet::<i32, i32>::new()
-        .with_retry_listener(Arc::new(StopAfterRetry {
+        .with_retry_listener(Arc::new(StopAtRetryBoundary {
             trace: trace.clone(),
             source,
+            before,
+            fail,
         }))
         .expect("registration is bounded");
     let sleeper = Arc::new(RecordingSleeper::new());
@@ -3550,18 +3590,38 @@ fn replay_retry_boundary_callback_stop() {
         ),
         Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
-    ));
+    ))
+    .with_chunk_listener(Arc::new(ChunkTracer {
+        trace: trace.clone(),
+    }));
 
     let report = block_on(step.execute(&correlation(), &stop));
 
-    assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    if fail {
+        assert_eq!(
+            report.outcome(),
+            ChunkExecutionOutcome::Failed(ChunkFailure::ItemListener)
+        );
+        assert_eq!(
+            report.original_outcome(),
+            Some(ChunkExecutionOutcome::Stopped)
+        );
+        assert_eq!(report.item_listener_failures().len(), 1);
+    } else {
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+        assert_eq!(report.item_listener_failures(), []);
+    }
+    assert_eq!(trace.count("chunk:after:Stopped"), 1);
     assert_eq!(trace.count("writer"), 1);
-    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(trace.count("processor:1"), if before { 1 } else { 2 });
     assert_eq!(report.retry_counts().write(), 1);
     assert_eq!(report.retry_counts().process(), 0);
     assert_eq!(trace.count("before_retry"), 1);
-    assert_eq!(trace.count("after_retry:Cancelled"), 1);
-    assert_eq!(sleeper.recorded().len(), 1);
+    assert_eq!(
+        trace.count("after_retry:Cancelled"),
+        usize::from(!before || !fail)
+    );
+    assert_eq!(sleeper.recorded().len(), usize::from(!before));
     assert_redacted(&report);
 }
 #[test]

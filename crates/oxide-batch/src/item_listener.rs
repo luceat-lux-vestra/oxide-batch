@@ -202,7 +202,10 @@ pub trait RetryListener: Send + Sync {
         ready_ok()
     }
 
-    /// Runs in reverse registration order after a re-invocation completes.
+    /// Unwinds entered retry callbacks in reverse registration order.
+    ///
+    /// Runs after a re-invocation completes, or with [`RetryOutcome::Cancelled`]
+    /// if backoff is cancelled or a replay cannot begin before re-invocation.
     fn after_retry<'a>(
         &'a self,
         fault: FaultDescriptor,

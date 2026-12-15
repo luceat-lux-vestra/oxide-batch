@@ -1435,6 +1435,8 @@ enum AttemptResult {
     Replay,
     /// The attempt rolled back and the step is finished.
     RolledBack(ChunkExecutionOutcome),
+    /// Rollback succeeded; retry cleanup failed and requested a stop.
+    RolledBackStopped(ChunkExecutionOutcome),
     /// Rollback itself failed after an earlier outcome.
     RollbackFailed(Option<ChunkExecutionOutcome>),
     /// The commit outcome is unknown and must never be guessed.
@@ -1806,6 +1808,10 @@ where
         drop(transaction);
         let retry_context = ItemListenerContext::new(correlation, sequence, stop);
 
+        let stopped_failure = match &result {
+            AttemptResult::RolledBackStopped(failure) => Some(*failure),
+            _ => None,
+        };
         match result {
             AttemptResult::Committed { counts, receipt } => {
                 let retry_failure =
@@ -1972,7 +1978,12 @@ where
                 }
                 return state.report(ChunkExecutionOutcome::Completed, None);
             }
-            AttemptResult::RolledBack(outcome) => {
+            AttemptResult::RolledBack(outcome) | AttemptResult::RolledBackStopped(outcome) => {
+                let outcome = if stopped_failure.is_some() {
+                    ChunkExecutionOutcome::Stopped
+                } else {
+                    outcome
+                };
                 let retry_failure =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
@@ -1992,8 +2003,8 @@ where
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
-                let superseding_failure =
-                    retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped);
+                let superseding_failure = stopped_failure
+                    .or_else(|| retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped));
                 let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,
@@ -3143,7 +3154,11 @@ where
     if let Some(outcome) =
         close_pending_retry(components, listener_context, &mut buffer.retry, state).await
     {
-        return AttemptResult::RolledBack(outcome);
+        return if scope.retry_stop.is_stop_requested() {
+            AttemptResult::RolledBackStopped(outcome)
+        } else {
+            AttemptResult::RolledBack(outcome)
+        };
     }
 
     if scope.retry_stop.is_stop_requested() {
@@ -3200,7 +3215,12 @@ where
     });
     if let Some(failure) = before.failure() {
         state.item_listener_failures.push(failure);
-        return AttemptResult::RolledBack(item_listener_outcome(failure.kind()));
+        let outcome = item_listener_outcome(failure.kind());
+        return if scope.retry_stop.is_stop_requested() {
+            AttemptResult::RolledBackStopped(outcome)
+        } else {
+            AttemptResult::RolledBack(outcome)
+        };
     }
 
     if scope.retry_stop.is_stop_requested() {
