@@ -1571,6 +1571,156 @@ fn direct_unknown_blocks_reuse_without_new_component_work() {
     }
 }
 
+struct SuspendUnknownCleanup {
+    trace: Trace,
+}
+
+impl SuspendUnknownCleanup {
+    fn suspend(&self) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace.record("unknown_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+impl ReadListener<i32> for SuspendUnknownCleanup {
+    fn on_read_error<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl ProcessListener<i32, i32> for SuspendUnknownCleanup {
+    fn on_process_error<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl WriteListener<i32> for SuspendUnknownCleanup {
+    fn on_write_error<'a>(
+        &'a self,
+        _outputs: &'a [i32],
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl ChunkListener for SuspendUnknownCleanup {
+    fn after_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+        outcome: oxide_batch::ChunkAttemptOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        assert_eq!(outcome, oxide_batch::ChunkAttemptOutcome::Unknown);
+        self.trace.record("unknown_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
+    // None selects transaction commit uncertainty instead of an item error.
+    for phase in [
+        Some(FaultPhase::Read),
+        Some(FaultPhase::Process),
+        Some(FaultPhase::Write),
+        None,
+    ] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let mut reader = Reader::new([1, 1], trace.clone());
+        let mut processor = Processor::new(trace.clone());
+        let mut writer = writer;
+        let mut transactions = Transactions::new(trace.clone());
+        match phase {
+            Some(FaultPhase::Read) => {
+                reader = reader.failing(1, ReaderError::with_category(FailureCategory::UnknownCommit));
+            }
+            Some(FaultPhase::Process) => {
+                processor = processor.failing(
+                    1,
+                    1,
+                    ProcessorError::with_category(FailureCategory::UnknownCommit),
+                );
+            }
+            Some(FaultPhase::Write) => {
+                writer = writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit));
+            }
+            None => {
+                transactions =
+                    transactions.failing_commit(ChunkTransactionError::CommitOutcomeUnknown);
+            }
+            _ => unreachable!("only the tested phases are selected"),
+        }
+        let listener = Arc::new(SuspendUnknownCleanup {
+            trace: trace.clone(),
+        });
+        let listeners = ItemListenerSet::new()
+            .with_read_listener(listener.clone())
+            .expect("bounded registration")
+            .with_process_listener(listener.clone())
+            .expect("bounded registration")
+            .with_write_listener(listener.clone())
+            .expect("bounded registration");
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            reader,
+            processor,
+            writer,
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_chunk_listener(listener);
+        let (_, stop) = StopSource::new();
+        let correlation = correlation();
+        {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(execution.as_mut(), &mut context).is_pending());
+            assert_eq!(trace.count("unknown_cleanup_pending"), 1);
+        }
+        assert_eq!(trace.count("rollback"), 0);
+        let prior = trace.entries();
+        let report = step.execute(&correlation, &stop).await;
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(report.committed_counts(), ChunkCounts::default());
+        assert_eq!(report.committed_chunks(), oxide_batch::ChunkCount::ZERO);
+        assert_eq!(trace.entries(), prior);
+
+        let mut job = ChunkJob::new(
+            JobName::new("direct_unknown_cancelled").expect("valid name"),
+            step,
+            DefinitionRevision::new("v1").expect("valid revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("valid chunk job");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository =
+            InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let report = JobLauncher::new(&repository, &clock, &ids)
+            .launch_chunk(&mut job, &JobParameters::new(), &stop)
+            .await
+            .expect("blocked report");
+        assert_eq!(
+            report.launch().outcome(),
+            oxide_batch::TaskletExecutionOutcome::Unknown
+        );
+        assert_eq!(trace.entries(), prior);
+    }
+}
+
 #[test]
 fn direct_known_rollback_allows_reuse() {
     let trace = Trace::default();
