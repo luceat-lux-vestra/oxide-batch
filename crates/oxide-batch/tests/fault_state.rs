@@ -363,7 +363,10 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
             .prepare_custom_leaf_retirement(owner, prepared)
             .await?
     );
+    assert!(!store.has_custom_leaf_reservations(owner).await?);
     store.reserve_custom_leaf(owner, reservation).await?;
+    assert!(store.has_custom_leaf_reservations(owner).await?);
+    assert!(!store.has_custom_leaf_reservations(other_owner).await?);
     assert!(
         store
             .prepare_custom_leaf_retirement(owner, prepared)
@@ -445,6 +448,7 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
     store.retire_custom_leaf(owner, sealed).await?;
     store.retire_custom_leaf(owner, sealed).await?;
     assert_eq!(store.pending_custom_leaf_retirement(owner).await?, None);
+    assert!(!store.has_custom_leaf_reservations(owner).await?);
     assert_eq!(store.unresolved().await?, 0);
     assert_eq!(
         store.custom_leaf_ordinal(owner, original, legacy).await?,
