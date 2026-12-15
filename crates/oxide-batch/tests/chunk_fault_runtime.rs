@@ -4605,3 +4605,124 @@ fn rollback_unknown_retry_cleanup_observes_live_shutdown() {
     assert_eq!(trace.count("retry:live-stop"), 1);
     assert_eq!(report.item_listener_failures().len(), 1);
 }
+
+struct AmbiguousRetryReservation {
+    inner: InMemoryFaultState,
+    committed: bool,
+}
+
+impl FaultStateStore for AmbiguousRetryReservation {
+    fn reserved_ordinal(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.reserved_ordinal(key)
+    }
+
+    fn reserve(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        Box::pin(async move {
+            if self.committed {
+                self.inner.reserve(reservation).await?;
+            }
+            Err(oxide_batch::FaultStateError::ReservationCommitUnknown)
+        })
+    }
+
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
+    }
+
+    fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.clear_resolved()
+    }
+
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_retry_reservation_fences_job_without_guessing_rollback_accounting() {
+    use oxide_batch::{BatchStatus, LaunchError, RepositoryError};
+
+    for committed in [false, true] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let sleeper = Arc::new(RecordingSleeper::new());
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(AmbiguousRetryReservation {
+            inner: InMemoryFaultState::new(fault_policy.retry_state_limit()),
+            committed,
+        });
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                sleeper.clone(),
+                state.clone(),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("ambiguous_retry_reservation").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("unambiguous UNKNOWN publication");
+        let chunk = report.chunk().expect("chunk report");
+        assert_eq!(chunk.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(chunk.rollback_count(), 1);
+        assert_eq!(chunk.retry_counts().write(), 0);
+        assert_eq!(report.launch().step_execution().metadata().status(), BatchStatus::Unknown);
+        assert_eq!(report.launch().job_execution().metadata().status(), BatchStatus::Unknown);
+        // The fake store does not write the repository counter; a terminal
+        // write would guess whether the reservation already charged it.
+        assert_eq!(report.launch().step_execution().metadata().counts().rolled_back(), 0);
+        assert_eq!(state.unresolved().await.expect("retained keys"), u32::from(committed));
+        assert!(sleeper.recorded().is_empty());
+        assert!(matches!(
+            launcher.launch_chunk(&mut job, &parameters, &stop).await,
+            Err(LaunchError::Repository(RepositoryError::ExecutionAlreadyActive {
+                status: BatchStatus::Unknown, ..
+            }))
+        ));
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 1);
+        assert_eq!(trace.count("commit"), 0);
+    }
+}

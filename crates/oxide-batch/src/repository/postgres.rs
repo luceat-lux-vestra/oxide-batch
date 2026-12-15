@@ -1164,7 +1164,7 @@ impl FaultStateStore for PostgresFaultState {
             match result {
                 Ok(()) => commit_postgres_connection(connection)
                     .await
-                    .map_err(|()| FaultStateError::Unavailable),
+                    .map_err(|()| FaultStateError::ReservationCommitUnknown),
                 Err(error) => {
                     rollback_chunk_connection(&mut connection).await;
                     Err(error)

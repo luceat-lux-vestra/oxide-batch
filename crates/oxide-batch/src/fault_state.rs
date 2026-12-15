@@ -163,6 +163,9 @@ pub enum FaultStateError {
     Corrupt(FaultStateFormatError),
     /// A durable store was used before the runtime bound its step execution.
     Unbound,
+    /// A reservation commit was attempted but its durable outcome is unknown.
+    /// Do not retry or independently charge the same rollback without reconciliation.
+    ReservationCommitUnknown,
     /// The fault state could not be read or written.
     Unavailable,
 }
@@ -181,6 +184,9 @@ impl fmt::Display for FaultStateError {
             }
             Self::Corrupt(error) => write!(formatter, "durable fault state is unusable: {error}"),
             Self::Unbound => formatter.write_str("durable fault state has no bound step execution"),
+            Self::ReservationCommitUnknown => {
+                formatter.write_str("retry reservation commit outcome is unknown")
+            }
             Self::Unavailable => formatter.write_str("fault state is unavailable"),
         }
     }
@@ -825,6 +831,8 @@ pub trait FaultStateStore: Send + Sync {
     /// wrapper around such an adapter must forward its accounting result.
     /// Return `true` only for a confirmed reservation that incremented the
     /// exact bound step's counter, never for a previous reservation.
+    /// Return [`FaultStateError::ReservationCommitUnknown`] when a commit
+    /// may have charged the rollback but acknowledgement is unconfirmed.
     fn reserve_with_rollback_accounting(
         &self,
         reservation: RetryReservation,

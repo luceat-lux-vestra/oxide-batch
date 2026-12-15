@@ -5503,6 +5503,11 @@ impl<'a> FlowLauncher<'a> {
                                         retry_rejection: Some(error),
                                     });
                                 }
+                                Err(crate::FaultStateError::ReservationCommitUnknown) => {
+                                    return Ok(CustomLeafInvocation::Handler(Ok(
+                                        crate::CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown),
+                                    )));
+                                }
                                 Err(_) => return Err(RepositoryError::Unavailable.into()),
                             }
                             match fault.sleeper().sleep(delay, stop).await {
@@ -6966,6 +6971,7 @@ fn fault_state_category(error: crate::FaultStateError) -> FailureCategory {
         crate::FaultStateError::Corrupt(_) => FailureCategory::Serialization,
         crate::FaultStateError::StaleReservation => FailureCategory::OptimisticConflict,
         crate::FaultStateError::Unbound => FailureCategory::Invariant,
+        crate::FaultStateError::ReservationCommitUnknown => FailureCategory::UnknownCommit,
         crate::FaultStateError::Unavailable | crate::FaultStateError::CapacityExhausted { .. } => {
             FailureCategory::TransientInfrastructure
         }

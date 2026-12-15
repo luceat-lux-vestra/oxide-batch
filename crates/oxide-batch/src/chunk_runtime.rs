@@ -1452,6 +1452,8 @@ enum AttemptResult {
     RolledBack(ChunkExecutionOutcome),
     /// Rollback succeeded; retry cleanup failed and requested a stop.
     RolledBackStopped(ChunkExecutionOutcome),
+    /// Business rollback succeeded, but its reservation/accounting commit is uncertain.
+    RolledBackReservationUnknown,
     /// Rollback itself failed after an earlier outcome.
     RollbackFailed(Option<ChunkExecutionOutcome>),
     /// The commit outcome is unknown and must never be guessed.
@@ -1843,7 +1845,10 @@ where
             &mut emit,
         )
         .await;
-        if matches!(&result, AttemptResult::Unknown) {
+        if matches!(
+            &result,
+            AttemptResult::Unknown | AttemptResult::RolledBackReservationUnknown
+        ) {
             components.latch_direct_unknown();
         }
         drop(transaction);
@@ -2062,6 +2067,29 @@ where
                     report.original_outcome = Some(outcome);
                 }
                 return report;
+            }
+            AttemptResult::RolledBackReservationUnknown => {
+                // The physical transaction is known rolled back. Its durable
+                // counter may already have been charged by the unconfirmed
+                // reservation. Fence the step, but never guess a second write.
+                state.rollback_count = state.rollback_count.saturating_add(1);
+                state.terminal_rollback = false;
+                if let Ok(count) = state.rolled_back_chunks.checked_increment() {
+                    state.rolled_back_chunks = count;
+                }
+                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
+                return finish_failed_attempt(
+                    listeners,
+                    policy_attempt,
+                    listener_context,
+                    ChunkAttemptOutcome::RolledBack,
+                    ChunkExecutionOutcome::Unknown,
+                    &mut state,
+                )
+                .await;
             }
             AttemptResult::RollbackFailed(original) => {
                 let _ =
@@ -2370,7 +2398,9 @@ where
         AttemptResult::Committed { .. } => ChunkAttemptOutcome::Committed,
         AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped)
         | AttemptResult::RolledBackStopped(_) => ChunkAttemptOutcome::Stopped,
-        AttemptResult::Replay | AttemptResult::RolledBack(_) => ChunkAttemptOutcome::RolledBack,
+        AttemptResult::Replay
+        | AttemptResult::RolledBack(_)
+        | AttemptResult::RolledBackReservationUnknown => ChunkAttemptOutcome::RolledBack,
         AttemptResult::RollbackFailed(_) | AttemptResult::Unknown => ChunkAttemptOutcome::Unknown,
     };
     policy_attempt.record(disposition);
@@ -3155,16 +3185,21 @@ where
         return AttemptResult::RolledBack(outcome);
     };
 
+    // Validate the local counter before the irreversible commit. An overflow
+    // must not fabricate a rollback after a successful commit.
+    let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
+        let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(outcome),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        };
+    };
     match transaction
         .commit_with_component_state(counts, accepted, component_state)
         .await
     {
         Ok(receipt) => {
-            let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
-                return AttemptResult::RolledBack(ChunkExecutionOutcome::Failed(
-                    ChunkFailure::Count,
-                ));
-            };
             state.skip_counts = next_skips;
             state.no_rollback_count = state
                 .no_rollback_count
@@ -3255,6 +3290,9 @@ where
         .await
     {
         Ok(accounted) => state.reservation_rollback_accounted = accounted,
+        Err(crate::FaultStateError::ReservationCommitUnknown) => {
+            return AttemptResult::RolledBackReservationUnknown;
+        }
         Err(crate::FaultStateError::CapacityExhausted { .. }) => {
             return AttemptResult::RolledBack(ChunkExecutionOutcome::Failed(
                 ChunkFailure::RetryStateExhausted,
