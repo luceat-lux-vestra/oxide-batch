@@ -2889,8 +2889,11 @@ where
         .timestamps()
         .created_at()
         .max(step.metadata().timestamps().created_at())
-        + Duration::from_nanos(1_000_123_456);
-    let ended_at = started_at + Duration::from_nanos(1_000_654_321);
+        .checked_add(Duration::from_nanos(1_000_123_456))
+        .ok_or_else(|| RepositoryContractFailure::new(backend, CASE, "start timestamp overflow"))?;
+    let ended_at = started_at
+        .checked_add(Duration::from_nanos(1_000_654_321))
+        .ok_or_else(|| RepositoryContractFailure::new(backend, CASE, "end timestamp overflow"))?;
     let mut transition = repository.begin().await.map_err(map_error)?;
     let started_job = transition
         .transition_job_execution(
