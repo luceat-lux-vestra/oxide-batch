@@ -2082,10 +2082,10 @@ where
                 );
             }
             AttemptResult::Unknown => {
+                emit(ChunkRuntimeEvent::Unknown(sequence));
                 let _ =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
-                emit(ChunkRuntimeEvent::Unknown(sequence));
                 return finish_failed_attempt(
                     listeners,
                     policy_attempt,

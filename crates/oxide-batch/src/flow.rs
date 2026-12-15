@@ -1369,8 +1369,9 @@ pub enum FlowEventKind {
     CompletedStepReused,
     /// The instance-wide logical-step start limit rejected another start.
     StartLimitExceeded,
-    /// An UNKNOWN step had a secondary after-listener failure
-    /// for which no diagnostic identifier could be allocated.
+    /// An after-step listener failed without an available diagnostic identifier.
+    ///
+    /// This event does not imply an UNKNOWN step outcome.
     StepAfterListenerFailed,
 }
 
@@ -2044,6 +2045,59 @@ mod uncertainty_priority_tests {
             assert!(merged.requires_unresolved_nested_finalization());
             assert!(!merged.carries_confirmed_unknown());
         }
+    }
+
+    #[test]
+    fn split_selection_retains_unknown_diagnostic_and_failed_precedence() {
+        let node = NodeId::new("leaf").expect("fixture node");
+        let diagnostic = FlowFailure::CustomLeafState { node: node.clone() };
+        let blocked = FlowFailure::CustomLeafRetryAdmission {
+            node,
+            error: crate::FaultStateError::StaleReservation,
+        };
+        let branch = |index, status, flow_failure| SplitBranchRun {
+            index,
+            confirmed_unknown: status == BatchStatus::Unknown,
+            status,
+            exit_status: ExitStatus::unknown(),
+            failure: None,
+            flow_failure,
+            states: Vec::new(),
+            step_executions: Vec::new(),
+            decisions: Vec::new(),
+            listener_failures: Vec::new(),
+        };
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, Some(diagnostic.clone())),
+            branch(2, BatchStatus::Unknown, Some(blocked.clone())),
+            branch(3, BatchStatus::Failed, Some(blocked.clone())),
+        ];
+        let selected = select_split_branch(&branches, BatchStatus::Unknown)
+            .expect("an UNKNOWN branch");
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.flow_failure.as_ref(), Some(&diagnostic));
+
+        let branches = [
+            branch(0, BatchStatus::Failed, Some(diagnostic)),
+            branch(1, BatchStatus::Failed, Some(blocked)),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Failed)
+                .expect("a FAILED branch")
+                .index,
+            1
+        );
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, None),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Unknown)
+                .expect("an UNKNOWN branch")
+                .index,
+            0
+        );
     }
 
     #[test]
@@ -3844,18 +3898,7 @@ impl<'a> FlowLauncher<'a> {
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
-        // A framework retry-state rejection is not a routable business
-        // failure. Preserve its precedence over ordinary FAILED branches,
-        // but never over UNKNOWN.
-        let selected = joined
-            .iter()
-            .filter(|branch| branch.status == aggregate_status)
-            .find(|branch| blocks_flow_transition(branch.flow_failure.as_ref()))
-            .or_else(|| {
-                joined
-                    .iter()
-                    .find(|branch| branch.status == aggregate_status)
-            })
+        let selected = select_split_branch(&joined, aggregate_status)
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
@@ -5804,6 +5847,19 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
+        if missing_listener_diagnostic {
+            self.emit_flow_event(&FlowEvent::new(
+                FlowEventKind::StepAfterListenerFailed,
+                correlation.job_name().clone(),
+                correlation.job_instance_id(),
+                correlation.job_execution_id(),
+                correlation.job_attempt(),
+                compiled.id().clone(),
+                Some(execution.id()),
+                None,
+                self.clock.now(),
+            ));
+        }
         if let Some((scope, proof)) = sealed
             && let Some(fault) = registration.fault_runtime()
         {
@@ -5850,19 +5906,6 @@ impl<'a> FlowLauncher<'a> {
             }
         }
 
-        if missing_listener_diagnostic {
-            self.emit_flow_event(&FlowEvent::new(
-                FlowEventKind::StepAfterListenerFailed,
-                correlation.job_name().clone(),
-                correlation.job_instance_id(),
-                correlation.job_execution_id(),
-                correlation.job_attempt(),
-                compiled.id().clone(),
-                Some(execution.id()),
-                None,
-                self.clock.now(),
-            ));
-        }
         let flow_failure = if let Some(error) = retry_rejection {
             Some(FlowFailure::CustomLeafRetryAdmission {
                 node: compiled.id().clone(),
@@ -7008,6 +7051,25 @@ struct PartitionRun {
     flow_failure: Option<FlowFailure>,
     worker_executions: Vec<StepExecution>,
     listener_failures: Vec<ListenerFailure>,
+}
+
+// Branches are supplied in canonical index order. Retain UNKNOWN evidence
+// when available; transition-blocking FAILED branches still outrank ordinary
+// FAILED branches.
+fn select_split_branch(
+    joined: &[SplitBranchRun],
+    status: BatchStatus,
+) -> Option<&SplitBranchRun> {
+    let matching = || joined.iter().filter(|branch| branch.status == status);
+    if status == BatchStatus::Unknown {
+        matching()
+            .find(|branch| branch.flow_failure.is_some())
+            .or_else(|| matching().next())
+    } else {
+        matching()
+            .find(|branch| blocks_flow_transition(branch.flow_failure.as_ref()))
+            .or_else(|| matching().next())
+    }
 }
 
 fn blocks_flow_transition(failure: Option<&FlowFailure>) -> bool {

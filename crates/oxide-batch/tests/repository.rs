@@ -1161,3 +1161,86 @@ fn terminal_step_commit_fixtures_cover_recovery_and_abandonment() -> Result<(), 
     }
     Ok(())
 }
+
+#[test]
+fn terminal_job_commit_fixtures_cover_childless_recovery() -> Result<(), Box<dyn Error>> {
+    for mark_failed in [false, true] {
+        let (repository, clock) = repository(time(100))?;
+        let mut unit = block_on(repository.begin())?;
+        let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+            .instance()
+            .clone();
+        let job = block_on(unit.create_job_execution(instance.id()))?;
+        let job = block_on(unit.transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let job = if mark_failed {
+            block_on(unit.transition_job_execution(
+                job.id(),
+                job.version(),
+                LifecycleTransition::new(BatchStatus::Unknown, time(102)),
+            ))?
+        } else {
+            job
+        };
+        block_on(unit.commit())?;
+        clock.set(time(103));
+        let request = if mark_failed {
+            RecoveryRequest::mark_failed(
+                job.version(),
+                "COMMIT_INSPECTED_NOT_DURABLE",
+                "operator-fixture",
+                [0x99; 32],
+                FailureCategory::PermanentInfrastructure,
+                FailureId::new(900)?,
+            )?
+        } else {
+            RecoveryRequest::abandon(
+                job.version(),
+                "ORPHAN_CONFIRMED",
+                "operator-fixture",
+                [0x99; 32],
+            )?
+        };
+        for reject in [true, false] {
+            if reject {
+                repository.inject_next_job_terminal_commit_failure();
+            } else {
+                repository.inject_next_job_terminal_commit_unknown();
+            }
+            let mut unit = block_on(repository.begin())?;
+            let recovered = block_on(unit.recover_job_execution(job.id(), &request))?;
+            assert_eq!(
+                block_on(unit.commit()),
+                Err(if reject {
+                    RepositoryError::Unavailable
+                } else {
+                    RepositoryError::CommitOutcomeUnknown
+                })
+            );
+            assert_eq!(repository.terminal_ack_loss_observed(), !reject);
+            let mut inspect = block_on(repository.begin())?;
+            let actual = block_on(inspect.get_job_execution(job.id()))?.ok_or("missing job")?;
+            let decision = block_on(inspect.recovery_decision(job.id()))?;
+            if reject {
+                assert_eq!(actual, job);
+                assert!(decision.is_none());
+            } else {
+                assert_eq!(&actual, recovered.execution());
+                assert_eq!(decision, Some(recovered.decision().clone()));
+                assert_eq!(
+                    actual.metadata().status(),
+                    if mark_failed {
+                        BatchStatus::Failed
+                    } else {
+                        BatchStatus::Abandoned
+                    }
+                );
+            }
+            block_on(inspect.rollback())?;
+        }
+    }
+    Ok(())
+}

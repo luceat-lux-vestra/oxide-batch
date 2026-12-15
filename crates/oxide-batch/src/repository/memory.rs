@@ -3927,6 +3927,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 decided_at,
             );
             self.staged.job_executions.insert(id, recovered.clone());
+            self.terminal_job = TerminalWrite::Staged;
             for child in recovered_children {
                 self.staged.step_executions.insert(child.id(), child);
                 self.terminal_step = TerminalWrite::Staged;
