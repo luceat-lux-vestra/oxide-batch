@@ -1961,10 +1961,12 @@ impl FlowRuntimeError {
                     }
                     | Self::NestedUnresolvedFinalization { .. }
                     | Self::SplitSiblingUnresolved { .. }
-                    | Self::Repository(RepositoryError::NestedJobChildUnresolved { .. })
                     | Self::NestedLaunchUncertainty { .. }
                     | Self::CommitReconciliation { .. }
-                    | Self::Repository(RepositoryError::CommitOutcomeUnknown)
+                    | Self::Repository(
+                        RepositoryError::NestedJobChildUnresolved { .. }
+                            | RepositoryError::CommitOutcomeUnknown
+                    )
             ))
         }
     }
@@ -3063,7 +3065,7 @@ impl<'a> FlowLauncher<'a> {
                             .await?
                         {
                             NestedJobDisposition::Terminal(link) => link,
-                            NestedJobDisposition::Unresolved(status) => {
+                            NestedJobDisposition::Unresolved(child_status) => {
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Unknown,
                                     ExitStatus::unknown(),
@@ -3074,7 +3076,7 @@ impl<'a> FlowLauncher<'a> {
                                     states,
                                     listener_failures,
                                 )
-                                .with_confirmed_unknown(status == BatchStatus::Unknown));
+                                .with_confirmed_unknown(child_status == BatchStatus::Unknown));
                             }
                         };
                         let terminal =
