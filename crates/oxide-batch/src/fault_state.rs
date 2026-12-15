@@ -769,6 +769,21 @@ pub trait FaultStateStore: Send + Sync {
     /// Commits one reservation, consuming its ordinal.
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>>;
 
+    /// Reserves a retry and reports whether that same successful reservation
+    /// atomically recorded its rollback in the bound step execution's durable
+    /// rollback counter. The default does not claim durable accounting.
+    ///
+    /// Adapters that update the step counter must override this method; a
+    /// wrapper around such an adapter must forward its accounting result.
+    /// Return `true` only for a confirmed reservation that incremented the
+    /// exact bound step's counter, never for a previous reservation.
+    fn reserve_with_rollback_accounting(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        Box::pin(async move { self.reserve(reservation).await.map(|()| false) })
+    }
+
     /// Marks `key` resolved because its unit of work succeeded or was skipped.
     ///
     /// The key stays retained until the accepting chunk commits, because

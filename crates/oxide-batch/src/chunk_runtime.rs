@@ -1197,8 +1197,9 @@ impl ChunkExecutionReport {
 
     /// Returns framework rollback decisions with a durable acknowledgement.
     ///
-    /// A retry reservation and a terminal known rollback each add one. A
-    /// database abort caused by process death is not counted. Unlike the skip
+    /// Each known rollback counted by a retry or terminal attempt adds one,
+    /// even when a reservation and terminal disposition refer to the same
+    /// rollback. A database abort caused by process death is not counted. Unlike the skip
     /// and retry counts this value is scoped to the current attempt.
     #[must_use]
     pub const fn rollback_count(&self) -> u64 {
@@ -1272,6 +1273,7 @@ struct ExecutionState {
     rollback_count: u64,
     no_rollback_count: u64,
     terminal_rollback: bool,
+    reservation_rollback_accounted: bool,
     next_failure_id: u64,
 }
 
@@ -1293,6 +1295,7 @@ impl ExecutionState {
             rollback_count: 0,
             no_rollback_count: inherited.no_rollbacks(),
             terminal_rollback: false,
+            reservation_rollback_accounted: false,
             next_failure_id: 0,
         }
     }
@@ -2026,7 +2029,9 @@ where
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
                 state.rollback_count = state.rollback_count.saturating_add(1);
-                state.terminal_rollback = true;
+                // The report counts the known rollback once; terminal persistence
+                // adds it only if this attempt's reservation did not already do so.
+                state.terminal_rollback = !state.reservation_rollback_accounted;
                 state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
                     Ok(count) => count,
                     Err(_) => {
@@ -2269,6 +2274,9 @@ where
     W: ItemWriter<O>,
     R: ItemReader<I>,
 {
+    // Evidence belongs to this physical attempt, not to a pending retry from
+    // an earlier replay of the same logical chunk.
+    state.reservation_rollback_accounted = false;
     let mut outputs = AttemptOutputs::new();
     let mut component_state = Vec::new();
     // Constructed first, before any other phase of this attempt: every
@@ -3241,8 +3249,12 @@ where
         request.fault.category(),
         request.ordinal,
     );
-    match fault_runtime.state().reserve(reservation).await {
-        Ok(()) => {}
+    match fault_runtime
+        .state()
+        .reserve_with_rollback_accounting(reservation)
+        .await
+    {
+        Ok(accounted) => state.reservation_rollback_accounted = accounted,
         Err(crate::FaultStateError::CapacityExhausted { .. }) => {
             return AttemptResult::RolledBack(ChunkExecutionOutcome::Failed(
                 ChunkFailure::RetryStateExhausted,

@@ -1173,6 +1173,16 @@ impl FaultStateStore for PostgresFaultState {
         })
     }
 
+    fn reserve_with_rollback_accounting(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        // reserve_locked increments the bound step's rollback counter in the
+        // same transaction as the retry ordinal. Only a confirmed commit
+        // establishes that this rollback was already accounted for.
+        Box::pin(async move { self.reserve(reservation).await.map(|()| true) })
+    }
+
     fn resolve(&self, _key: RetryKey) -> BoxFuture<'_, Result<(), FaultStateError>> {
         Box::pin(std::future::ready(Ok(())))
     }

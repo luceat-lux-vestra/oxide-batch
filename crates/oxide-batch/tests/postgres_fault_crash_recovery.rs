@@ -243,6 +243,22 @@ impl FaultStateStore for CrashReservationStore {
         })
     }
 
+    fn reserve_with_rollback_accounting(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        Box::pin(async move {
+            if self.point == CrashPoint::BeforeReservationCommit {
+                std::process::exit(CRASH_EXIT_CODE);
+            }
+            let result = self.inner.reserve_with_rollback_accounting(reservation).await;
+            if result.is_ok() {
+                std::process::exit(CRASH_EXIT_CODE);
+            }
+            result
+        })
+    }
+
     fn resolve(&self, key: oxide_batch::RetryKey) -> BoxFuture<'_, Result<(), FaultStateError>> {
         self.inner.resolve(key)
     }
@@ -634,4 +650,175 @@ fn retry_reservation_survives_process_restart() -> Result<(), Box<dyn Error>> {
 #[test]
 fn crash_during_skip_callback_replays_before_atomic_skip_commit() -> Result<(), Box<dyn Error>> {
     run_parent_scenario(CrashPoint::DuringSkipCallback)
+}
+
+struct StopAfterReservation(StopSource);
+
+impl oxide_batch::RetryListener for StopAfterReservation {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.0.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Both launchers share chunk execution but independently publish terminal
+/// metadata. Inspect the committed row as well as the returned outcome.
+async fn terminal_rollback_accounting_case(
+    url: &str,
+    job_name: &'static str,
+    flow: bool,
+    stop_after_reserve: bool,
+) -> Result<(), Box<dyn Error>> {
+    let clock = FixedClock(SystemTime::UNIX_EPOCH + Duration::from_secs(6_000));
+    let repository =
+        PostgresJobRepository::connect(plaintext_config(url.to_owned())?, Arc::new(clock)).await?;
+    let pool = PgPoolOptions::new().max_connections(2).connect(url).await?;
+    let policy = policy(CrashPoint::AfterReservationCommit)?;
+    let state = Arc::new(PostgresFaultState::new(repository.clone(), &policy));
+    let runtime = FaultRuntime::new(
+        policy.clone(),
+        Arc::new(ImmediateSleeper),
+        state,
+        ChunkDeliveryMode::AtomicSameResource,
+    )?;
+    let (source, stop) = StopSource::new();
+    let mut step = ChunkStep::new(
+        StepName::new(STEP)?,
+        ChunkSize::new(1)?,
+        OneItemReader(VecDeque::from([1])),
+        IdentityProcessor,
+        WitnessWriter {
+            pool,
+            job_name,
+            fail: true,
+        },
+        Arc::new(transaction_manager(&repository)),
+        Arc::new(Completion),
+    )
+    .with_fault_runtime(runtime);
+    if stop_after_reserve {
+        step = step.with_item_listeners(
+            ItemListenerSet::new().with_retry_listener(Arc::new(StopAfterReservation(source)))?,
+        );
+    }
+    let revisions = ChunkComponentRevisions::new(
+        ComponentRevision::new("reader-v1")?,
+        ComponentRevision::new("processor-v1")?,
+        ComponentRevision::new("writer-v1")?,
+        ComponentRevision::new("checkpoint-v1")?,
+        restart_contract()?,
+    );
+    let ids = SequentialIdGenerator::new(NonZeroU64::MIN);
+    let node = NodeId::new(STEP)?;
+    let name = JobName::new(job_name)?;
+    let expected = if stop_after_reserve { 1 } else { 2 };
+    let job_id = if flow {
+        let plan = oxide_batch::FlowGraph::new(node.clone())
+            .with_node(oxide_batch::FlowNode::step(
+                oxide_batch::StepNode::new(
+                    node.clone(),
+                    StepName::new(STEP)?,
+                    oxide_batch::StepComponents::Chunk {
+                        size: ChunkSize::new(1)?,
+                        revisions: Box::new(revisions.clone()),
+                    },
+                )
+                .with_fault_policy(policy),
+            ))
+            .with_sequence(
+                node.clone(),
+                oxide_batch::FlowTarget::Terminal(oxide_batch::TerminalKind::Complete),
+            )?
+            .compile(&name, DefinitionRevision::new("rollback-accounting-v1")?)?;
+        let job = oxide_batch::FlowJob::new(name, plan)?
+            .with_chunk_step(node.clone(), step, &revisions)?;
+        let report = oxide_batch::FlowLauncher::new(&repository, &clock, &ids)
+            .launch(&job, &JobParameters::new(), &stop)
+            .await?;
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            if stop_after_reserve {
+                oxide_batch::BatchStatus::Stopped
+            } else {
+                oxide_batch::BatchStatus::Failed
+            }
+        );
+        report.job_execution().id()
+    } else {
+        let mut job = ChunkJob::new(
+            name,
+            step,
+            DefinitionRevision::new("rollback-accounting-v1")?,
+            &revisions,
+        )?;
+        let report = oxide_batch::JobLauncher::new(&repository, &clock, &ids)
+            .launch_chunk(&mut job, &JobParameters::new(), &stop)
+            .await?;
+        let chunk = report.chunk().ok_or("chunk report missing")?;
+        assert_eq!(chunk.rollback_count(), expected);
+        assert_eq!(chunk.retry_counts().write(), 1);
+        assert_eq!(
+            report.launch().step_execution().metadata().counts().rolled_back(),
+            expected
+        );
+        report.launch().step_execution().job_execution_id()
+    };
+    let mut inspect = repository.begin().await?;
+    let step = inspect
+        .flow_step_execution(job_id, &node)
+        .await?
+        .ok_or("terminal step missing")?;
+    inspect.rollback().await?;
+    assert_eq!(step.metadata().counts().rolled_back(), expected);
+    assert_eq!(
+        step.metadata().status(),
+        if stop_after_reserve {
+            oxide_batch::BatchStatus::Stopped
+        } else {
+            oxide_batch::BatchStatus::Failed
+        }
+    );
+    let durable = transaction_manager(&repository)
+        .load_committed_state(ChunkTransactionContext::new(job_id, step.id()))
+        .await?;
+    assert_eq!(durable.fault_progress().retries().write(), 1);
+    assert_eq!(witness_count(url, job_name).await?, i64::try_from(expected)?);
+    repository.close().await?;
+    Ok(())
+}
+
+#[test]
+fn terminal_retry_rollback_is_accounted_once_in_both_launchers() -> Result<(), Box<dyn Error>> {
+    let Some(runtime_url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let Some(migrator_url) = migrator_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL is not set");
+        return Ok(());
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            PostgresMigrator::migrate(&plaintext_config(migrator_url.clone())?).await?;
+            for (name, flow, stop_after_reserve) in [
+                ("m8_rollback_direct_stop", false, true),
+                ("m8_rollback_direct_exhaust", false, false),
+                ("m8_rollback_flow_stop", true, true),
+                ("m8_rollback_flow_exhaust", true, false),
+            ] {
+                prepare_fixture(&migrator_url, name).await?;
+                let result =
+                    terminal_rollback_accounting_case(&runtime_url, name, flow, stop_after_reserve)
+                        .await;
+                prepare_fixture(&migrator_url, name).await?;
+                result?;
+            }
+            Ok(())
+        })
 }
