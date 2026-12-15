@@ -58,6 +58,10 @@ pub struct InMemoryJobRepository {
     terminal_ack_loss_observed: Arc<AtomicBool>,
     observe_terminal_step_reload: Arc<AtomicBool>,
     terminal_step_reload: Arc<Mutex<Option<StepExecution>>>,
+    stale_terminal_ack_read: Arc<AtomicBool>,
+    stale_step_read: Arc<Mutex<Option<StepExecution>>>,
+    stale_step_read_ready: Arc<AtomicBool>,
+    stale_step_read_observed: Arc<AtomicBool>,
     reject_terminal_ack_inspection: Arc<AtomicBool>,
     reject_next_begin: Arc<AtomicBool>,
     fail_next_step_terminal_commit: Arc<AtomicBool>,
@@ -82,6 +86,10 @@ impl InMemoryJobRepository {
             terminal_ack_loss_observed: Arc::new(AtomicBool::new(false)),
             observe_terminal_step_reload: Arc::new(AtomicBool::new(false)),
             terminal_step_reload: Arc::new(Mutex::new(None)),
+            stale_terminal_ack_read: Arc::new(AtomicBool::new(false)),
+            stale_step_read: Arc::new(Mutex::new(None)),
+            stale_step_read_ready: Arc::new(AtomicBool::new(false)),
+            stale_step_read_observed: Arc::new(AtomicBool::new(false)),
             reject_terminal_ack_inspection: Arc::new(AtomicBool::new(false)),
             reject_next_begin: Arc::new(AtomicBool::new(false)),
             fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
@@ -147,6 +155,20 @@ impl InMemoryJobRepository {
     pub fn observed_terminal_step_reload(&self) -> Option<StepExecution> {
         self.terminal_step_reload.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Loses the next terminal step ACK and returns its pre-commit record
+    /// on the next by-ID read of that step. Sequential fault fixture only;
+    /// the published state itself remains unchanged.
+    pub fn inject_next_step_terminal_ack_mismatch(&self) {
+        self.stale_terminal_ack_read.store(true, Ordering::Release);
+        self.inject_next_step_terminal_commit_unknown();
+    }
+
+    /// Whether the injected stale step record was returned by inspection.
+    #[must_use]
+    pub fn stale_terminal_ack_read_observed(&self) -> bool {
+        self.stale_step_read_observed.load(Ordering::Acquire)
     }
 
     /// Rejects the next unit of work opened after a terminal ACK is lost.
@@ -2707,7 +2729,19 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         id: StepExecutionId,
     ) -> BoxFuture<'_, Result<Option<StepExecution>, RepositoryError>> {
         Box::pin(async move {
-            let step = self.staged.step_executions.get(&id).cloned();
+            let step = if self.repository.stale_step_read_ready.load(Ordering::Acquire) {
+                let mut stale = self.repository.stale_step_read.lock()
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                if stale.as_ref().is_some_and(|record| record.id() == id) {
+                    self.repository.stale_step_read_observed.store(true, Ordering::Release);
+                    self.repository.stale_step_read_ready.store(false, Ordering::Release);
+                    stale.take()
+                } else {
+                    self.staged.step_executions.get(&id).cloned()
+                }
+            } else {
+                self.staged.step_executions.get(&id).cloned()
+            };
             if self.repository.observe_terminal_step_reload.load(Ordering::Acquire)
                 && let Some(step) = step.as_ref()
                 && matches!(step.metadata().status(),
@@ -4273,6 +4307,24 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .revision
                 .checked_add(1)
                 .ok_or(RepositoryError::ConcurrentModification)?;
+            let terminal_unknown = matches!(self.terminal_step, TerminalStepWrite::Staged)
+                && self
+                    .repository
+                    .lose_next_step_terminal_ack
+                    .swap(false, Ordering::AcqRel);
+            if terminal_unknown && self.repository.stale_terminal_ack_read.swap(false, Ordering::AcqRel) {
+                let previous = staged.step_executions.iter().find_map(|(id, next)| {
+                    let old = current.step_executions.get(id)?;
+                    (old != next && matches!(next.metadata().status(),
+                        BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped |
+                        BatchStatus::Unknown | BatchStatus::Abandoned))
+                        .then(|| old.clone())
+                });
+                let ready = previous.is_some();
+                *self.repository.stale_step_read.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = previous;
+                self.repository.stale_step_read_ready.store(ready, Ordering::Release);
+            }
             *current = staged;
             let partition_unknown = self.aggregated_partition_parent
                 && self
@@ -4289,11 +4341,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .fail_next_fork_commit
                     .swap(false, Ordering::AcqRel);
-            let terminal_unknown = matches!(self.terminal_step, TerminalStepWrite::Staged)
-                && self
-                    .repository
-                    .lose_next_step_terminal_ack
-                    .swap(false, Ordering::AcqRel);
+
             let job_unknown = self.terminal_job
                 && self
                     .repository

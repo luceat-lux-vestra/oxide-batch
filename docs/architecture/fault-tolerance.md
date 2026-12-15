@@ -149,6 +149,15 @@ contract before retrying the upgrade. The launcher does not derive a
 retirement proof from transformed target state, migrate retry reservations,
 or re-run a completed source leaf to clear a reservation.
 
+Direct `ChunkStep::execute` has no durable repository admission. An UNKNOWN
+result blocks that step instance from executing again, even if it is later
+bound into a job. Blocked calls report UNKNOWN without new component work
+or committed counts. The application must independently reconcile the
+uncertain effects and construct a fresh step with its components positioned
+at the reconciled checkpoint. Known outcomes do not block reuse. This
+process-local guard is not durable recovery; repository-backed launches
+continue to use repository lifecycle admission.
+
 When a flow step is UNKNOWN and a secondary after-listener failure cannot
 obtain a diagnostic identifier, the framework emits one bounded
 `step.after_listener.failed` observation after the terminal step commit.

@@ -74,6 +74,7 @@ pub struct ChunkStep<I, O, R, P, W> {
     streams: Vec<StreamRegistration>,
     in_flight_policy: InFlightPolicy,
     definition_digest: [u8; 32],
+    direct_unknown: bool,
 }
 
 impl<I, O, R, P, W> ChunkStep<I, O, R, P, W>
@@ -111,6 +112,7 @@ where
             streams: Vec::new(),
             in_flight_policy: InFlightPolicy::FinishChunk,
             definition_digest: [0; 32],
+            direct_unknown: false,
         }
     }
 
@@ -268,6 +270,14 @@ where
     /// duration of the run. Only counts returned by successful transaction
     /// commits appear in the report. `correlation` identifies the execution for
     /// item, retry, and skip listeners; it never reaches a component.
+    ///
+    /// Direct execution has no repository-backed admission or recovery.
+    /// Once a call returns UNKNOWN, this step instance is blocked: further
+    /// calls return UNKNOWN with zero new work and invoke no components.
+    /// After independently reconciling the uncertain effects, construct a
+    /// fresh step with components positioned at the reconciled checkpoint.
+    /// Moving the blocked step into a job does not clear this guard.
+    /// Known outcomes do not latch the guard.
     pub async fn execute(
         &mut self,
         correlation: &ExecutionCorrelation,
@@ -277,7 +287,11 @@ where
         I: Send + Sync,
         O: Send + Sync,
     {
-        execute_chunk_step(self, correlation, stop, None, |_| {}).await
+        let report = execute_chunk_step(self, correlation, stop, None, |_| {}).await;
+        if report.outcome() == ChunkExecutionOutcome::Unknown {
+            self.direct_unknown = true;
+        }
+        report
     }
 }
 
@@ -1522,6 +1536,11 @@ where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
+    // A direct call has no durable execution record to reconcile. This
+    // guard also covers a previously direct-executed step moved into a job.
+    if step.direct_unknown {
+        return ExecutionState::new().report(ChunkExecutionOutcome::Unknown, None);
+    }
     let ChunkStep {
         name,
         size,

@@ -1526,6 +1526,100 @@ fn unknown_commit_category_is_never_retried_or_skipped() {
     assert_eq!(report.retry_counts().write(), 0);
 }
 
+// An unacknowledged item may be presented again by a reader. The
+// second read is deliberately the same item, not an end-of-input control.
+#[test]
+fn direct_unknown_blocks_reuse_without_new_component_work() {
+    for writer_unknown in [false, true] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let writer = if writer_unknown {
+            writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit))
+        } else {
+            writer
+        };
+        let transactions = Transactions::new(trace.clone());
+        let transactions = if writer_unknown {
+            transactions
+        } else {
+            transactions.failing_commit(ChunkTransactionError::CommitOutcomeUnknown)
+        };
+        let mut step = ChunkStep::new(
+            step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
+            Processor::new(trace.clone()), writer, Arc::new(transactions),
+            Arc::new(Completion),
+        );
+        let (_, stop) = StopSource::new();
+        let first = block_on(step.execute(&correlation(), &stop));
+        assert_eq!(first.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 0);
+        let prior = trace.entries();
+        let prior_batches = batches.lock().expect("batch lock").clone();
+        let blocked = block_on(step.execute(&correlation(), &stop));
+        assert_eq!(blocked.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(blocked.committed_counts(), ChunkCounts::default());
+        assert_eq!(blocked.committed_chunks(), oxide_batch::ChunkCount::ZERO);
+        assert_eq!(trace.entries(), prior);
+        assert_eq!(*batches.lock().expect("batch lock"), prior_batches);
+    }
+}
+
+#[test]
+fn direct_known_rollback_allows_reuse() {
+    let trace = Trace::default();
+    let (writer, batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::new()),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    );
+    let (_, stop) = StopSource::new();
+    let first = block_on(step.execute(&correlation(), &stop));
+    assert!(matches!(first.outcome(), ChunkExecutionOutcome::Failed(_)));
+    assert_eq!(trace.count("rollback"), 1);
+    let second = block_on(step.execute(&correlation(), &stop));
+    assert_eq!(second.outcome(), ChunkExecutionOutcome::Completed);
+    assert_eq!(trace.count("writer"), 2);
+    assert_eq!(*batches.lock().expect("batch lock"), vec![vec![10]]);
+    let third = block_on(step.execute(&correlation(), &stop));
+    assert_eq!(third.outcome(), ChunkExecutionOutcome::Completed);
+    assert_eq!(trace.count("writer"), 2);
+}
+
+#[tokio::test]
+async fn direct_unknown_cannot_be_cleared_by_job_binding() {
+    let trace = Trace::default();
+    let (writer, _) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(), chunk_size(1), Reader::new([1, 1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::with_category(FailureCategory::UnknownCommit)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    );
+    let (_, stop) = StopSource::new();
+    assert_eq!(step.execute(&correlation(), &stop).await.outcome(), ChunkExecutionOutcome::Unknown);
+    let prior = trace.entries();
+    let mut job = ChunkJob::new(
+        JobName::new("direct_unknown_binding").expect("valid name"),
+        step,
+        DefinitionRevision::new("v1").expect("valid revision"),
+        &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+    ).expect("valid chunk job");
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let ids = DeterministicIds::new(NonZeroU64::MIN);
+    let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+    let report = JobLauncher::new(&repository, &clock, &ids)
+        .launch_chunk(&mut job, &JobParameters::new(), &stop).await
+        .expect("blocked report");
+    assert_eq!(report.launch().outcome(), oxide_batch::TaskletExecutionOutcome::Unknown);
+    assert_eq!(report.chunk().expect("chunk report").outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.entries(), prior);
+}
+
 #[test]
 fn writer_unknown_survives_optional_fault_runtime_and_error_listener_failure() {
     for configured in [false, true] {
@@ -1964,6 +2058,7 @@ async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
         UnknownPersistenceFault::JobReject,
         UnknownPersistenceFault::JobAck,
         UnknownPersistenceFault::StepAckInspectionFailure,
+        UnknownPersistenceFault::StepAckMismatch,
         UnknownPersistenceFault::JobAckInspectionFailure,
     ] {
         exercise_standalone_unknown_persistence(fault).await;
@@ -2011,11 +2106,14 @@ async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault)
     fault.inject(&repository);
     let result = launcher.launch_chunk(&mut job, &parameters, &stop).await;
     assert_eq!(repository.terminal_ack_loss_observed(), fault.loses_ack());
+    assert_eq!(repository.stale_terminal_ack_read_observed(), matches!(fault, UnknownPersistenceFault::StepAckMismatch));
     let report = match (fault, result) {
-        (UnknownPersistenceFault::StepReject | UnknownPersistenceFault::StepAckInspectionFailure,
+        (UnknownPersistenceFault::StepReject | UnknownPersistenceFault::StepAckInspectionFailure | UnknownPersistenceFault::StepAckMismatch,
             Err(LaunchError::UnknownStepPersistence { step_execution_id, cause })) => {
             let (expected_step, expected_cause) = if matches!(fault, UnknownPersistenceFault::StepReject) {
                 (BatchStatus::Started, LaunchError::Repository(RepositoryError::Unavailable))
+            } else if matches!(fault, UnknownPersistenceFault::StepAckMismatch) {
+                (BatchStatus::Unknown, LaunchError::Repository(RepositoryError::CommitOutcomeUnknown))
             } else {
                 (BatchStatus::Unknown, LaunchError::CommitReconciliation {
                     cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
@@ -2325,6 +2423,7 @@ enum UnknownPersistenceFault {
     JobReject,
     JobAck,
     StepAckInspectionFailure,
+    StepAckMismatch,
     JobAckInspectionFailure,
 }
 
@@ -2333,6 +2432,7 @@ impl UnknownPersistenceFault {
         match self {
             Self::None => {}
             Self::StepReject => repository.inject_next_step_terminal_commit_failure(),
+            Self::StepAckMismatch => repository.inject_next_step_terminal_ack_mismatch(),
             Self::JobReject => repository.inject_next_job_terminal_commit_failure(),
             Self::StepAck | Self::StepAckInspectionFailure => {
                 repository.inject_next_step_terminal_commit_unknown();
@@ -2349,7 +2449,7 @@ impl UnknownPersistenceFault {
     const fn loses_ack(self) -> bool {
         matches!(
             self,
-            Self::StepAck | Self::JobAck | Self::StepAckInspectionFailure | Self::JobAckInspectionFailure
+            Self::StepAck | Self::JobAck | Self::StepAckInspectionFailure | Self::StepAckMismatch | Self::JobAckInspectionFailure
         )
     }
 }
@@ -2369,6 +2469,7 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         (true, true, true, UnknownPersistenceFault::JobReject),
         (true, true, true, UnknownPersistenceFault::JobAck),
         (false, true, true, UnknownPersistenceFault::StepAckInspectionFailure),
+        (false, true, true, UnknownPersistenceFault::StepAckMismatch),
         (true, true, true, UnknownPersistenceFault::JobAckInspectionFailure),
     ] {
         let trace = Trace::default();
@@ -2442,9 +2543,10 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         persistence_fault.inject(&repository);
         let result = launcher.launch(&job, &parameters, &stop).await;
         assert_eq!(repository.terminal_ack_loss_observed(), persistence_fault.loses_ack());
+        assert_eq!(repository.stale_terminal_ack_read_observed(), matches!(persistence_fault, UnknownPersistenceFault::StepAckMismatch));
         if matches!(persistence_fault,
             UnknownPersistenceFault::StepReject | UnknownPersistenceFault::JobReject |
-            UnknownPersistenceFault::StepAckInspectionFailure | UnknownPersistenceFault::JobAckInspectionFailure
+            UnknownPersistenceFault::StepAckInspectionFailure | UnknownPersistenceFault::StepAckMismatch | UnknownPersistenceFault::JobAckInspectionFailure
         ) {
             let mut inspection = repository.begin().await.expect("fresh inspection");
             let job_execution_id = match (persistence_fault, result) {
@@ -2467,6 +2569,15 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                         .expect("read step").expect("step exists");
                     assert_eq!(step.metadata().status(), BatchStatus::Unknown);
                     job_execution_id
+                }
+                (UnknownPersistenceFault::StepAckMismatch, Err(FlowRuntimeError::UnknownStepPersistence {
+                    step_execution_id, cause,
+                })) => {
+                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown));
+                    let step = inspection.get_step_execution(step_execution_id).await
+                        .expect("read step").expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    step.job_execution_id()
                 }
                 (UnknownPersistenceFault::StepAckInspectionFailure, Err(FlowRuntimeError::UnknownStepPersistence {
                     step_execution_id, cause,

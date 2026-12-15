@@ -1935,7 +1935,10 @@ impl FlowRuntimeError {
         } else if matches!(
             self,
             Self::UnknownStepPersistence { .. }
+                | Self::UnknownJobFinalization { confirmed_unknown: false, .. }
+                | Self::NestedUnresolvedFinalization { .. }
                 | Self::NestedLaunchUncertainty { .. }
+                | Self::CommitReconciliation { .. }
         ) {
             1
         } else {
@@ -1962,6 +1965,35 @@ impl FlowRuntimeError {
                     ..
                 })
         )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod uncertainty_priority_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_uncertainty_retains_both_errors_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let confirmed = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        for (first, second) in [
+            (reported.clone(), confirmed.clone()),
+            (confirmed.clone(), reported.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_confirmed_unknown());
+            assert_eq!(merged, FlowRuntimeError::ParallelUncertainty {
+                primary: Box::new(confirmed.clone()),
+                secondary: Box::new(reported.clone()),
+            });
+        }
     }
 }
 

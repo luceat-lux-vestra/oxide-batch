@@ -554,6 +554,67 @@ async fn unknown_child_leaves_parent_unknown_without_fabricated_terminal()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn nested_unknown_preserves_child_terminal_persistence_error() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FlowRuntimeError, LaunchError};
+
+    for reject_job in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
+        let (parent, nested) = single_nested_parent("unknown-parent", child)?;
+        let (clock, ids, repository) = infrastructure();
+        if reject_job {
+            repository.inject_next_job_terminal_commit_failure();
+        } else {
+            repository.inject_next_step_terminal_commit_failure();
+        }
+        let (_, stop) = StopSource::new();
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let parameters = parent_parameters("unknown-rejection", Some("payload"))?;
+        let Err(FlowRuntimeError::NestedLaunchUncertainty { cause }) =
+            launcher.launch(&parent, &parameters, &stop).await else {
+                return Err("nested launch discarded persistence uncertainty".into());
+            };
+        let step_id = match *cause {
+            LaunchError::UnknownStepPersistence { step_execution_id, cause } if !reject_job => {
+                assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
+                step_execution_id
+            }
+            LaunchError::UnknownJobFinalization { job_execution_id, step_execution_id, cause }
+                if reject_job => {
+                assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
+                let mut unit = repository.begin().await?;
+                let step = unit.get_step_execution(step_execution_id).await?.ok_or("child step missing")?;
+                assert_eq!(step.job_execution_id(), job_execution_id);
+                unit.rollback().await?;
+                step_execution_id
+            }
+            _ => return Err("unexpected nested UNKNOWN error".into()),
+        };
+        let mut unit = repository.begin().await?;
+        let key = JobInstanceKey::new(JobName::new("unknown-parent")?, &parameters);
+        let instance = unit.find_job_instance(&key).await?.ok_or("parent missing")?;
+        let parent_execution = unit.latest_job_execution(instance.id()).await?.ok_or("attempt missing")?;
+        let link = unit.nested_job_link(parent_execution.id(), &nested).await?.ok_or("link missing")?;
+        let child_step = unit.get_step_execution(step_id).await?.ok_or("child step missing")?;
+        let child_job = unit.get_job_execution(link.child_job_execution_id()).await?.ok_or("child missing")?;
+        let expected = if reject_job { BatchStatus::Unknown } else { BatchStatus::Started };
+        assert_eq!(parent_execution.metadata().status(), expected);
+        assert_eq!(child_step.metadata().status(), expected);
+        assert_eq!(child_job.metadata().status(), BatchStatus::Started);
+        assert_eq!(child_step.job_execution_id(), child_job.id());
+        assert!(link.terminal().is_none());
+        unit.rollback().await?;
+        assert!(matches!(
+            launcher.launch(&parent, &parameters, &stop).await,
+            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive { status, .. }))
+                if status == expected
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn unresolved_prior_child_marks_restart_parent_unknown() -> Result<(), Box<dyn Error>> {
     let child = child_job(
         Arc::new(AtomicUsize::new(0)),
