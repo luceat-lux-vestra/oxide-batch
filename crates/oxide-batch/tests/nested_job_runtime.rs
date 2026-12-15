@@ -785,16 +785,23 @@ async fn nested_unknown_preserves_child_terminal_persistence_error() -> Result<(
         assert_eq!(child_step.metadata().status(), expected);
         assert_eq!(
             child_job.metadata().status(),
-            if reject_job { BatchStatus::Started } else { BatchStatus::Unknown }
+            if reject_job {
+                BatchStatus::Started
+            } else {
+                BatchStatus::Unknown
+            }
         );
         assert_eq!(child_step.job_execution_id(), child_job.id());
         assert!(link.terminal().is_none());
         unit.rollback().await?;
         assert!(matches!(
             launcher.launch(&parent, &parameters, &stop).await,
-            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
-                status: BatchStatus::Unknown, ..
-            }))
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

@@ -660,9 +660,12 @@ async fn custom_leaf_reported_unknown_terminal_rejection_and_lost_ack() -> Resul
         unit.rollback().await?;
         assert!(matches!(
             launcher.launch(&job, &parameters, &stop).await,
-            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
-                status: BatchStatus::Unknown, ..
-            }))
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1717,7 +1720,9 @@ async fn custom_leaf_store_enforces_scope_and_total_limits() -> Result<(), Box<d
         .custom_leaf_reservation_identity(owner_b, key_b)
         .await?
         .ok_or("reservation B missing")?;
-    store.complete_custom_leaf(owner_b, key_b, identity_b).await?;
+    store
+        .complete_custom_leaf(owner_b, key_b, identity_b)
+        .await?;
     store
         .reserve_custom_leaf(owner_c, reservation(key_c))
         .await?;
@@ -1991,7 +1996,10 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         oxide_batch::DefinitionUpgradeRevision::new("edge-v1")?,
         source_definition,
         target_plan.definition_identity().clone(),
-        [oxide_batch::DefinitionNodeUpgrade::new(id.clone(), id.clone())],
+        [oxide_batch::DefinitionNodeUpgrade::new(
+            id.clone(),
+            id.clone(),
+        )],
         [],
     )?;
     let selected = oxide_batch::DefinitionUpgradeExecution::new(edge.clone(), [])?;
@@ -2028,10 +2036,16 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
     assert_eq!(store.unresolved().await?, 1);
     let mut unit = repository.begin().await?;
     assert_eq!(
-        unit.latest_job_execution(first.instance().id()).await?.as_ref(),
+        unit.latest_job_execution(first.instance().id())
+            .await?
+            .as_ref(),
         Some(second.job_execution())
     );
-    assert!(unit.latest_flow_step(first.instance().id(), &id).await?.is_none());
+    assert!(
+        unit.latest_flow_step(first.instance().id(), &id)
+            .await?
+            .is_none()
+    );
     unit.rollback().await?;
 
     // Only the test fixture knows this explicit owner and resolved disposition.
@@ -2040,7 +2054,9 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
         .custom_leaf_reservation_identity(fixture_owner, legacy)
         .await?
         .ok_or("legacy reservation missing")?;
-    store.complete_custom_leaf(fixture_owner, legacy, identity).await?;
+    store
+        .complete_custom_leaf(fixture_owner, legacy, identity)
+        .await?;
     let recovered = launcher.launch(&job, &parameters, &stop).await?;
     assert_eq!(recovered.instance().id(), first.instance().id());
     assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
@@ -2470,7 +2486,10 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
                 .custom_leaf_reservation_identity(fixture_owner, legacy)
                 .await?
                 .ok_or("source legacy reservation missing")?;
-            store.inner.complete_custom_leaf(fixture_owner, legacy, identity).await?;
+            store
+                .inner
+                .complete_custom_leaf(fixture_owner, legacy, identity)
+                .await?;
         }
         let result = launcher
             .launch_compatible(&target, &selected, &parameters, &stop)

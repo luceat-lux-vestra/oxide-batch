@@ -484,13 +484,20 @@ async fn explicit_completion_cannot_remove_recreated_or_advanced_reservation()
         .ok_or("original identity missing")?;
     assert!(format!("{old:?}").contains("redacted"));
     assert_eq!(
-        store.custom_leaf_reservation_identity(other, original).await,
+        store
+            .custom_leaf_reservation_identity(other, original)
+            .await,
         Err(FaultStateError::StaleReservation)
     );
     store.complete_custom_leaf(owner, original, old).await?;
     store.complete_custom_leaf(owner, original, old).await?;
     assert_eq!(store.unresolved().await?, 0);
-    assert_eq!(store.custom_leaf_reservation_identity(owner, original).await?, None);
+    assert_eq!(
+        store
+            .custom_leaf_reservation_identity(owner, original)
+            .await?,
+        None
+    );
 
     // Same owner, same key, same ordinal, but a distinct reservation.
     store.reserve_custom_leaf(owner, reservation(first)).await?;
@@ -504,17 +511,24 @@ async fn explicit_completion_cannot_remove_recreated_or_advanced_reservation()
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(store.unresolved().await?, 1);
-    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, Some(first));
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, original, legacy).await?,
+        Some(first)
+    );
 
     // Advancing the ordinal invalidates an earlier reconciliation snapshot.
-    store.reserve_custom_leaf(owner, reservation(second)).await?;
+    store
+        .reserve_custom_leaf(owner, reservation(second))
+        .await?;
     let advanced = store
         .custom_leaf_reservation_identity(owner, original)
         .await?
         .ok_or("advanced identity missing")?;
     assert_ne!(replacement, advanced);
     assert_eq!(
-        store.complete_custom_leaf(owner, original, replacement).await,
+        store
+            .complete_custom_leaf(owner, original, replacement)
+            .await,
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(
@@ -522,8 +536,13 @@ async fn explicit_completion_cannot_remove_recreated_or_advanced_reservation()
         Err(FaultStateError::StaleReservation)
     );
     assert_eq!(store.unresolved().await?, 1);
-    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, Some(second));
-    store.complete_custom_leaf(owner, original, advanced).await?;
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, original, legacy).await?,
+        Some(second)
+    );
+    store
+        .complete_custom_leaf(owner, original, advanced)
+        .await?;
     assert_eq!(store.unresolved().await?, 0);
     Ok(())
 }

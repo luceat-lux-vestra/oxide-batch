@@ -2481,16 +2481,32 @@ async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault)
                 cause,
             }),
         ) => {
-            assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
-            let LaunchError::UnknownStepPersistence { step_execution_id, cause } = *prior else {
+            assert_eq!(
+                *cause,
+                LaunchError::Repository(RepositoryError::Unavailable)
+            );
+            let LaunchError::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } = *prior
+            else {
                 panic!("original UNKNOWN step error missing");
             };
-            assert_eq!(*cause, LaunchError::Repository(RepositoryError::Unavailable));
+            assert_eq!(
+                *cause,
+                LaunchError::Repository(RepositoryError::Unavailable)
+            );
             let mut inspection = repository.begin().await.expect("fresh inspection");
-            let step = inspection.get_step_execution(step_execution_id).await
-                .expect("read step").expect("step exists");
-            let job = inspection.get_job_execution(job_execution_id).await
-                .expect("read job").expect("job exists");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let job = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
             assert_eq!(step.job_execution_id(), job_execution_id);
             assert_eq!(step.metadata().status(), BatchStatus::Started);
             assert_eq!(job.metadata().status(), BatchStatus::Started);
@@ -3011,13 +3027,26 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                         cause,
                     }),
                 ) => {
-                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
-                    let FlowRuntimeError::UnknownStepPersistence { step_execution_id, cause } = *prior else {
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        cause,
+                    } = *prior
+                    else {
                         panic!("original UNKNOWN step error missing");
                     };
-                    assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
-                    let step = inspection.get_step_execution(step_execution_id).await
-                        .expect("read step").expect("step exists");
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
                     assert_eq!(step.job_execution_id(), job_execution_id);
                     assert_eq!(step.metadata().status(), BatchStatus::Started);
                     job_execution_id
@@ -4708,18 +4737,38 @@ async fn ambiguous_retry_reservation_fences_job_without_guessing_rollback_accoun
         assert_eq!(chunk.outcome(), ChunkExecutionOutcome::Unknown);
         assert_eq!(chunk.rollback_count(), 1);
         assert_eq!(chunk.retry_counts().write(), 0);
-        assert_eq!(report.launch().step_execution().metadata().status(), BatchStatus::Unknown);
-        assert_eq!(report.launch().job_execution().metadata().status(), BatchStatus::Unknown);
+        assert_eq!(
+            report.launch().step_execution().metadata().status(),
+            BatchStatus::Unknown
+        );
+        assert_eq!(
+            report.launch().job_execution().metadata().status(),
+            BatchStatus::Unknown
+        );
         // The fake store does not write the repository counter; a terminal
         // write would guess whether the reservation already charged it.
-        assert_eq!(report.launch().step_execution().metadata().counts().rolled_back(), 0);
-        assert_eq!(state.unresolved().await.expect("retained keys"), u32::from(committed));
+        assert_eq!(
+            report
+                .launch()
+                .step_execution()
+                .metadata()
+                .counts()
+                .rolled_back(),
+            0
+        );
+        assert_eq!(
+            state.unresolved().await.expect("retained keys"),
+            u32::from(committed)
+        );
         assert!(sleeper.recorded().is_empty());
         assert!(matches!(
             launcher.launch_chunk(&mut job, &parameters, &stop).await,
-            Err(LaunchError::Repository(RepositoryError::ExecutionAlreadyActive {
-                status: BatchStatus::Unknown, ..
-            }))
+            Err(LaunchError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
         ));
         assert_eq!(trace.count("writer"), 1);
         assert_eq!(trace.count("rollback"), 1);

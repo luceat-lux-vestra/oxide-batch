@@ -1982,9 +1982,9 @@ impl FlowRuntimeError {
             }
             Self::SplitSiblingUnresolved { sibling } => sibling.carries_reported_unknown(),
             Self::UnknownStepPersistence { .. } => true,
-            Self::UnknownJobFinalization { prior: Some(prior), .. } => {
-                prior.carries_reported_unknown()
-            }
+            Self::UnknownJobFinalization {
+                prior: Some(prior), ..
+            } => prior.carries_reported_unknown(),
             Self::NestedLaunchUncertainty { cause } => matches!(
                 cause.as_ref(),
                 crate::LaunchError::UnknownStepPersistence { .. }
@@ -2095,8 +2095,8 @@ mod uncertainty_priority_tests {
             branch(2, BatchStatus::Unknown, Some(blocked.clone())),
             branch(3, BatchStatus::Failed, Some(blocked.clone())),
         ];
-        let selected = select_split_branch(&branches, BatchStatus::Unknown)
-            .expect("an UNKNOWN branch");
+        let selected =
+            select_split_branch(&branches, BatchStatus::Unknown).expect("an UNKNOWN branch");
         assert_eq!(selected.index, 1);
         assert_eq!(selected.flow_failure.as_ref(), Some(&diagnostic));
 
@@ -2130,10 +2130,7 @@ mod uncertainty_priority_tests {
             cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
         };
         let other = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-        for (first, second) in [
-            (reported.clone(), other.clone()),
-            (other.clone(), reported),
-        ] {
+        for (first, second) in [(reported.clone(), other.clone()), (other.clone(), reported)] {
             let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
             assert!(merged.carries_reported_unknown());
             assert!(!merged.carries_confirmed_unknown());
@@ -3955,10 +3952,9 @@ impl<'a> FlowLauncher<'a> {
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
-        let selected = select_split_branch(&joined, aggregate_status)
-            .ok_or(FlowRuntimeError::Repository(
-                RepositoryError::FlowStateCorrupt,
-            ))?;
+        let selected = select_split_branch(&joined, aggregate_status).ok_or(
+            FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
+        )?;
         let exit_status = selected.exit_status.clone();
         let failure = selected.failure;
         let flow_failure = selected.flow_failure.clone();
@@ -5126,7 +5122,8 @@ impl<'a> FlowLauncher<'a> {
             }
         }
         if let Some(upgrade) = upgrade
-            && let Err(error) = ensure_upgrade_retry_scopes_clear(job, upgrade, &source_retry_keys).await
+            && let Err(error) =
+                ensure_upgrade_retry_scopes_clear(job, upgrade, &source_retry_keys).await
         {
             unit.rollback().await?;
             return Err(error);
@@ -5505,7 +5502,9 @@ impl<'a> FlowLauncher<'a> {
                                 }
                                 Err(crate::FaultStateError::ReservationCommitUnknown) => {
                                     return Ok(CustomLeafInvocation::Handler(Ok(
-                                        crate::CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown),
+                                        crate::CustomLeafResult::new(
+                                            TaskletOutcome::CommitOutcomeUnknown,
+                                        ),
                                     )));
                                 }
                                 Err(_) => return Err(RepositoryError::Unavailable.into()),
@@ -6886,14 +6885,10 @@ async fn collect_upgrade_retry_keys(
         } else {
             None
         };
-        let state_digest = custom_leaf_retry_state_digest(
-            historical.as_ref().and_then(FlowStepState::context),
-        )?;
-        let scope_digest = custom_leaf_retry_scope_digest(
-            source.manifest_digest(),
-            instance_id,
-            &source_node,
-        );
+        let state_digest =
+            custom_leaf_retry_state_digest(historical.as_ref().and_then(FlowStepState::context))?;
+        let scope_digest =
+            custom_leaf_retry_scope_digest(source.manifest_digest(), instance_id, &source_node);
         let key = crate::RetryKey::derive(
             &scope_digest,
             &step_name,
@@ -7219,10 +7214,7 @@ struct PartitionRun {
 // Branches are supplied in canonical index order. Retain UNKNOWN evidence
 // when available; transition-blocking FAILED branches still outrank ordinary
 // FAILED branches.
-fn select_split_branch(
-    joined: &[SplitBranchRun],
-    status: BatchStatus,
-) -> Option<&SplitBranchRun> {
+fn select_split_branch(joined: &[SplitBranchRun], status: BatchStatus) -> Option<&SplitBranchRun> {
     let matching = || joined.iter().filter(|branch| branch.status == status);
     if status == BatchStatus::Unknown {
         matching()

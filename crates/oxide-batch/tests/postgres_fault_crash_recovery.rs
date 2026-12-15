@@ -251,7 +251,10 @@ impl FaultStateStore for CrashReservationStore {
             if self.point == CrashPoint::BeforeReservationCommit {
                 std::process::exit(CRASH_EXIT_CODE);
             }
-            let result = self.inner.reserve_with_rollback_accounting(reservation).await;
+            let result = self
+                .inner
+                .reserve_with_rollback_accounting(reservation)
+                .await;
             if result.is_ok() {
                 std::process::exit(CRASH_EXIT_CODE);
             }
@@ -734,8 +737,11 @@ async fn terminal_rollback_accounting_case(
                 oxide_batch::FlowTarget::Terminal(oxide_batch::TerminalKind::Complete),
             )?
             .compile(&name, DefinitionRevision::new("rollback-accounting-v1")?)?;
-        let job = oxide_batch::FlowJob::new(name, plan)?
-            .with_chunk_step(node.clone(), step, &revisions)?;
+        let job = oxide_batch::FlowJob::new(name, plan)?.with_chunk_step(
+            node.clone(),
+            step,
+            &revisions,
+        )?;
         let report = oxide_batch::FlowLauncher::new(&repository, &clock, &ids)
             .launch(&job, &JobParameters::new(), &stop)
             .await?;
@@ -762,7 +768,12 @@ async fn terminal_rollback_accounting_case(
         assert_eq!(chunk.rollback_count(), expected);
         assert_eq!(chunk.retry_counts().write(), 1);
         assert_eq!(
-            report.launch().step_execution().metadata().counts().rolled_back(),
+            report
+                .launch()
+                .step_execution()
+                .metadata()
+                .counts()
+                .rolled_back(),
             expected
         );
         report.launch().step_execution().job_execution_id()
@@ -786,7 +797,10 @@ async fn terminal_rollback_accounting_case(
         .load_committed_state(ChunkTransactionContext::new(job_id, step.id()))
         .await?;
     assert_eq!(durable.fault_progress().retries().write(), 1);
-    assert_eq!(witness_count(url, job_name).await?, i64::try_from(expected)?);
+    assert_eq!(
+        witness_count(url, job_name).await?,
+        i64::try_from(expected)?
+    );
     repository.close().await?;
     Ok(())
 }

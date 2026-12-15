@@ -1292,7 +1292,7 @@ impl<'a> JobLauncher<'a> {
         }
         .await;
         let step_execution = match step_result {
-            Ok(step) => step,
+            Ok(execution) => execution,
             Err(prior) if outcome == TaskletExecutionOutcome::Unknown => {
                 // Do not claim the step write succeeded. Fence the job using
                 // the handler's reported uncertainty, keeping both errors if

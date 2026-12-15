@@ -748,9 +748,12 @@ impl fmt::Debug for CustomLeafReservationIdentity {
 // stores without retaining removed keys. Exhaustion fails closed, never wraps.
 static NEXT_CUSTOM_LEAF_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_custom_leaf_reservation_identity() -> Result<CustomLeafReservationIdentity, FaultStateError> {
+fn next_custom_leaf_reservation_identity() -> Result<CustomLeafReservationIdentity, FaultStateError>
+{
     let generation = NEXT_CUSTOM_LEAF_RESERVATION_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
         .map_err(|_| FaultStateError::Unavailable)?;
     NonZeroU64::new(generation)
         .map(CustomLeafReservationIdentity::from_generation)
@@ -957,7 +960,7 @@ pub trait FaultStateStore: Send + Sync {
     /// caller must establish the disposition of the reservation identified by
     /// `identity`, not simply the key or ordinal. Compare identity and owner
     /// atomically with removal. Absence is idempotent; any replacement or
-    /// advanced reservation must remain charged and return StaleReservation.
+    /// advanced reservation must remain charged and return `StaleReservation`.
     fn complete_custom_leaf(
         &self,
         _scope: RetryKey,

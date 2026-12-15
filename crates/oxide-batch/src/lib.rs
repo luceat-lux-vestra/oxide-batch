@@ -467,9 +467,8 @@ pub use diagnostics::{
 pub use fault::{BackoffOutcome, BackoffSleeper};
 pub use fault_state::{
     CustomLeafReservationIdentity, CustomLeafRetirement, FaultProgress, FaultRuntime,
-    FaultStateEntry, FaultStateEnvelope,
-    FaultStateError, FaultStateFormatError, FaultStateStore, InMemoryFaultState, RetryCounts,
-    RetryKey, RetryReservation,
+    FaultStateEntry, FaultStateEnvelope, FaultStateError, FaultStateFormatError, FaultStateStore,
+    InMemoryFaultState, RetryCounts, RetryKey, RetryReservation,
 };
 pub use flow::{
     DeciderError, DecisionInput, DecisionStepInput, FlowEvent, FlowEventKind, FlowEventSink,
