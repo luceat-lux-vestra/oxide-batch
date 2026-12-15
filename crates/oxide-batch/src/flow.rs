@@ -1301,7 +1301,7 @@ pub enum FlowFailure {
         /// Logical nested-job node.
         node: NodeId,
     },
-    /// A custom leaf could not safely read its retry state before step admission.
+    /// A custom leaf could not safely admit work or reserve a retry.
     CustomLeafRetryAdmission {
         /// Logical custom-leaf node.
         node: NodeId,
@@ -2583,10 +2583,7 @@ impl<'a> FlowLauncher<'a> {
                                     listener_failures,
                                 ));
                             }
-                            if matches!(
-                                run.flow_failure,
-                                Some(FlowFailure::CustomLeafRetryRetirement { .. })
-                            ) {
+                            if blocks_flow_transition(run.flow_failure.as_ref()) {
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -4915,7 +4912,7 @@ impl<'a> FlowLauncher<'a> {
         tasklet_context: TaskletContext<'_>,
         previous_state: Option<&crate::ExecutionContext>,
         stop: &StopToken,
-    ) -> Result<Result<crate::CustomLeafResult, TaskletFailure>, FlowRuntimeError> {
+    ) -> Result<CustomLeafInvocation, FlowRuntimeError> {
         let Some(fault) = registration.fault_runtime() else {
             return self
                 .invoke_custom_leaf_once_with_execution_control(
@@ -4925,7 +4922,8 @@ impl<'a> FlowLauncher<'a> {
                     previous_state,
                     stop,
                 )
-                .await;
+                .await
+                .map(CustomLeafInvocation::Handler);
         };
         let (scope, key, legacy_key) = custom_leaf_retry_keys(
             fingerprint,
@@ -4952,7 +4950,7 @@ impl<'a> FlowLauncher<'a> {
             match invoked {
                 // Only durable lifecycle completion or a committed new
                 // checkpoint generation may retire this owner's reservation.
-                Ok(result) => return Ok(Ok(result)),
+                Ok(result) => return Ok(CustomLeafInvocation::Handler(Ok(result))),
                 Err(failure) => {
                     let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
                     let descriptor = FaultDescriptor::new(
@@ -4965,7 +4963,7 @@ impl<'a> FlowLauncher<'a> {
                     );
                     match fault.policy().decide(&descriptor, FaultEvidence::NONE) {
                         FaultDecision::Retry { ordinal, delay } => {
-                            fault
+                            match fault
                                 .state()
                                 .reserve_custom_leaf(
                                     scope,
@@ -4977,28 +4975,39 @@ impl<'a> FlowLauncher<'a> {
                                     ),
                                 )
                                 .await
-                                .map_err(|_| RepositoryError::Unavailable)?;
+                            {
+                                Ok(()) => {}
+                                Err(error @ crate::FaultStateError::CapacityExhausted { .. }) => {
+                                    return Ok(CustomLeafInvocation::RetryRejected {
+                                        failure,
+                                        error,
+                                    });
+                                }
+                                Err(_) => return Err(RepositoryError::Unavailable.into()),
+                            }
                             match fault.sleeper().sleep(delay, stop).await {
                                 BackoffOutcome::Elapsed => {}
                                 BackoffOutcome::Stopped => {
-                                    return Ok(Ok(crate::CustomLeafResult::new(
-                                        TaskletOutcome::Stopped,
+                                    return Ok(CustomLeafInvocation::Handler(Ok(
+                                        crate::CustomLeafResult::new(TaskletOutcome::Stopped),
                                     )));
                                 }
                             }
                         }
                         FaultDecision::Stop => {
-                            return Ok(Ok(crate::CustomLeafResult::new(TaskletOutcome::Stopped)));
+                            return Ok(CustomLeafInvocation::Handler(Ok(
+                                crate::CustomLeafResult::new(TaskletOutcome::Stopped),
+                            )));
                         }
                         FaultDecision::Unknown => {
-                            return Ok(Ok(crate::CustomLeafResult::new(
-                                TaskletOutcome::CommitOutcomeUnknown,
+                            return Ok(CustomLeafInvocation::Handler(Ok(
+                                crate::CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown),
                             )));
                         }
                         FaultDecision::FailAndRollback | FaultDecision::Skip { .. } => {
-                            return Ok(Err(failure));
+                            return Ok(CustomLeafInvocation::Handler(Err(failure)));
                         }
-                        _ => return Ok(Err(failure)),
+                        _ => return Ok(CustomLeafInvocation::Handler(Err(failure))),
                     }
                 }
             }
@@ -5137,7 +5146,7 @@ impl<'a> FlowLauncher<'a> {
             job_scope,
             step_scope.as_ref(),
         );
-        let invoked = match self
+        let (invoked, retry_rejection) = match self
             .invoke_custom_leaf_with_fault(
                 fingerprint,
                 compiled,
@@ -5148,7 +5157,10 @@ impl<'a> FlowLauncher<'a> {
             )
             .await
         {
-            Ok(invoked) => invoked,
+            Ok(CustomLeafInvocation::Handler(invoked)) => (invoked, None),
+            Ok(CustomLeafInvocation::RetryRejected { failure, error }) => {
+                (Err(failure), Some(error))
+            }
             Err(error) => {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
@@ -5454,7 +5466,12 @@ impl<'a> FlowLauncher<'a> {
                 self.clock.now(),
             ));
         }
-        let flow_failure = if state_failure && outcome == TaskletExecutionOutcome::Unknown {
+        let flow_failure = if let Some(error) = retry_rejection {
+            Some(FlowFailure::CustomLeafRetryAdmission {
+                node: compiled.id().clone(),
+                error,
+            })
+        } else if state_failure && outcome == TaskletExecutionOutcome::Unknown {
             Some(FlowFailure::CustomLeafState {
                 node: compiled.id().clone(),
             })
@@ -5480,6 +5497,10 @@ impl<'a> FlowLauncher<'a> {
                 TaskletExecutionOutcome::Failed(value) => Some(FlowFailure::Tasklet(value)),
                 _ => None,
             }
+        };
+        let failure = match retry_rejection {
+            Some(error) => Some(retry_boundary_summary(error, retry_boundary_id)?),
+            None => failure,
         };
         Ok(StepRun {
             execution,
@@ -6391,6 +6412,14 @@ fn repeat_primary_tasklet_failure(failure: &crate::RepeatFailure) -> TaskletFail
             repeat_callback_tasklet_failure(callback.kind())
         }
     }
+}
+
+enum CustomLeafInvocation {
+    Handler(Result<crate::CustomLeafResult, TaskletFailure>),
+    RetryRejected {
+        failure: TaskletFailure,
+        error: crate::FaultStateError,
+    },
 }
 
 struct StepRun {

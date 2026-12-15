@@ -656,11 +656,23 @@ impl CustomLeafHandler for RetryThenUncertainLeaf {
 #[tokio::test]
 async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<(), Box<dyn Error>>
 {
+    exercise_custom_leaf_retry_capacity(false).await
+}
+
+#[tokio::test]
+async fn custom_leaf_capacity_rejection_finalizes_known_failure() -> Result<(), Box<dyn Error>> {
+    exercise_custom_leaf_retry_capacity(true).await
+}
+
+async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
     let (name, id, plan) = node("custom-leaf-uncertain-retry", None, Some(policy.clone()))?;
     let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
     let state: Arc<dyn oxide_batch::FaultStateStore> = Arc::new(
-        InMemoryFaultState::new_custom_leaf(policy.retry_state_limit(), RetryStateLimit::new(8)?),
+        InMemoryFaultState::new_custom_leaf(
+            policy.retry_state_limit(),
+            RetryStateLimit::new(if exhausted { 1 } else { 8 })?,
+        ),
     );
     let runtime = FaultRuntime::new(
         policy,
@@ -676,7 +688,7 @@ async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<
         handler.clone(),
     )
     .with_fault_runtime(runtime);
-    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id, registration)?;
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
     let (clock, ids, repository) = infrastructure();
     let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
     let (_, stop) = StopSource::new();
@@ -714,7 +726,40 @@ async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<
     )?;
     let second = launcher.launch(&job, &second_params, &stop).await?;
     assert_ne!(first.instance().id(), second.instance().id());
-    assert_eq!(second.outcome(), &FlowExecutionOutcome::Completed);
+    if exhausted {
+        assert!(matches!(
+            second.outcome(),
+            FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryAdmission {
+                node,
+                error: oxide_batch::FaultStateError::CapacityExhausted { max: 1 },
+            }) if node == &id
+        ));
+        assert_eq!(
+            second.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            second.step_executions()[0].metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            second
+                .job_execution()
+                .metadata()
+                .failure()
+                .map(oxide_batch::FailureSummary::category),
+            Some(FailureCategory::TransientInfrastructure)
+        );
+        assert_eq!(second.decisions(), []);
+        assert_eq!(handler.0.load(Ordering::SeqCst), 3);
+        assert_eq!(state.unresolved().await?, 1);
+        // The known failure is terminal; a subsequent admissible attempt
+        // can complete without a retry reservation while A stays unresolved.
+        let restarted = launcher.launch(&job, &second_params, &stop).await?;
+        assert_eq!(restarted.outcome(), &FlowExecutionOutcome::Completed);
+    } else {
+        assert_eq!(second.outcome(), &FlowExecutionOutcome::Completed);
+    }
     assert_eq!(handler.0.load(Ordering::SeqCst), 4);
     // The second instance consumed and cleared its own retry, not the first's.
     assert_eq!(state.unresolved().await?, 1);
