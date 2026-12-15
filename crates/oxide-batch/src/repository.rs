@@ -39,6 +39,85 @@ pub use sqlserver::{
     SqlServerConfig, SqlServerConfigError, SqlServerJobRepository, SqlServerMigrator,
 };
 
+// The database adapters encode execution timestamps as signed Unix
+// milliseconds. Canonicalize after domain transition validation but before
+// persistence, so the returned proposal equals a later durable read without
+// weakening reconciliation or adding a database round trip.
+#[cfg(any(
+    feature = "mongodb",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "sqlite",
+    feature = "sqlserver"
+))]
+fn millisecond_metadata(
+    metadata: &crate::ExecutionMetadata,
+) -> Result<crate::ExecutionMetadata, crate::RepositoryError> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn canonical(value: SystemTime) -> Result<SystemTime, crate::RepositoryError> {
+        let elapsed = value
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| crate::RepositoryError::Unavailable)?;
+        let millis = i64::try_from(elapsed.as_millis())
+            .map_err(|_| crate::RepositoryError::Unavailable)?;
+        let millis = u64::try_from(millis).map_err(|_| crate::RepositoryError::Unavailable)?;
+        UNIX_EPOCH
+            .checked_add(Duration::from_millis(millis))
+            .ok_or(crate::RepositoryError::Unavailable)
+    }
+
+    let timestamps = metadata.timestamps();
+    Ok(crate::ExecutionMetadata::new(
+        metadata.status(),
+        metadata.exit_status().clone(),
+        crate::ExecutionTimestamps::new(
+            canonical(timestamps.created_at())?,
+            timestamps.started_at().map(canonical).transpose()?,
+            timestamps.ended_at().map(canonical).transpose()?,
+        )?,
+        metadata.counts(),
+        metadata.failure(),
+    )?)
+}
+
+#[cfg(any(
+    feature = "mongodb",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "sqlite",
+    feature = "sqlserver"
+))]
+fn millisecond_job_execution(
+    execution: &crate::JobExecution,
+) -> Result<crate::JobExecution, crate::RepositoryError> {
+    Ok(crate::JobExecution::from_snapshot(
+        execution.id(),
+        execution.job_instance_id(),
+        millisecond_metadata(execution.metadata())?,
+        execution.version(),
+    ))
+}
+
+#[cfg(any(
+    feature = "mongodb",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "sqlite",
+    feature = "sqlserver"
+))]
+fn millisecond_step_execution(
+    execution: &crate::StepExecution,
+) -> Result<crate::StepExecution, crate::RepositoryError> {
+    Ok(crate::StepExecution::from_snapshot(
+        execution.id(),
+        execution.job_execution_id(),
+        execution.step_name().clone(),
+        millisecond_metadata(execution.metadata())?,
+        execution.version(),
+    ))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RepeatManifestOwner {
     Static,
