@@ -977,6 +977,102 @@ async fn custom_leaf_invalid_state_survives_listener_id_exhaustion() -> Result<(
     Ok(())
 }
 
+// Reject the secondary listener ID, but allow the independently allocated
+// job failure ID after the step commits. No fault policy reserves it early.
+struct RejectSecondFailureId<'a> {
+    delegate: &'a dyn oxide_batch::IdGenerator,
+    calls: AtomicUsize,
+}
+
+impl oxide_batch::IdGenerator for RejectSecondFailureId<'_> {
+    fn next_job_instance_id(
+        &self,
+    ) -> Result<oxide_batch::JobInstanceId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_instance_id()
+    }
+
+    fn next_job_execution_id(
+        &self,
+    ) -> Result<oxide_batch::JobExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_job_execution_id()
+    }
+
+    fn next_step_execution_id(
+        &self,
+    ) -> Result<oxide_batch::StepExecutionId, oxide_batch::IdGenerationError> {
+        self.delegate.next_step_execution_id()
+    }
+
+    fn next_failure_id(&self) -> Result<oxide_batch::FailureId, oxide_batch::IdGenerationError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(oxide_batch::IdGenerationError::Exhausted {
+                kind: oxide_batch::IdentifierKind::Failure,
+            });
+        }
+        self.delegate.next_failure_id()
+    }
+}
+
+#[tokio::test]
+async fn unclassified_leaf_failure_survives_missing_listener_id() -> Result<(), Box<dyn Error>> {
+    for mode in [Mode::Error, Mode::WrongState] {
+        let revision = ComponentRevision::new("listener-v1")?;
+        let (name, id, plan) = node("unclassified-leaf-failure", Some(revision.clone()), None)?;
+        let registration = CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            Arc::new(OutcomeHandler(mode)),
+        )
+        .with_listener(revision, Arc::new(FailOnFailedAfter));
+        let job =
+            FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+        let (clock, ids, repository) = infrastructure();
+        let injected = RejectSecondFailureId {
+            delegate: ids.as_ref(),
+            calls: AtomicUsize::new(0),
+        };
+        let events = UnknownDiagnosticSink::default();
+        let (_, stop) = StopSource::new();
+        let report = FlowLauncher::new(&repository, clock.as_ref(), &injected)
+            .with_event_sink(&events)
+            .launch(&job, &JobParameters::new(), &stop)
+            .await?;
+        assert_eq!(injected.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(
+            report.step_executions()[0].metadata().status(),
+            BatchStatus::Failed
+        );
+        assert_eq!(report.listener_failures(), []);
+        let fallback = events.missing_diagnostic_events();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].job_execution_id(), report.job_execution().id());
+        assert_eq!(fallback[0].source_node_id(), &id);
+        assert_eq!(
+            fallback[0].source_step_execution_id(),
+            Some(report.step_executions()[0].id())
+        );
+        let mut unit = repository.begin().await?;
+        assert_eq!(
+            unit.get_job_execution(report.job_execution().id()).await?,
+            Some(report.job_execution().clone())
+        );
+        let durable = unit
+            .latest_flow_step(report.instance().id(), &id)
+            .await?
+            .ok_or("custom-leaf step missing")?;
+        assert_eq!(durable.execution(), &report.step_executions()[0]);
+        assert!(durable.context().is_none());
+        unit.rollback().await?;
+    }
+    Ok(())
+}
+
 // Derive the independent fixture owner and original no-checkpoint key
 // without using the runtime's private retry-key helper.
 fn initial_retry_identity(
