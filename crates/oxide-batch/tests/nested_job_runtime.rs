@@ -394,6 +394,7 @@ async fn explicit_coercion_and_type_default_are_applied_before_link_commit()
 
 #[derive(Clone, Copy)]
 enum ChildTerminalMode {
+    Completed,
     Failed,
     Stopped,
     Unknown,
@@ -412,6 +413,7 @@ impl Tasklet for TerminalChild {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.mode {
+                ChildTerminalMode::Completed => Ok(TaskletOutcome::Completed),
                 ChildTerminalMode::Failed => Err(TaskletError::new()),
                 ChildTerminalMode::Stopped => Ok(TaskletOutcome::Stopped),
                 ChildTerminalMode::Unknown => Ok(TaskletOutcome::CommitOutcomeUnknown),
@@ -578,18 +580,39 @@ fn split_nested_parent(
     let split = NodeId::new("split")?;
     let join = NodeId::new("join")?;
     let name = JobName::new(parent_name)?;
-    let plan = FlowGraph::new(split.clone())
+    let prepare = NodeId::new("prepare")?;
+    let prepare_name = StepName::new("prepare")?;
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            prepare.clone(),
+            prepare_name.clone(),
+            StepComponents::Tasklet(ComponentRevision::new("prepare-v1")?),
+        )))
         .with_node(FlowNode::split(SplitNode::new(
-            split,
-            vec![SplitBranch::flow(branch), SplitBranch::new(vec![sibling_step])],
+            split.clone(),
+            vec![
+                SplitBranch::flow(branch),
+                SplitBranch::new(vec![sibling_step]),
+            ],
             join.clone(),
             SplitBudget::new(1, 2)?,
         )))
         .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_sequence(prepare.clone(), FlowTarget::Node(split))?
         .with_sequence(join, FlowTarget::Terminal(TerminalKind::Complete))?
         .compile(&name, DefinitionRevision::new("v1")?)?;
     Ok((
         FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                prepare,
+                TaskletStep::new(
+                    prepare_name,
+                    Arc::new(TerminalChild {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        mode: ChildTerminalMode::Completed,
+                    }),
+                ),
+            )?
             .with_nested_tasklet_job(nested.clone(), child)?
             .with_split_tasklet_factory(
                 sibling,
@@ -600,7 +623,7 @@ fn split_nested_parent(
                             step_name.clone(),
                             Arc::new(TerminalChild {
                                 calls: Arc::new(AtomicUsize::new(0)),
-                                mode: ChildTerminalMode::Stopped,
+                                mode: ChildTerminalMode::Completed,
                             }),
                         )
                     }
@@ -642,7 +665,10 @@ async fn durable_unknown_child_survives_rejected_parent_terminal_commit()
         };
         assert!(confirmed_unknown, "durable nested UNKNOWN was downgraded");
         assert!(prior.is_none());
-        assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+        assert_eq!(
+            *cause,
+            FlowRuntimeError::Repository(RepositoryError::Unavailable)
+        );
         let mut unit = repository.begin().await?;
         let parent_execution = unit
             .get_job_execution(job_execution_id)
@@ -663,10 +689,12 @@ async fn durable_unknown_child_survives_rejected_parent_terminal_commit()
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(matches!(
             launcher.launch(&parent, &parameters, &stop).await,
-            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
-                status: BatchStatus::Started,
-                ..
-            }))
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Started,
+                    ..
+                }
+            ))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -716,11 +744,11 @@ async fn nested_unknown_preserves_child_terminal_persistence_error() -> Result<(
                     LaunchError::Repository(RepositoryError::Unavailable)
                 );
                 let mut unit = repository.begin().await?;
-                let step = unit
+                let child_execution = unit
                     .get_step_execution(step_execution_id)
                     .await?
                     .ok_or("child step missing")?;
-                assert_eq!(step.job_execution_id(), job_execution_id);
+                assert_eq!(child_execution.job_execution_id(), job_execution_id);
                 unit.rollback().await?;
                 step_execution_id
             }
