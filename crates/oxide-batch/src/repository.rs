@@ -59,8 +59,8 @@ fn millisecond_metadata(
         let elapsed = value
             .duration_since(UNIX_EPOCH)
             .map_err(|_| crate::RepositoryError::Unavailable)?;
-        let millis = i64::try_from(elapsed.as_millis())
-            .map_err(|_| crate::RepositoryError::Unavailable)?;
+        let millis =
+            i64::try_from(elapsed.as_millis()).map_err(|_| crate::RepositoryError::Unavailable)?;
         let millis = u64::try_from(millis).map_err(|_| crate::RepositoryError::Unavailable)?;
         UNIX_EPOCH
             .checked_add(Duration::from_millis(millis))
