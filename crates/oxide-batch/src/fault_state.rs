@@ -815,6 +815,19 @@ pub trait FaultStateStore: Send + Sync {
         Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
     }
 
+    /// Reports whether this owner retains any charged retry reservation,
+    /// including one without a retirement intent.
+    ///
+    /// Upgrade admission requires authoritative inspection of every retained
+    /// key in the source scope, not only the current checkpoint key.
+    /// Unsupported stores must fail closed. This read never retires a key.
+    fn has_custom_leaf_reservations(
+        &self,
+        _scope: RetryKey,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
     /// Reads the sole unresolved retirement intent for this owner.
     ///
     /// Unsupported stores must fail closed, including before completed-step
@@ -1039,6 +1052,16 @@ impl FaultStateStore for InMemoryFaultState {
                 },
             );
             Ok(())
+        });
+        Box::pin(std::future::ready(result))
+    }
+
+    fn has_custom_leaf_reservations(
+        &self,
+        scope: RetryKey,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| {
+            Ok(entries.values().any(|entry| entry.owner == scope))
         });
         Box::pin(std::future::ready(result))
     }
