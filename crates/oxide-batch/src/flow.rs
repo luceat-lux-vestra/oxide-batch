@@ -1961,10 +1961,23 @@ impl FlowRuntimeError {
                     }
                     | Self::NestedUnresolvedFinalization { .. }
                     | Self::SplitSiblingUnresolved { .. }
+                    | Self::Repository(RepositoryError::NestedJobChildUnresolved { .. })
                     | Self::NestedLaunchUncertainty { .. }
                     | Self::CommitReconciliation { .. }
                     | Self::Repository(RepositoryError::CommitOutcomeUnknown)
             ))
+        }
+    }
+
+    fn requires_unresolved_nested_finalization(&self) -> bool {
+        match self {
+            Self::ParallelUncertainty { primary, secondary } => {
+                primary.requires_unresolved_nested_finalization()
+                    || secondary.requires_unresolved_nested_finalization()
+            }
+            Self::Repository(RepositoryError::NestedJobChildUnresolved { .. })
+            | Self::SplitSiblingUnresolved { .. } => true,
+            _ => false,
         }
     }
 
@@ -2011,6 +2024,22 @@ mod uncertainty_priority_tests {
         ] {
             let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
             assert_eq!(merged, uncertain);
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn unresolved_nested_split_retains_fail_closed_disposition_without_confirming_unknown() {
+        let unresolved = FlowRuntimeError::SplitSiblingUnresolved {
+            sibling: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [
+            (unresolved.clone(), uncertain.clone()),
+            (uncertain.clone(), unresolved.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.requires_unresolved_nested_finalization());
             assert!(!merged.carries_confirmed_unknown());
         }
     }
@@ -2098,7 +2127,7 @@ impl From<crate::IncrementerError> for FlowRuntimeError {
 }
 
 enum NestedJobDisposition {
-    Terminal(crate::NestedJobLink),
+    Terminal(Box<crate::NestedJobLink>),
     Unresolved(BatchStatus),
 }
 
@@ -2406,11 +2435,7 @@ impl<'a> FlowLauncher<'a> {
                     }),
                 };
             }
-            Err(
-                error @ (FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
-                    ..
-                }) | FlowRuntimeError::SplitSiblingUnresolved { .. }),
-            ) => {
+            Err(error) if error.requires_unresolved_nested_finalization() => {
                 // Preserve the existing fail-closed parent disposition without
                 // claiming the unresolved child itself has a durable UNKNOWN.
                 return match self
@@ -3625,7 +3650,7 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &StopToken,
     ) -> Result<NestedJobDisposition, FlowRuntimeError> {
         if link.terminal().is_some() {
-            return Ok(NestedJobDisposition::Terminal(link));
+            return Ok(NestedJobDisposition::Terminal(Box::new(link)));
         }
         if link.child_definition() != compiled.child_definition() {
             return Err(RepositoryError::FlowStateCorrupt.into());
@@ -3680,7 +3705,7 @@ impl<'a> FlowLauncher<'a> {
             BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped => self
                 .observe_nested_job_terminal(link.parent_job_execution_id(), compiled.id())
                 .await
-                .map(NestedJobDisposition::Terminal),
+                .map(|link| NestedJobDisposition::Terminal(Box::new(link))),
             status @ (BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping) => {
                 Ok(NestedJobDisposition::Unresolved(status))
             }
@@ -3785,7 +3810,10 @@ impl<'a> FlowLauncher<'a> {
                     sibling: Box::new(error),
                 });
             }
-            if joined.iter().any(|branch| branch.status == BatchStatus::Unknown) {
+            if joined
+                .iter()
+                .any(|branch| branch.status == BatchStatus::Unknown)
+            {
                 return Err(FlowRuntimeError::SplitSiblingUnresolved {
                     sibling: Box::new(error),
                 });
