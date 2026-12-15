@@ -890,8 +890,8 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
         state.inner.pending_custom_leaf_retirement(a_owner).await?,
         None
     );
-    assert!(state.preparation_calls().is_empty());
-    assert!(state.retirement_calls().is_empty());
+    assert_eq!(state.preparation_calls(), [] as [RetirementCall; 0]);
+    assert_eq!(state.retirement_calls(), [] as [RetirementCall; 0]);
     assert!(matches!(
         launcher.launch(&job, &first_params, &stop).await,
         Err(oxide_batch::FlowRuntimeError::Repository(
@@ -994,7 +994,7 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
     );
     let retired = state.retirement_calls();
     if exhausted {
-        assert!(retired.is_empty());
+        assert_eq!(retired, [] as [RetirementCall; 0]);
     } else {
         assert_eq!(retired.len(), 1);
         let (owner, proof) = retired[0];
@@ -2053,21 +2053,24 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
         assert_eq!(store.unresolved().await?, 1);
         assert_eq!(store.completion_calls.load(Ordering::SeqCst), 0);
         assert_eq!(store.bypass_calls.load(Ordering::SeqCst), 0);
-        assert!(store.retirement_calls().is_empty());
-        assert!(events.committed_events().is_empty());
+        assert_eq!(store.retirement_calls(), [] as [RetirementCall; 0]);
+        assert_eq!(events.committed_events(), [] as [oxide_batch::FlowEvent; 0]);
         let mut unit = repository.begin().await?;
         let instance = unit
             .find_job_instance(&oxide_batch::JobInstanceKey::new(name, &parameters))
             .await?
             .ok_or("instance missing")?;
-        let step = unit
+        let persisted_leaf = unit
             .latest_flow_step(instance.id(), &id)
             .await?
             .ok_or("step missing")?;
-        assert_eq!(step.execution().metadata().status(), BatchStatus::Started);
-        assert_eq!(step.context().and_then(context_value), Some(1));
+        assert_eq!(
+            persisted_leaf.execution().metadata().status(),
+            BatchStatus::Started
+        );
+        assert_eq!(persisted_leaf.context().and_then(context_value), Some(1));
         let parent = unit
-            .get_job_execution(step.execution().job_execution_id())
+            .get_job_execution(persisted_leaf.execution().job_execution_id())
             .await?
             .ok_or("job missing")?;
         assert_eq!(parent.metadata().status(), BatchStatus::Started);
@@ -2079,8 +2082,8 @@ async fn exercise_retirement_recovery(fault: RetirementFault) -> Result<(), Box<
             .await?
             .ok_or("intent missing")?;
         assert_eq!(proof.key, key);
-        assert_eq!(proof.step_execution_id, step.execution().id());
-        assert_ne!(proof.terminal_version, step.execution().version());
+        assert_eq!(proof.step_execution_id, persisted_leaf.execution().id());
+        assert_ne!(proof.terminal_version, persisted_leaf.execution().version());
         assert_eq!(handler.0.load(Ordering::SeqCst), 2);
         assert!(matches!(
             launcher.launch(&job, &parameters, &stop).await,
