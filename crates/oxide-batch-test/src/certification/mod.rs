@@ -2882,9 +2882,8 @@ where
     // A transition proposal is also the evidence used to reconcile an
     // ambiguous commit. Exercise a timestamp finer than the database
     // adapters' persisted precision; compare the entire fresh record.
-    let map_error = |error: RepositoryError| {
-        RepositoryContractFailure::new(backend, CASE, error.to_string())
-    };
+    let map_error =
+        |error: RepositoryError| RepositoryContractFailure::new(backend, CASE, error.to_string());
     let started_at = job
         .metadata()
         .timestamps()
@@ -2913,8 +2912,15 @@ where
 
     let mut terminal = repository.begin().await.map_err(map_error)?;
     ensure(
-        terminal.get_job_execution(job.id()).await.map_err(map_error)? == Some(started_job.clone())
-            && terminal.get_step_execution(step.id()).await.map_err(map_error)?
+        terminal
+            .get_job_execution(job.id())
+            .await
+            .map_err(map_error)?
+            == Some(started_job.clone())
+            && terminal
+                .get_step_execution(step.id())
+                .await
+                .map_err(map_error)?
                 == Some(started_step.clone()),
         backend,
         CASE,
@@ -2941,7 +2947,11 @@ where
     let mut fresh = repository.begin().await.map_err(map_error)?;
     ensure(
         fresh.get_job_execution(job.id()).await.map_err(map_error)? == Some(completed_job)
-            && fresh.get_step_execution(step.id()).await.map_err(map_error)? == Some(completed_step),
+            && fresh
+                .get_step_execution(step.id())
+                .await
+                .map_err(map_error)?
+                == Some(completed_step),
         backend,
         CASE,
         "terminal transition snapshot differs from persisted record",
