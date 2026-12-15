@@ -148,16 +148,53 @@ fn rejects_a_duplicate_crate_attestation_entry() {
 #[test]
 fn rejects_a_cargo_version_that_does_not_match_the_release_version() {
     serial_fixture("version-mismatch", |fixture| {
+        let manifest =
+            fs::read_to_string(fixture.path("Cargo.toml")).expect("workspace manifest is readable");
+        let prefix = "[workspace.package]\nversion = \"";
+        let (_, tail) = manifest
+            .split_once(prefix)
+            .expect("workspace version declaration");
+        let (version, _) = tail.split_once('"').expect("quoted workspace version");
+        let wrong_version = "0.0.0-release-contract-mismatch";
+        assert_ne!(version, wrong_version);
         fixture.replace_once(
             "Cargo.toml",
-            "[workspace.package]\nversion = \"0.6.0\"",
-            "[workspace.package]\nversion = \"0.6.1\"",
+            &format!("{prefix}{version}\""),
+            &format!("{prefix}{wrong_version}\""),
         );
         rejected(
             &fixture.run_release_check(),
-            &["version 0.6.1", "expected lockstep 0.6.0"],
+            &[
+                &format!("version {wrong_version}"),
+                &format!("expected lockstep {version}"),
+            ],
         );
     });
+}
+
+#[test]
+fn rejects_a_missing_development_version_guard() {
+    for (name, workflow) in [
+        ("draft-dev-version", ".github/workflows/release-draft.yml"),
+        ("publish-dev-version", ".github/workflows/release.yml"),
+    ] {
+        serial_fixture(name, |fixture| {
+            fixture.replace_once(
+                workflow,
+                r#"case "${package_version%%+*}" in
+            *-dev|*-dev.*)
+              echo "::error::development versions cannot be released: ${package_version}" >&2
+              exit 1
+              ;;
+          esac"#,
+                "",
+            );
+            rejected(
+                &fixture.run_release_check(),
+                &[workflow, "must reject development versions"],
+            );
+        });
+    }
 }
 
 #[test]

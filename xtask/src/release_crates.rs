@@ -142,6 +142,13 @@ pub fn check() -> Result<Vec<String>, String> {
              a pre-M6 tag and when its SBOM attestation already exists"
         ));
     }
+    if let Err(violation) = check_development_version_guard(
+        &draft_text,
+        "Verify tag and package",
+        RELEASE_DRAFT_WORKFLOW,
+    ) {
+        violations.push(violation);
+    }
     if let Err(violation) = check_verify_tag_and_package_not_flattened(&draft_text) {
         violations.push(violation);
     }
@@ -215,6 +222,13 @@ fn check_release_workflow_text(release_text: &str) -> Result<Vec<String>, String
                 "{RELEASE_WORKFLOW} job {job_name:?} must verify the checked-out immutable tag exactly once"
             ));
         }
+    }
+    if let Err(violation) = check_development_version_guard(
+        release_text,
+        "Verify release tag and select publication mode",
+        RELEASE_WORKFLOW,
+    ) {
+        violations.push(violation);
     }
     let verify_block = extract_step_block(release_text, "Verify packages")?;
     if !verify_block.contains("cargo publish --workspace --locked --dry-run") {
@@ -833,6 +847,25 @@ fn check_verify_tag_and_package_not_flattened(text: &str) -> Result<(), String> 
              RELEASED_CRATES to one line (e.g. via `tr '\\n' ' '`) before the exact-line \
              `grep -Fxq` membership check (#212): a space-joined line can never equal a single \
              crate name, so `has_test` would always be false"
+        ));
+    }
+    Ok(())
+}
+
+/// The version gate must reject the reserved development suffix immediately
+/// after comparing the package version with the immutable tag.
+fn check_development_version_guard(text: &str, step: &str, workflow: &str) -> Result<(), String> {
+    let block = extract_step_block(text, step)?;
+    let guard = r#"test "v${package_version}" = "${RELEASE_TAG}"
+          case "${package_version%%+*}" in
+            *-dev|*-dev.*)
+              echo "::error::development versions cannot be released: ${package_version}" >&2
+              exit 1
+              ;;
+          esac"#;
+    if !block.contains(guard) {
+        return Err(format!(
+            "{workflow} {step:?} must reject development versions before release operations"
         ));
     }
     Ok(())

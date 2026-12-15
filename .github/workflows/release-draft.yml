@@ -100,6 +100,12 @@ jobs:
           test "$(wc -l <<<"${versions}" | tr -d ' ')" = "1"
           package_version="${versions}"
           test "v${package_version}" = "${RELEASE_TAG}"
+          case "${package_version%%+*}" in
+            *-dev|*-dev.*)
+              echo "::error::development versions cannot be released: ${package_version}" >&2
+              exit 1
+              ;;
+          esac
 
           # Derived from the checked-out tag's own manifests rather than a
           # hardcoded list, so this works unchanged for an older tag that

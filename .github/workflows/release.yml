@@ -118,6 +118,12 @@ jobs:
           test "$(wc -l <<<"${versions}" | tr -d ' ')" = "1"
           package_version="${versions}"
           test "v${package_version}" = "${RELEASE_TAG}"
+          case "${package_version%%+*}" in
+            *-dev|*-dev.*)
+              echo "::error::development versions cannot be released: ${package_version}" >&2
+              exit 1
+              ;;
+          esac
           echo "version=${package_version}" >> "${GITHUB_OUTPUT}"
           if test "${package_version}" = "0.5.0"; then
             # crates.io Trusted Publishing cannot create a crate. v0.5.0 is

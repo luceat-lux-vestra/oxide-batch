@@ -26,7 +26,10 @@ together. Non-publishable tools and spikes retain their own versions.
 The development identifier is not a published prerelease, release
 qualification, or a support claim. At release preparation, replace it
 with the approved release version and validate the exact composition
-under the release checklist. Historical tags and evidence remain unchanged.
+under the release checklist. The release workflows reject versions ending in
+`-dev` or using the `-dev.*` prerelease suffix, including build metadata;
+ordinary workspace checks and packaging dry-runs still accept them. Historical
+tags and evidence remain unchanged.
 
 ## Release channels
 

@@ -44,6 +44,10 @@ require certificate and hostname validation, while plaintext transport is an
 explicit local-test choice. Connection strings, certificate paths, parameters,
 contexts, SQL text, and bound values are excluded from facade diagnostics.
 
+For an application using the published M7 release (not the unpublished
+workspace version), use the registry dependency below. For M8 development,
+run the checked-out workspace examples instead.
+
 ```toml
 [dependencies]
 oxide-batch = { version = "0.7.0", features = ["postgres"] }
