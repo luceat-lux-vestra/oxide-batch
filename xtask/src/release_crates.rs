@@ -1742,7 +1742,10 @@ mod tests {
             fixture.clone() + "        continue-on-error: true\n",
         ] {
             let error = check(&broken).expect_err("invalid guard rejected");
-            assert!(error.contains("must reject development versions"), "{error}");
+            assert!(
+                error.contains("must reject development versions"),
+                "{error}"
+            );
         }
         for broken in [
             fixture.replace(RELEASE_IDENTITY_PREFIX, ""),
