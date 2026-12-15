@@ -849,6 +849,7 @@ impl RepositoryUnitOfWork for SqliteUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let affected = update_job_execution(
                 &mut **self.connection()?,
                 &execution,
@@ -902,6 +903,7 @@ impl RepositoryUnitOfWork for SqliteUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let affected = update_step_execution(
                 &mut **self.connection()?,
                 &execution,
