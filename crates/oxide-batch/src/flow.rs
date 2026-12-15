@@ -5362,10 +5362,10 @@ impl<'a> FlowLauncher<'a> {
                             {
                                 Ok(()) => {}
                                 Err(error @ crate::FaultStateError::CapacityExhausted { .. }) => {
-                                    return Ok(CustomLeafInvocation::RetryRejected {
+                                    return Ok(CustomLeafInvocation::ClassifiedFailure {
                                         failure,
                                         summary,
-                                        error,
+                                        retry_rejection: Some(error),
                                     });
                                 }
                                 Err(_) => return Err(RepositoryError::Unavailable.into()),
@@ -5389,10 +5389,13 @@ impl<'a> FlowLauncher<'a> {
                                 crate::CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown),
                             )));
                         }
-                        FaultDecision::FailAndRollback | FaultDecision::Skip { .. } => {
-                            return Ok(CustomLeafInvocation::Handler(Err(failure)));
+                        _ => {
+                            return Ok(CustomLeafInvocation::ClassifiedFailure {
+                                failure,
+                                summary,
+                                retry_rejection: None,
+                            });
                         }
-                        _ => return Ok(CustomLeafInvocation::Handler(Err(failure))),
                     }
                 }
             }
@@ -5530,7 +5533,7 @@ impl<'a> FlowLauncher<'a> {
             job_scope,
             step_scope.as_ref(),
         );
-        let (invoked, retry_rejection) = match self
+        let (invoked, classified_summary, retry_rejection) = match self
             .invoke_custom_leaf_with_fault(
                 fingerprint,
                 compiled,
@@ -5541,12 +5544,12 @@ impl<'a> FlowLauncher<'a> {
             )
             .await
         {
-            Ok(CustomLeafInvocation::Handler(invoked)) => (invoked, None),
-            Ok(CustomLeafInvocation::RetryRejected {
+            Ok(CustomLeafInvocation::Handler(invoked)) => (invoked, None, None),
+            Ok(CustomLeafInvocation::ClassifiedFailure {
                 failure,
                 summary,
-                error,
-            }) => (Err(failure), Some((error, summary))),
+                retry_rejection,
+            }) => (Err(failure), Some(summary), retry_rejection),
             Err(error) => {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
@@ -5611,8 +5614,8 @@ impl<'a> FlowLauncher<'a> {
             ),
         };
 
-        let tasklet_summary = match retry_rejection
-            .map(|(_, summary)| Ok(summary))
+        let tasklet_summary = match classified_summary
+            .map(Ok)
             .or_else(|| {
                 tasklet_failure.map(|_| self.next_failure_summary(FailureCategory::UserComponent))
             })
@@ -5688,9 +5691,12 @@ impl<'a> FlowLauncher<'a> {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
-                    // Do not fabricate a diagnostic identifier or abandon durable
-                    // UNKNOWN because a secondary diagnostic cannot be allocated.
-                    Err(_) if outcome == TaskletExecutionOutcome::Unknown => {
+                    // Preserve UNKNOWN or an already classified handler failure
+                    // when a secondary diagnostic cannot be allocated.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || classified_summary.is_some() =>
+                    {
                         missing_listener_diagnostic = true;
                         continue;
                     }
@@ -5856,7 +5862,7 @@ impl<'a> FlowLauncher<'a> {
                 self.clock.now(),
             ));
         }
-        let flow_failure = if let Some((error, _)) = retry_rejection {
+        let flow_failure = if let Some(error) = retry_rejection {
             Some(FlowFailure::CustomLeafRetryAdmission {
                 node: compiled.id().clone(),
                 error,
@@ -5889,7 +5895,7 @@ impl<'a> FlowLauncher<'a> {
             }
         };
         let failure = match retry_rejection {
-            Some((error, _)) => Some(retry_boundary_summary(error, retry_boundary_id)?),
+            Some(error) => Some(retry_boundary_summary(error, retry_boundary_id)?),
             None => failure,
         };
         Ok(StepRun {
@@ -6888,10 +6894,10 @@ fn repeat_primary_tasklet_failure(failure: &crate::RepeatFailure) -> TaskletFail
 
 enum CustomLeafInvocation {
     Handler(Result<crate::CustomLeafResult, TaskletFailure>),
-    RetryRejected {
+    ClassifiedFailure {
         failure: TaskletFailure,
         summary: FailureSummary,
-        error: crate::FaultStateError,
+        retry_rejection: Option<crate::FaultStateError>,
     },
 }
 
