@@ -742,6 +742,11 @@ impl LaunchReport {
 pub enum LaunchError {
     /// Metadata creation, transition, or commit failed.
     Repository(RepositoryError),
+    /// A commit acknowledgement was lost and fresh inspection also failed.
+    CommitReconciliation {
+        /// Failure encountered while inspecting the ambiguous commit.
+        cause: Box<LaunchError>,
+    },
     /// The step reported UNKNOWN but its terminal persistence is unconfirmed.
     UnknownStepPersistence {
         /// Step whose handler reported an uncertain outcome.
@@ -778,6 +783,10 @@ impl fmt::Display for LaunchError {
             Self::Repository(error) => {
                 write!(formatter, "job repository operation failed: {error}")
             }
+            Self::CommitReconciliation { cause } => write!(
+                formatter,
+                "repository commit outcome is unknown and reconciliation failed: {cause}"
+            ),
             Self::UnknownStepPersistence {
                 step_execution_id,
                 cause,
@@ -809,7 +818,8 @@ impl Error for LaunchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Repository(error) => Some(error),
-            Self::UnknownStepPersistence { cause, .. }
+            Self::CommitReconciliation { cause }
+            | Self::UnknownStepPersistence { cause, .. }
             | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
             Self::Flow(error) => Some(error),
             Self::UnsupportedPlan | Self::InvalidStopPollInterval | Self::ShuttingDown => None,
@@ -818,6 +828,12 @@ impl Error for LaunchError {
 }
 
 impl LaunchError {
+    fn reconciliation(self) -> Self {
+        Self::CommitReconciliation {
+            cause: Box::new(self),
+        }
+    }
+
     fn step_persistence(
         self,
         step_execution_id: StepExecutionId,
@@ -1589,9 +1605,12 @@ impl<'a> JobLauncher<'a> {
         match unit.commit().await {
             Ok(()) => {}
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                let mut inspection = self.repository.begin().await?;
-                let durable = inspection.get_job_execution(job.id()).await?;
-                inspection.rollback().await?;
+                let mut inspection = self.repository.begin().await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
+                let durable = inspection.get_job_execution(job.id()).await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
+                inspection.rollback().await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
                 if durable.as_ref() != Some(&job) {
                     return Err(RepositoryError::CommitOutcomeUnknown.into());
                 }
@@ -1628,7 +1647,7 @@ impl<'a> JobLauncher<'a> {
         match unit.commit().await {
             Ok(()) => {}
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                if self.reload_step(step.id()).await? != step {
+                if self.reload_step(step.id()).await.map_err(LaunchError::reconciliation)? != step {
                     return Err(RepositoryError::CommitOutcomeUnknown.into());
                 }
             }

@@ -549,6 +549,67 @@ async fn custom_leaf_unknown_survives_invalid_state_and_listener_failure()
     Ok(())
 }
 
+#[tokio::test]
+async fn custom_leaf_reported_unknown_terminal_rejection_and_lost_ack()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FlowRuntimeError, RepositoryError};
+
+    for reject in [true, false] {
+        let (name, id, plan) = node("custom-leaf-unknown-persistence", None, None)?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registration = CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            Arc::new(UncertainLeaf { wrong_state: false, calls: Arc::clone(&calls) }),
+        );
+        let job = FlowJob::new(name.clone(), plan)?
+            .with_custom_leaf_registration(id.clone(), registration)?;
+        let (clock, ids, repository) = infrastructure();
+        if reject {
+            repository.inject_next_step_terminal_commit_failure();
+        } else {
+            repository.inject_next_step_terminal_commit_unknown();
+        }
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        let result = launcher.launch(&job, &parameters, &stop).await;
+        let step_id = if reject {
+            let Err(FlowRuntimeError::UnknownStepPersistence { step_execution_id, cause }) = result else {
+                return Err("terminal rejection discarded custom-leaf uncertainty".into());
+            };
+            assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+            step_execution_id
+        } else {
+            let report = result?;
+            assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
+            report.step_executions()[0].id()
+        };
+        assert_eq!(repository.terminal_ack_loss_observed(), !reject);
+        let mut unit = repository.begin().await?;
+        let instance = unit.find_job_instance(&oxide_batch::JobInstanceKey::new(name, &parameters))
+            .await?.ok_or("instance missing")?;
+        let durable = unit.latest_flow_step(instance.id(), &id).await?.ok_or("step missing")?;
+        assert_eq!(durable.execution().id(), step_id);
+        let expected = if reject { BatchStatus::Started } else { BatchStatus::Unknown };
+        assert_eq!(durable.execution().metadata().status(), expected);
+        assert_eq!(durable.context().and_then(context_value), Some(7));
+        let parent = unit.get_job_execution(durable.execution().job_execution_id()).await?
+            .ok_or("job missing")?;
+        assert_eq!(parent.metadata().status(), expected);
+        unit.rollback().await?;
+        assert!(matches!(
+            launcher.launch(&job, &parameters, &stop).await,
+            Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive { status, .. }))
+                if status == expected
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
 struct FailOnceHandler(AtomicUsize);
 
 impl CustomLeafHandler for FailOnceHandler {

@@ -55,6 +55,9 @@ pub struct InMemoryJobRepository {
     reject_next_flow_step_start: Arc<AtomicBool>,
     fail_next_job_terminal_commit: Arc<AtomicBool>,
     lose_next_job_terminal_ack: Arc<AtomicBool>,
+    terminal_ack_loss_observed: Arc<AtomicBool>,
+    reject_terminal_ack_inspection: Arc<AtomicBool>,
+    reject_next_begin: Arc<AtomicBool>,
     fail_next_step_terminal_commit: Arc<AtomicBool>,
     lose_next_step_terminal_ack: Arc<AtomicBool>,
     fail_next_repeat_commit: Arc<AtomicBool>,
@@ -74,6 +77,9 @@ impl InMemoryJobRepository {
             reject_next_flow_step_start: Arc::new(AtomicBool::new(false)),
             fail_next_job_terminal_commit: Arc::new(AtomicBool::new(false)),
             lose_next_job_terminal_ack: Arc::new(AtomicBool::new(false)),
+            terminal_ack_loss_observed: Arc::new(AtomicBool::new(false)),
+            reject_terminal_ack_inspection: Arc::new(AtomicBool::new(false)),
+            reject_next_begin: Arc::new(AtomicBool::new(false)),
             fail_next_step_terminal_commit: Arc::new(AtomicBool::new(false)),
             lose_next_step_terminal_ack: Arc::new(AtomicBool::new(false)),
             fail_next_repeat_commit: Arc::new(AtomicBool::new(false)),
@@ -114,6 +120,23 @@ impl InMemoryJobRepository {
     /// Publishes the next terminal job but loses its commit acknowledgment.
     pub fn inject_next_job_terminal_commit_unknown(&self) {
         self.lose_next_job_terminal_ack
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether a terminal job or step acknowledgement has actually been lost.
+    ///
+    /// Intended for independent fault-injection assertions on a fresh repository.
+    #[must_use]
+    pub fn terminal_ack_loss_observed(&self) -> bool {
+        self.terminal_ack_loss_observed.load(Ordering::Acquire)
+    }
+
+    /// Rejects the next unit of work opened after a terminal ACK is lost.
+    ///
+    /// Use with a terminal ACK injection in a sequential test; an unrelated
+    /// concurrent transaction could otherwise consume the one-shot rejection.
+    pub fn inject_next_terminal_ack_inspection_failure(&self) {
+        self.reject_terminal_ack_inspection
             .store(true, Ordering::Release);
     }
 
@@ -191,6 +214,9 @@ impl JobRepository for InMemoryJobRepository {
         &'a self,
     ) -> BoxFuture<'a, Result<Box<dyn RepositoryUnitOfWork + 'a>, RepositoryError>> {
         Box::pin(async move {
+            if self.reject_next_begin.swap(false, Ordering::AcqRel) {
+                return Err(RepositoryError::Unavailable);
+            }
             let snapshot = self
                 .state
                 .lock()
@@ -4243,8 +4269,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .repository
                     .lose_next_job_terminal_ack
                     .swap(false, Ordering::AcqRel);
+            if terminal_unknown || job_unknown {
+                self.repository
+                    .terminal_ack_loss_observed
+                    .store(true, Ordering::Release);
+                if self.repository.reject_terminal_ack_inspection.swap(false, Ordering::AcqRel) {
+                    self.repository.reject_next_begin.store(true, Ordering::Release);
+                }
+            }
             if partition_unknown || repeat_unknown || fork_unknown || terminal_unknown || job_unknown {
-
                 return Err(RepositoryError::CommitOutcomeUnknown);
             }
             Ok(())

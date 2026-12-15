@@ -973,7 +973,7 @@ async fn repeated_split_runs_leave_no_active_branch() -> Result<(), Box<dyn Erro
 
 #[tokio::test(flavor = "current_thread")]
 async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<dyn Error>> {
-    for first_unknown in [false, true] {
+    for (first_unknown, reject_job) in [(false, false), (true, false), (true, true)] {
         let name = JobName::new("split-unknown-sibling-error")?;
         let plan = split_plan_with(
             &name,
@@ -1011,12 +1011,43 @@ async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<d
         let launcher = FlowLauncher::new(&repository, clock.as_ref(), &unavailable);
         let (_, stop) = StopSource::new();
 
+        if reject_job {
+            repository.inject_next_job_terminal_commit_failure();
+        }
         let result = launcher.launch(&job, &JobParameters::new(), &stop).await;
 
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_calls.load(Ordering::SeqCst), 1);
 
-        if first_unknown {
+        if reject_job {
+            let Err(FlowRuntimeError::UnknownJobFinalization {
+                job_execution_id,
+                confirmed_unknown: true,
+                prior: Some(prior),
+                cause,
+                ..
+            }) = result else {
+                return Err("job rejection discarded split UNKNOWN evidence".into());
+            };
+            assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+            assert!(matches!(*prior, FlowRuntimeError::SplitSiblingUnknown { sibling }
+                if matches!(*sibling, FlowRuntimeError::Repository(RepositoryError::Identifier(_)))));
+            let mut unit = repository.begin().await?;
+            let durable = unit.get_job_execution(job_execution_id).await?.ok_or("job missing")?;
+            let step = unit.flow_step_execution(job_execution_id, &NodeId::new("first")?).await?
+                .ok_or("UNKNOWN branch missing")?;
+            assert_eq!(durable.metadata().status(), BatchStatus::Started);
+            assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+            unit.rollback().await?;
+            assert!(matches!(
+                launcher.launch(&job, &JobParameters::new(), &stop).await,
+                Err(FlowRuntimeError::Repository(RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Started, ..
+                }))
+            ));
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        } else if first_unknown {
             assert!(matches!(
                 result,
                 Err(FlowRuntimeError::SplitSiblingUnknown { sibling })

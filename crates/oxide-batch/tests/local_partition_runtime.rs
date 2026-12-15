@@ -1019,15 +1019,21 @@ impl oxide_batch::FlowEventSink for ObserveUnknownParentCommit<'_> {
 #[tokio::test(flavor = "current_thread")]
 async fn partition_parent_commit_failure_keeps_confirmed_worker_unknown()
 -> Result<(), Box<dyn Error>> {
-    exercise_unknown_parent_commit(true).await
+    exercise_unknown_parent_commit(true, false).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn partition_unknown_parent_commit_emits_terminal_event() -> Result<(), Box<dyn Error>> {
-    exercise_unknown_parent_commit(false).await
+    exercise_unknown_parent_commit(false, false).await
 }
 
-async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test(flavor = "current_thread")]
+async fn partition_parent_and_job_commit_failures_preserve_worker_unknown()
+-> Result<(), Box<dyn Error>> {
+    exercise_unknown_parent_commit(true, true).await
+}
+
+async fn exercise_unknown_parent_commit(reject: bool, reject_job: bool) -> Result<(), Box<dyn Error>> {
     let name = JobName::new("partition-unknown-parent-commit-failure")?;
     let calls = Arc::new(AtomicUsize::new(0));
     let job = FlowJob::new(name.clone(), plan(&name, 1, 1)?)?.with_partitioned_tasklet(
@@ -1036,6 +1042,9 @@ async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Erro
         worker_factory(Arc::clone(&calls), |_| WorkerOutcome::Unknown)?,
     )?;
     let (clock, ids, repository) = infrastructure();
+    if reject_job {
+        repository.inject_next_job_terminal_commit_failure();
+    }
     let sink = ObserveUnknownParentCommit {
         repository: &repository,
         reject,
@@ -1050,6 +1059,20 @@ async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Erro
         .await
         .err()
         .ok_or("failed parent publication produced a report")?;
+    let error = if reject_job {
+        let FlowRuntimeError::UnknownJobFinalization {
+            confirmed_unknown: true,
+            prior: Some(prior),
+            cause,
+            ..
+        } = error else {
+            return Err("job rejection discarded partition UNKNOWN evidence".into());
+        };
+        assert_eq!(*cause, FlowRuntimeError::Repository(RepositoryError::Unavailable));
+        *prior
+    } else {
+        error
+    };
     if reject {
         assert!(matches!(
             error,
@@ -1092,16 +1115,14 @@ async fn exercise_unknown_parent_commit(reject: bool) -> Result<(), Box<dyn Erro
         .get_job_execution(parent.execution().job_execution_id())
         .await?
         .ok_or("job execution missing")?;
-    assert_eq!(execution.metadata().status(), BatchStatus::Unknown);
+    let expected_job_status = if reject_job { BatchStatus::Started } else { BatchStatus::Unknown };
+    assert_eq!(execution.metadata().status(), expected_job_status);
     unit.rollback().await?;
     assert!(matches!(
         launcher.launch(&job, &parameters, &stop).await,
         Err(FlowRuntimeError::Repository(
-            RepositoryError::ExecutionAlreadyActive {
-                status: BatchStatus::Unknown,
-                ..
-            }
-        ))
+            RepositoryError::ExecutionAlreadyActive { status, .. }
+        )) if status == expected_job_status
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())

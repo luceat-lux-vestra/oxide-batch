@@ -1564,6 +1564,30 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
+    /// A commit acknowledgement was lost and fresh inspection also failed.
+    CommitReconciliation {
+        /// Failure encountered while inspecting the ambiguous commit.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// More than one parallel execution reported or confirmed uncertainty.
+    ParallelUncertainty {
+        /// Higher-priority uncertainty (confirmed before unconfirmed).
+        primary: Box<FlowRuntimeError>,
+        /// Other uncertainty that must not be discarded.
+        secondary: Box<FlowRuntimeError>,
+    },
+    /// A nested standalone launch could not confirm its persistence.
+    NestedLaunchUncertainty {
+        /// Original standalone launch error, including child execution identity.
+        cause: Box<crate::LaunchError>,
+    },
+    /// A nested child was unresolved, but parent job finalization also failed.
+    NestedUnresolvedFinalization {
+        /// Original unresolved child error, including the observed status.
+        prior: Box<FlowRuntimeError>,
+        /// Error preventing parent finalization.
+        cause: Box<FlowRuntimeError>,
+    },
     /// A step reported UNKNOWN, but its terminal persistence was not confirmed.
     ///
     /// The execution must not be replayed or treated as durably terminal.
@@ -1582,10 +1606,12 @@ pub enum FlowRuntimeError {
         /// Error preventing parent finalization.
         cause: Box<FlowRuntimeError>,
     },
-    /// A durable UNKNOWN was observed, but job finalization was not confirmed.
+    /// An UNKNOWN job disposition was selected, but finalization was not confirmed.
     UnknownJobFinalization {
         /// Job whose terminal persistence could not be confirmed.
         job_execution_id: JobExecutionId,
+        /// Whether an exact durable UNKNOWN child or step was observed.
+        confirmed_unknown: bool,
         /// Original parallel or nested execution error, when present.
         prior: Option<Box<FlowRuntimeError>>,
         /// Original value-redacted flow diagnostic, when available.
@@ -1681,6 +1707,22 @@ impl fmt::Display for FlowRuntimeError {
             Self::Repository(error) => {
                 write!(formatter, "flow repository operation failed: {error}")
             }
+            Self::CommitReconciliation { cause } => write!(
+                formatter,
+                "repository commit outcome is unknown and reconciliation failed: {cause}"
+            ),
+            Self::ParallelUncertainty { primary, secondary } => write!(
+                formatter,
+                "parallel uncertainty: {primary}; additional uncertainty: {secondary}"
+            ),
+            Self::NestedLaunchUncertainty { cause } => write!(
+                formatter,
+                "nested launch persistence is uncertain: {cause}"
+            ),
+            Self::NestedUnresolvedFinalization { prior, cause } => write!(
+                formatter,
+                "nested child is unresolved: {prior}; parent finalization failed: {cause}"
+            ),
             Self::UnknownStepPersistence {
                 step_execution_id,
                 cause,
@@ -1701,11 +1743,12 @@ impl fmt::Display for FlowRuntimeError {
             }
             Self::UnknownJobFinalization {
                 job_execution_id,
+                confirmed_unknown,
                 prior,
                 cause,
                 ..
             } => {
-                write!(formatter, "job {job_execution_id} has confirmed UNKNOWN work but finalization was not confirmed: {cause}")?;
+                write!(formatter, "job {job_execution_id} UNKNOWN finalization was not confirmed (durable UNKNOWN evidence: {confirmed_unknown}): {cause}")?;
                 if let Some(prior) = prior {
                     write!(formatter, "; original error: {prior}")?;
                 }
@@ -1801,9 +1844,13 @@ impl Error for FlowRuntimeError {
             Self::Job(error) => Some(error),
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
-            Self::UnknownStepPersistence { cause, .. }
+            Self::CommitReconciliation { cause }
+            | Self::NestedUnresolvedFinalization { cause, .. }
+            | Self::UnknownStepPersistence { cause, .. }
             | Self::UnknownPartitionFinalization { cause, .. }
             | Self::UnknownJobFinalization { cause, .. } => Some(cause.as_ref()),
+            Self::NestedLaunchUncertainty { cause } => Some(cause.as_ref()),
+            Self::ParallelUncertainty { primary, .. } => Some(primary.as_ref()),
             Self::SplitSiblingUnknown { sibling } => Some(sibling.as_ref()),
             Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
             Self::DecisionSequenceExhausted
@@ -1837,10 +1884,46 @@ impl FlowRuntimeError {
         }
     }
 
+    fn reconciliation(self) -> Self {
+        Self::CommitReconciliation {
+            cause: Box::new(self),
+        }
+    }
+
+    fn merge_parallel_error(prior: Option<Self>, error: Self) -> Self {
+        let Some(prior) = prior else {
+            return error;
+        };
+        let prior_priority = prior.uncertainty_priority();
+        let error_priority = error.uncertainty_priority();
+        if prior_priority > 0 && error_priority > 0 {
+            let (primary, secondary) = if error_priority > prior_priority {
+                (error, prior)
+            } else {
+                (prior, error)
+            };
+            Self::ParallelUncertainty {
+                primary: Box::new(primary),
+                secondary: Box::new(secondary),
+            }
+        } else if error_priority > prior_priority {
+            error
+        } else {
+            prior
+        }
+    }
+
     fn uncertainty_priority(&self) -> u8 {
+        if let Self::ParallelUncertainty { primary, .. } = self {
+            return primary.uncertainty_priority();
+        }
         if self.carries_confirmed_unknown() {
             2
-        } else if matches!(self, Self::UnknownStepPersistence { .. }) {
+        } else if matches!(
+            self,
+            Self::UnknownStepPersistence { .. }
+                | Self::NestedLaunchUncertainty { .. }
+        ) {
             1
         } else {
             0
@@ -1848,12 +1931,18 @@ impl FlowRuntimeError {
     }
 
     fn carries_confirmed_unknown(&self) -> bool {
+        if let Self::ParallelUncertainty { primary, .. } = self {
+            return primary.carries_confirmed_unknown();
+        }
+        if let Self::NestedLaunchUncertainty { cause } = self {
+            return matches!(cause.as_ref(), crate::LaunchError::UnknownJobFinalization { .. });
+        }
         matches!(
             self,
             Self::SplitSiblingUnknown { .. }
                 | Self::ParallelChildUnknown { .. }
                 | Self::UnknownPartitionFinalization { .. }
-                | Self::UnknownJobFinalization { .. }
+                | Self::UnknownJobFinalization { confirmed_unknown: true, .. }
                 | Self::UnresolvedPartitionOutcome { .. }
                 | Self::Repository(RepositoryError::NestedJobChildUnresolved {
                     status: BatchStatus::Unknown,
@@ -2212,6 +2301,7 @@ impl<'a> FlowLauncher<'a> {
                     Ok(_) => Err(error),
                     Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
                         job_execution_id: execution.id(),
+                        confirmed_unknown: true,
                         prior: Some(Box::new(error)),
                         diagnostic: None,
                         cause: Box::new(cause),
@@ -2223,15 +2313,12 @@ impl<'a> FlowLauncher<'a> {
                     ..
                 }),
             ) => {
-                // The restart attempt is already STARTED when a prior child
-                // is found unresolved. Preserve the durable ambiguity on the
-                // parent instead of leaving a misleading active execution.
+                // Preserve the existing fail-closed parent disposition without
+                // claiming the unresolved child itself has a durable UNKNOWN.
                 return match self.finish_job(&execution, BatchStatus::Unknown, None).await {
                     Ok(_) => Err(error),
-                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
-                        job_execution_id: execution.id(),
-                        prior: Some(Box::new(error)),
-                        diagnostic: None,
+                    Err(cause) => Err(FlowRuntimeError::NestedUnresolvedFinalization {
+                        prior: Box::new(error),
                         cause: Box::new(cause),
                     }),
                 };
@@ -2283,6 +2370,9 @@ impl<'a> FlowLauncher<'a> {
             Err(cause) if run.status == BatchStatus::Unknown => {
                 return Err(FlowRuntimeError::UnknownJobFinalization {
                     job_execution_id: execution.id(),
+                    confirmed_unknown: run.step_executions.iter().any(|step| {
+                        step.metadata().status() == BatchStatus::Unknown
+                    }),
                     prior: None,
                     diagnostic: run.flow_failure.map(Box::new),
                     cause: Box::new(cause),
@@ -3568,11 +3658,9 @@ impl<'a> FlowLauncher<'a> {
                         }
                         Err(error) => {
                             split_stop_source.request_stop();
-                            if first_error.as_ref().is_none_or(|prior| {
-                                error.uncertainty_priority() > prior.uncertainty_priority()
-                            }) {
-                                first_error = Some(error);
-                            }
+                            first_error = Some(FlowRuntimeError::merge_parallel_error(
+                                first_error.take(), error,
+                            ));
                         }
                     }
                 }
@@ -4007,11 +4095,9 @@ impl<'a> FlowLauncher<'a> {
                         }
                         Err(error) => {
                             partition_stop_source.request_stop();
-                            if first_error.as_ref().is_none_or(|prior: &FlowRuntimeError| {
-                                error.uncertainty_priority() > prior.uncertainty_priority()
-                            }) {
-                                first_error = Some(error);
-                            }
+                            first_error = Some(FlowRuntimeError::merge_parallel_error(
+                                first_error.take(), error,
+                            ));
                         }
                     }
                 }
@@ -4040,10 +4126,13 @@ impl<'a> FlowLauncher<'a> {
             .await
             {
                 // A durable child was observed independently of the parent write.
-                return Err(FlowRuntimeError::UnknownPartitionFinalization {
-                    step_execution_id: parent.id(),
-                    prior: first_error.map(Box::new),
-                    cause: Box::new(cause),
+                return Err(match first_error {
+                    Some(prior) => FlowRuntimeError::UnknownPartitionFinalization {
+                        step_execution_id: parent.id(),
+                        prior: Some(Box::new(prior)),
+                        cause: Box::new(cause),
+                    },
+                    None => cause,
                 });
             }
 
@@ -4895,9 +4984,12 @@ impl<'a> FlowLauncher<'a> {
         match unit.commit().await {
             Ok(()) => Ok(finished),
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                let mut inspection = self.repository.begin().await?;
-                let durable = inspection.get_job_execution(finished.id()).await?;
-                inspection.rollback().await?;
+                let mut inspection = self.repository.begin().await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
+                let durable = inspection.get_job_execution(finished.id()).await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
+                inspection.rollback().await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
                 if durable.as_ref() == Some(&finished) {
                     Ok(finished)
                 } else {
@@ -5160,10 +5252,10 @@ impl<'a> FlowLauncher<'a> {
             Err(RepositoryError::CommitOutcomeUnknown) => {
                 let durable = self
                     .latest_step(instance_id, node_id)
-                    .await?
+                    .await
+                    .map_err(FlowRuntimeError::reconciliation)?
                     .filter(|durable| {
-                        durable.execution().id() == proposed.id()
-                            && durable.execution().version() == proposed.version()
+                        durable.execution() == &proposed
                             && durable.context() == Some(state)
                     })
                     .ok_or(RepositoryError::CommitOutcomeUnknown)?;
@@ -6303,7 +6395,8 @@ impl<'a> FlowLauncher<'a> {
         match unit.commit().await {
             Ok(()) => Ok(finished),
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                let durable = self.reload_step(finished.id()).await?;
+                let durable = self.reload_step(finished.id()).await
+                    .map_err(FlowRuntimeError::reconciliation)?;
                 if durable == finished {
                     Ok(durable)
                 } else {
@@ -6696,6 +6789,11 @@ fn nested_launch_error(error: crate::LaunchError) -> FlowRuntimeError {
     match error {
         crate::LaunchError::Repository(error) => FlowRuntimeError::Repository(error),
         crate::LaunchError::ShuttingDown => FlowRuntimeError::ShuttingDown,
+        cause @ (crate::LaunchError::UnknownStepPersistence { .. }
+        | crate::LaunchError::UnknownJobFinalization { .. }
+        | crate::LaunchError::CommitReconciliation { .. }) => FlowRuntimeError::NestedLaunchUncertainty {
+            cause: Box::new(cause),
+        },
         _ => FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
     }
 }
