@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -53,7 +53,7 @@ pub struct InMemoryJobRepository {
     fail_next_partition_aggregate_commit: Arc<AtomicBool>,
     fail_next_partition_publication: Arc<AtomicBool>,
     reject_next_flow_step_start: Arc<AtomicBool>,
-    fail_next_job_terminal_commit: Arc<AtomicBool>,
+    fail_next_job_terminal_commit: Arc<AtomicUsize>,
     lose_next_job_terminal_ack: Arc<AtomicBool>,
     terminal_ack_loss_observed: Arc<AtomicBool>,
     observe_terminal_step_reload: Arc<AtomicBool>,
@@ -81,7 +81,7 @@ impl InMemoryJobRepository {
             fail_next_partition_aggregate_commit: Arc::new(AtomicBool::new(false)),
             fail_next_partition_publication: Arc::new(AtomicBool::new(false)),
             reject_next_flow_step_start: Arc::new(AtomicBool::new(false)),
-            fail_next_job_terminal_commit: Arc::new(AtomicBool::new(false)),
+            fail_next_job_terminal_commit: Arc::new(AtomicUsize::new(0)),
             lose_next_job_terminal_ack: Arc::new(AtomicBool::new(false)),
             terminal_ack_loss_observed: Arc::new(AtomicBool::new(false)),
             observe_terminal_step_reload: Arc::new(AtomicBool::new(false)),
@@ -126,7 +126,15 @@ impl InMemoryJobRepository {
     /// Rejects the next terminal job commit before publishing its snapshot.
     pub fn inject_next_job_terminal_commit_failure(&self) {
         self.fail_next_job_terminal_commit
-            .store(true, Ordering::Release);
+            .store(1, Ordering::Release);
+    }
+
+    /// Rejects the second staged terminal job commit reaching this fixture.
+    ///
+    /// Allows a nested child to commit before rejecting its parent's write.
+    pub fn inject_second_job_terminal_commit_failure(&self) {
+        self.fail_next_job_terminal_commit
+            .store(2, Ordering::Release);
     }
 
     /// Publishes the next terminal job but loses its commit acknowledgment.
@@ -4323,7 +4331,10 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 && self
                     .repository
                     .fail_next_job_terminal_commit
-                    .swap(false, Ordering::AcqRel)
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    == Ok(1)
             {
                 return Err(RepositoryError::Unavailable);
             }
