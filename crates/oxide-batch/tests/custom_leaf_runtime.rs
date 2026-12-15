@@ -775,12 +775,118 @@ impl CustomLeafHandler for RetryThenUncertainLeaf {
 #[tokio::test]
 async fn custom_leaf_unknown_retry_reservation_isolated_by_instance() -> Result<(), Box<dyn Error>>
 {
-    exercise_custom_leaf_retry_capacity(false).await
+    exercise_custom_leaf_retry_capacity(false, false).await
 }
 
 #[tokio::test]
 async fn custom_leaf_capacity_rejection_finalizes_known_failure() -> Result<(), Box<dyn Error>> {
-    exercise_custom_leaf_retry_capacity(true).await
+    exercise_custom_leaf_retry_capacity(true, false).await
+}
+
+#[tokio::test]
+async fn custom_leaf_capacity_rejection_survives_listener_id_exhaustion()
+-> Result<(), Box<dyn Error>> {
+    exercise_custom_leaf_retry_capacity(true, true).await
+}
+
+struct FailOnFailedAfter;
+
+impl StepExecutionListener for FailOnFailedAfter {
+    fn before_step<'a>(
+        &'a self,
+        _context: ListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_step<'a>(
+        &'a self,
+        _context: ListenerContext<'a>,
+        outcome: TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        Box::pin(async move {
+            if matches!(outcome, TaskletExecutionOutcome::Failed(_)) {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_retry_exhaustion_reuses_classified_failure()
+-> Result<(), Box<dyn Error>> {
+    for listener_fails in [false, true] {
+        let policy = retry_policy()?;
+        let revision = ComponentRevision::new("listener-v1")?;
+        let (name, id, plan) = node(
+            "custom-leaf-retry-exhaustion",
+            listener_fails.then(|| revision.clone()),
+            Some(policy.clone()),
+        )?;
+        let state = Arc::new(InMemoryFaultState::new_custom_leaf(
+            policy.retry_state_limit(),
+            RetryStateLimit::new(1)?,
+        ));
+        let runtime = FaultRuntime::new(
+            policy,
+            Arc::new(ImmediateSleeper),
+            state,
+            ChunkDeliveryMode::AtLeastOnce,
+        )?;
+        let mut registration = CustomLeafRegistration::new(
+            CustomLeafKind::new("example.handler")?,
+            ComponentRevision::new("handler-v1")?,
+            StateSchemaId::new("example.state")?,
+            StateSchemaVersion::new(1)?,
+            Arc::new(OutcomeHandler(Mode::Error)),
+        )
+        .with_fault_runtime(runtime);
+        if listener_fails {
+            registration = registration.with_listener(revision, Arc::new(FailOnFailedAfter));
+        }
+        let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+        let (clock, ids, repository) = infrastructure();
+        // One admission ID, then one per failed invocation (initial + retry).
+        let limited = LimitedFailureIds {
+            delegate: ids.as_ref(),
+            remaining: AtomicUsize::new(3),
+        };
+        let events = UnknownDiagnosticSink::default();
+        let (_, stop) = StopSource::new();
+        let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+            .with_event_sink(&events)
+            .launch(&job, &JobParameters::new(), &stop)
+            .await?;
+        assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
+        assert!(matches!(report.outcome(), FlowExecutionOutcome::Failed(_)));
+        assert_eq!(report.job_execution().metadata().status(), BatchStatus::Failed);
+        assert_eq!(report.step_executions()[0].metadata().status(), BatchStatus::Failed);
+        assert_eq!(
+            report.step_executions()[0].metadata().failure().map(oxide_batch::FailureSummary::category),
+            Some(FailureCategory::UserComponent)
+        );
+        assert_eq!(report.listener_failures(), []);
+        let fallback = events.missing_diagnostic_events();
+        assert_eq!(fallback.len(), usize::from(listener_fails));
+        for event in fallback {
+            assert_eq!(event.job_execution_id(), report.job_execution().id());
+            assert_eq!(event.source_node_id(), &id);
+            assert_eq!(event.source_step_execution_id(), Some(report.step_executions()[0].id()));
+        }
+        let mut unit = repository.begin().await?;
+        assert_eq!(
+            unit.get_job_execution(report.job_execution().id()).await?,
+            Some(report.job_execution().clone())
+        );
+        assert_eq!(
+            unit.get_step_execution(report.step_executions()[0].id()).await?,
+            Some(report.step_executions()[0].clone())
+        );
+        unit.rollback().await?;
+    }
+    Ok(())
 }
 
 // Derive the independent fixture owner and original no-checkpoint key
@@ -823,9 +929,17 @@ fn initial_retry_identity(
     )
 }
 
-async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<dyn Error>> {
+async fn exercise_custom_leaf_retry_capacity(
+    exhausted: bool,
+    listener_fails: bool,
+) -> Result<(), Box<dyn Error>> {
     let policy = retry_policy()?;
-    let (name, id, plan) = node("custom-leaf-uncertain-retry", None, Some(policy.clone()))?;
+    let revision = ComponentRevision::new("listener-v1")?;
+    let (name, id, plan) = node(
+        "custom-leaf-uncertain-retry",
+        listener_fails.then(|| revision.clone()),
+        Some(policy.clone()),
+    )?;
     let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
     let fingerprint = *plan.fingerprint();
     let state = Arc::new(RetirementFailureStore::new(
@@ -842,7 +956,7 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
         state.clone(),
         ChunkDeliveryMode::AtLeastOnce,
     )?;
-    let registration = CustomLeafRegistration::new(
+    let mut registration = CustomLeafRegistration::new(
         CustomLeafKind::new("example.handler")?,
         ComponentRevision::new("handler-v1")?,
         StateSchemaId::new("example.state")?,
@@ -850,6 +964,9 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
         handler.clone(),
     )
     .with_fault_runtime(runtime);
+    if listener_fails {
+        registration = registration.with_listener(revision, Arc::new(FailOnFailedAfter));
+    }
     let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
     let (clock, ids, repository) = infrastructure();
     let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
@@ -910,6 +1027,7 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
             oxide_batch::ParameterRole::Identifying,
         ),
     )?;
+    let events = UnknownDiagnosticSink::default();
     let second = if exhausted {
         // One ID for the job admission boundary and one for the handler fault.
         // Capacity rejection must not allocate a second handler diagnostic.
@@ -918,6 +1036,7 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
             remaining: AtomicUsize::new(2),
         };
         let report = FlowLauncher::new(&repository, clock.as_ref(), &limited)
+            .with_event_sink(&events)
             .launch(&job, &second_params, &stop)
             .await?;
         assert_eq!(limited.remaining.load(Ordering::SeqCst), 0);
@@ -954,6 +1073,27 @@ async fn exercise_custom_leaf_retry_capacity(exhausted: bool) -> Result<(), Box<
             Some(FailureCategory::TransientInfrastructure)
         );
         assert_eq!(second.decisions(), []);
+        assert_eq!(second.listener_failures(), []);
+        let fallback = events.missing_diagnostic_events();
+        assert_eq!(fallback.len(), usize::from(listener_fails));
+        for event in fallback {
+            assert_eq!(event.job_execution_id(), second.job_execution().id());
+            assert_eq!(event.source_node_id(), &id);
+            assert_eq!(
+                event.source_step_execution_id(),
+                Some(second.step_executions()[0].id())
+            );
+        }
+        let mut unit = repository.begin().await?;
+        assert_eq!(
+            unit.get_job_execution(second.job_execution().id()).await?,
+            Some(second.job_execution().clone())
+        );
+        assert_eq!(
+            unit.get_step_execution(second.step_executions()[0].id()).await?,
+            Some(second.step_executions()[0].clone())
+        );
+        unit.rollback().await?;
         assert_eq!(handler.0.load(Ordering::SeqCst), 3);
         assert_eq!(state.unresolved().await?, 1);
         // The known failure is terminal; a subsequent admissible attempt
