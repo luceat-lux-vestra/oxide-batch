@@ -1695,8 +1695,12 @@ async fn custom_leaf_store_enforces_scope_and_total_limits() -> Result<(), Box<d
         store.reserve_custom_leaf(owner_a, reservation(key_a)).await,
         Err(FaultStateError::StaleReservation),
     );
+    let identity_a = store
+        .custom_leaf_reservation_identity(owner_a, key_a)
+        .await?
+        .ok_or("reservation A missing")?;
     assert_eq!(
-        store.complete_custom_leaf(owner_b, key_a).await,
+        store.complete_custom_leaf(owner_b, key_a, identity_a).await,
         Err(FaultStateError::StaleReservation),
     );
     assert_eq!(
@@ -1708,7 +1712,11 @@ async fn custom_leaf_store_enforces_scope_and_total_limits() -> Result<(), Box<d
         Err(FaultStateError::Unavailable),
     );
 
-    store.complete_custom_leaf(owner_b, key_b).await?;
+    let identity_b = store
+        .custom_leaf_reservation_identity(owner_b, key_b)
+        .await?
+        .ok_or("reservation B missing")?;
+    store.complete_custom_leaf(owner_b, key_b, identity_b).await?;
     store
         .reserve_custom_leaf(owner_c, reservation(key_c))
         .await?;
@@ -2027,7 +2035,11 @@ async fn custom_leaf_legacy_admission_finalizes_job_before_reconciliation()
 
     // Only the test fixture knows this explicit owner and resolved disposition.
     // The runtime does not migrate, clear, or infer ownership of legacy keys.
-    store.complete_custom_leaf(fixture_owner, legacy).await?;
+    let identity = store
+        .custom_leaf_reservation_identity(fixture_owner, legacy)
+        .await?
+        .ok_or("legacy reservation missing")?;
+    store.complete_custom_leaf(fixture_owner, legacy, identity).await?;
     let recovered = launcher.launch(&job, &parameters, &stop).await?;
     assert_eq!(recovered.instance().id(), first.instance().id());
     assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
@@ -2213,6 +2225,7 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         &self,
         _scope: oxide_batch::RetryKey,
         _key: oxide_batch::RetryKey,
+        _identity: oxide_batch::CustomLeafReservationIdentity,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         self.bypass_calls.fetch_add(1, Ordering::SeqCst);
         panic!("runtime bypassed proof-gated retirement")
@@ -2451,7 +2464,12 @@ async fn compatible_upgrade_checks_all_charged_source_reservations_before_public
             assert_eq!(current.execution(), source_state.execution());
             assert_eq!(current.context(), source_state.context());
             inspect.rollback().await?;
-            store.inner.complete_custom_leaf(fixture_owner, legacy).await?;
+            let identity = store
+                .inner
+                .custom_leaf_reservation_identity(fixture_owner, legacy)
+                .await?
+                .ok_or("source legacy reservation missing")?;
+            store.inner.complete_custom_leaf(fixture_owner, legacy, identity).await?;
         }
         let result = launcher
             .launch_compatible(&target, &selected, &parameters, &stop)

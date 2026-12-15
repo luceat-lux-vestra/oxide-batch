@@ -110,7 +110,15 @@ Scoped custom-leaf state must belong to one repository identity namespace.
 The built-in implementation does not provide cross-process durability.
 A stop or failure without a new committed checkpoint does not retire its
 reservation. UNKNOWN retains its reservation even when a valid new state
-is committed. Retirement targets only the original owner and key.
+is committed. Automatic retirement targets the original owner and key with sealed terminal
+evidence. Explicit reconciliation must first capture the exact reservation
+identity through `custom_leaf_reservation_identity`, independently establish
+its disposition, then pass that identity to `complete_custom_leaf` on the same
+authoritative store. Completion is idempotent when the key is absent, but a
+replacement or ordinal advancement invalidates the old identity and remains
+charged. Adapters must not reuse identities within their reconciliation
+lifetime; durable adapters must retain that guarantee across restart.
+Process-local identities must not be persisted across store lifetimes.
 
 For a known outcome that advances the context, the scoped store retains a
 bounded retirement intent on the original reservation before committing the

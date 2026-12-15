@@ -466,7 +466,8 @@ pub use diagnostics::{
 };
 pub use fault::{BackoffOutcome, BackoffSleeper};
 pub use fault_state::{
-    CustomLeafRetirement, FaultProgress, FaultRuntime, FaultStateEntry, FaultStateEnvelope,
+    CustomLeafReservationIdentity, CustomLeafRetirement, FaultProgress, FaultRuntime,
+    FaultStateEntry, FaultStateEnvelope,
     FaultStateError, FaultStateFormatError, FaultStateStore, InMemoryFaultState, RetryCounts,
     RetryKey, RetryReservation,
 };

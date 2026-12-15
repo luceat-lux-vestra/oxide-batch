@@ -16,6 +16,8 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Number, Value};
@@ -703,6 +705,52 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
+/// Opaque identity of one exact custom-leaf reservation revision.
+///
+/// The authoritative adapter allocates a fresh identity on each accepted
+/// reservation, including ordinal advancement and recreation after removal.
+/// Identities must not be reused within that adapter's reconciliation lifetime.
+/// Durable adapters must preserve this property across restart. A process-local
+/// identity must not be persisted or used against another store lifetime.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct CustomLeafReservationIdentity(NonZeroU64);
+
+impl CustomLeafReservationIdentity {
+    /// Restores or constructs the adapter's non-reused generation.
+    #[must_use]
+    pub const fn from_generation(generation: NonZeroU64) -> Self {
+        Self(generation)
+    }
+
+    /// Returns the opaque generation for authorized adapter persistence.
+    #[must_use]
+    pub const fn generation(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl fmt::Debug for CustomLeafReservationIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CustomLeafReservationIdentity")
+            .field("generation", &"<redacted>")
+            .finish()
+    }
+}
+
+// A process-wide sequence prevents ABA even across distinct live in-memory
+// stores without retaining removed keys. Exhaustion fails closed, never wraps.
+static NEXT_CUSTOM_LEAF_RESERVATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_custom_leaf_reservation_identity() -> Result<CustomLeafReservationIdentity, FaultStateError> {
+    let generation = NEXT_CUSTOM_LEAF_RESERVATION_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .map_err(|_| FaultStateError::Unavailable)?;
+    NonZeroU64::new(generation)
+        .map(CustomLeafReservationIdentity::from_generation)
+        .ok_or(FaultStateError::Unavailable)
+}
+
 /// Exact evidence for retiring one custom-leaf retry reservation.
 ///
 /// A prepared record has no terminal status. A sealed record names the
@@ -881,14 +929,32 @@ pub trait FaultStateStore: Send + Sync {
         Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
     }
 
+    /// Reads the identity of the exact reservation to be reconciled.
+    ///
+    /// A caller must capture this identity before independently establishing
+    /// the reservation's disposition, and use the same authoritative store.
+    /// A foreign owner is an error; absence returns `None`. Unsupported
+    /// adapters fail closed. This does not retire or change any reservation.
+    fn custom_leaf_reservation_identity(
+        &self,
+        _scope: RetryKey,
+        _key: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<CustomLeafReservationIdentity>, FaultStateError>> {
+        Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
+    }
+
     /// Retires only the specified owner's independently reconciled reservation.
     ///
-    /// This explicit reconciliation operation is not the automatic runtime
-    /// retirement protocol. Its caller must establish the key's disposition.
+    /// This explicit operation is not the automatic retirement protocol. The
+    /// caller must establish the disposition of the reservation identified by
+    /// `identity`, not simply the key or ordinal. Compare identity and owner
+    /// atomically with removal. Absence is idempotent; any replacement or
+    /// advanced reservation must remain charged and return StaleReservation.
     fn complete_custom_leaf(
         &self,
         _scope: RetryKey,
         _key: RetryKey,
+        _identity: CustomLeafReservationIdentity,
     ) -> BoxFuture<'_, Result<(), FaultStateError>> {
         Box::pin(std::future::ready(Err(FaultStateError::Unavailable)))
     }
@@ -904,6 +970,7 @@ struct RetryEntry {
 struct CustomLeafRetryEntry {
     owner: RetryKey,
     ordinal: RetryOrdinal,
+    identity: CustomLeafReservationIdentity,
     retirement: Option<CustomLeafRetirement>,
 }
 
@@ -1063,6 +1130,7 @@ impl FaultStateStore for InMemoryFaultState {
                 CustomLeafRetryEntry {
                     owner: scope,
                     ordinal: reservation.ordinal(),
+                    identity: next_custom_leaf_reservation_identity()?,
                     retirement: None,
                 },
             );
@@ -1151,13 +1219,30 @@ impl FaultStateStore for InMemoryFaultState {
         Box::pin(std::future::ready(result))
     }
 
+    fn custom_leaf_reservation_identity(
+        &self,
+        scope: RetryKey,
+        key: RetryKey,
+    ) -> BoxFuture<'_, Result<Option<CustomLeafReservationIdentity>, FaultStateError>> {
+        let result = self.with_custom_leaf_entries(|entries, _| match entries.get(&key) {
+            Some(entry) if entry.owner == scope => Ok(Some(entry.identity)),
+            Some(_) => Err(FaultStateError::StaleReservation),
+            None => Ok(None),
+        });
+        Box::pin(std::future::ready(result))
+    }
+
     fn complete_custom_leaf(
         &self,
         scope: RetryKey,
         key: RetryKey,
+        identity: CustomLeafReservationIdentity,
     ) -> BoxFuture<'_, Result<(), FaultStateError>> {
         let result = self.with_custom_leaf_entries(|entries, _| {
-            if entries.get(&key).is_some_and(|entry| entry.owner != scope) {
+            if entries
+                .get(&key)
+                .is_some_and(|entry| entry.owner != scope || entry.identity != identity)
+            {
                 return Err(FaultStateError::StaleReservation);
             }
             entries.remove(&key);

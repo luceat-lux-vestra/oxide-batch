@@ -456,3 +456,74 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_completion_cannot_remove_recreated_or_advanced_reservation()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FaultStateStore, InMemoryFaultState, RetryReservation};
+
+    let store = InMemoryFaultState::new_custom_leaf(state_limit(1), state_limit(1));
+    let owner = key(1);
+    let other = key(2);
+    let original = key(3);
+    let legacy = key(4);
+    let reservation = |ordinal| {
+        RetryReservation::new(
+            original,
+            FaultPhase::Process,
+            FailureCategory::UserComponent,
+            ordinal,
+        )
+    };
+    let first = RetryOrdinal::new(1)?;
+    let second = RetryOrdinal::new(2)?;
+    store.reserve_custom_leaf(owner, reservation(first)).await?;
+    let old = store
+        .custom_leaf_reservation_identity(owner, original)
+        .await?
+        .ok_or("original identity missing")?;
+    assert!(format!("{old:?}").contains("redacted"));
+    assert_eq!(
+        store.custom_leaf_reservation_identity(other, original).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    store.complete_custom_leaf(owner, original, old).await?;
+    store.complete_custom_leaf(owner, original, old).await?;
+    assert_eq!(store.unresolved().await?, 0);
+    assert_eq!(store.custom_leaf_reservation_identity(owner, original).await?, None);
+
+    // Same owner, same key, same ordinal, but a distinct reservation.
+    store.reserve_custom_leaf(owner, reservation(first)).await?;
+    let replacement = store
+        .custom_leaf_reservation_identity(owner, original)
+        .await?
+        .ok_or("replacement identity missing")?;
+    assert_ne!(old, replacement);
+    assert_eq!(
+        store.complete_custom_leaf(owner, original, old).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(store.unresolved().await?, 1);
+    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, Some(first));
+
+    // Advancing the ordinal invalidates an earlier reconciliation snapshot.
+    store.reserve_custom_leaf(owner, reservation(second)).await?;
+    let advanced = store
+        .custom_leaf_reservation_identity(owner, original)
+        .await?
+        .ok_or("advanced identity missing")?;
+    assert_ne!(replacement, advanced);
+    assert_eq!(
+        store.complete_custom_leaf(owner, original, replacement).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.complete_custom_leaf(other, original, advanced).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(store.unresolved().await?, 1);
+    assert_eq!(store.custom_leaf_ordinal(owner, original, legacy).await?, Some(second));
+    store.complete_custom_leaf(owner, original, advanced).await?;
+    assert_eq!(store.unresolved().await?, 0);
+    Ok(())
+}
