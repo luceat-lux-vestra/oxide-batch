@@ -5302,6 +5302,7 @@ impl<'a> FlowLauncher<'a> {
                                 Err(error @ crate::FaultStateError::CapacityExhausted { .. }) => {
                                     return Ok(CustomLeafInvocation::RetryRejected {
                                         failure,
+                                        summary,
                                         error,
                                     });
                                 }
@@ -5479,9 +5480,11 @@ impl<'a> FlowLauncher<'a> {
             .await
         {
             Ok(CustomLeafInvocation::Handler(invoked)) => (invoked, None),
-            Ok(CustomLeafInvocation::RetryRejected { failure, error }) => {
-                (Err(failure), Some(error))
-            }
+            Ok(CustomLeafInvocation::RetryRejected {
+                failure,
+                summary,
+                error,
+            }) => (Err(failure), Some((error, summary))),
             Err(error) => {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
@@ -5546,8 +5549,11 @@ impl<'a> FlowLauncher<'a> {
             ),
         };
 
-        let tasklet_summary = match tasklet_failure
-            .map(|_| self.next_failure_summary(FailureCategory::UserComponent))
+        let tasklet_summary = match retry_rejection
+            .map(|(_, summary)| Ok(summary))
+            .or_else(|| {
+                tasklet_failure.map(|_| self.next_failure_summary(FailureCategory::UserComponent))
+            })
             .transpose()
         {
             Ok(summary) => summary,
@@ -5788,7 +5794,7 @@ impl<'a> FlowLauncher<'a> {
                 self.clock.now(),
             ));
         }
-        let flow_failure = if let Some(error) = retry_rejection {
+        let flow_failure = if let Some((error, _)) = retry_rejection {
             Some(FlowFailure::CustomLeafRetryAdmission {
                 node: compiled.id().clone(),
                 error,
@@ -5821,7 +5827,7 @@ impl<'a> FlowLauncher<'a> {
             }
         };
         let failure = match retry_rejection {
-            Some(error) => Some(retry_boundary_summary(error, retry_boundary_id)?),
+            Some((error, _)) => Some(retry_boundary_summary(error, retry_boundary_id)?),
             None => failure,
         };
         Ok(StepRun {
@@ -6822,6 +6828,7 @@ enum CustomLeafInvocation {
     Handler(Result<crate::CustomLeafResult, TaskletFailure>),
     RetryRejected {
         failure: TaskletFailure,
+        summary: FailureSummary,
         error: crate::FaultStateError,
     },
 }
