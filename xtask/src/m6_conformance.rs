@@ -308,7 +308,7 @@ fn capture_results(
             line.extend_from_slice(chunk);
             if chunk.ends_with(b"\n") {
                 if let Some((name, outcome)) =
-                    attribution.read(String::from_utf8_lossy(&line).trim_end())
+                    attribution.read(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']))
                 {
                     results.insert(name, outcome);
                 }
@@ -316,7 +316,9 @@ fn capture_results(
             }
         }
     }
-    if let Some((name, outcome)) = attribution.read(String::from_utf8_lossy(&line).trim_end()) {
+    if let Some((name, outcome)) =
+        attribution.read(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']))
+    {
         results.insert(name, outcome);
     }
     Ok(())
@@ -441,13 +443,21 @@ fn append_group(
 struct StreamState {
     artifacts: BTreeMap<String, String>,
     runs: Vec<suite::TargetRun>,
+    stream_error: Option<String>,
 }
 
 fn decode_group_stream(group: &[(&str, &str)], reader: impl Read) -> Result<StreamState, String> {
     let mut artifacts = BTreeMap::new();
     let mut runs = Vec::new();
+    let mut stream_error = None;
     for event in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
-        let event = event.map_err(|err| format!("invalid Cargo event: {err}"))?;
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                stream_error = Some(format!("invalid Cargo event: {err}"));
+                break;
+            }
+        };
         match event["reason"].as_str() {
             Some("compiler-artifact") if event["profile"]["test"] == true => {
                 let Some(exe) = event["executable"].as_str() else {
@@ -483,7 +493,11 @@ fn decode_group_stream(group: &[(&str, &str)], reader: impl Read) -> Result<Stre
             _ => {}
         }
     }
-    Ok(StreamState { artifacts, runs })
+    Ok(StreamState {
+        artifacts,
+        runs,
+        stream_error,
+    })
 }
 
 fn finalize_decoded_group(
@@ -491,6 +505,12 @@ fn finalize_decoded_group(
     state: StreamState,
     success: bool,
 ) -> Result<DecodedGroup, String> {
+    if let Some(err) = state.stream_error {
+        return Ok(DecodedGroup {
+            runs: state.runs,
+            group_error: Some(err),
+        });
+    }
     let incomplete = !state.artifacts.is_empty() || state.runs.len() != group.len();
     let status_contradicts = !incomplete && success != state.runs.iter().all(|r| r.succeeded);
     if status_contradicts {
