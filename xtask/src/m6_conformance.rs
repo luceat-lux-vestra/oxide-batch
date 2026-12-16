@@ -10,9 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value, json};
 
@@ -109,7 +109,7 @@ fn run_full() -> Result<Campaign, String> {
 
     let environment = suite::environment_with_profile("debug");
     let target_reports = if violations.is_empty() {
-        run_targets(&root, TARGETS, &mut violations)?
+        run_targets(&root, TARGETS, &mut violations)
     } else {
         Vec::new()
     };
@@ -142,7 +142,7 @@ fn run_shard(index: &str, count: &str) -> Result<Campaign, String> {
     let partitions = partition_targets(TARGETS, count)?;
     let selected = &partitions[index];
     let target_reports = if violations.is_empty() {
-        run_targets(&root, selected, &mut violations)?
+        run_targets(&root, selected, &mut violations)
     } else {
         Vec::new()
     };
@@ -268,27 +268,34 @@ pub(crate) fn capture_target(mut args: impl Iterator<Item = String>) -> Result<b
         .env_remove(key)
         .env_remove("OXIDEBATCH_M6_RUNNER_KEY");
     let mut child = command
-        .stdout(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .map_err(|err| format!("run {binary}: {err}"))?;
-    let captured = capture_results(child.stdout.take().ok_or("missing M6 stdout")?);
+    let mut results = BTreeMap::new();
+    let captured = capture_results(
+        child.stdout.take().ok_or("missing M6 stdout")?,
+        &mut results,
+    );
     let status = child.wait().map_err(|err| err.to_string())?;
-    let results = captured.map_err(|err| err.to_string())?;
+    let succeeded = status.success() && captured.is_ok();
     println!(
         "{}",
         json!({
             "reason": "m6-execution", "executable": binary,
-            "succeeded": status.success(), "results": results,
+            "succeeded": succeeded, "results": results,
         })
     );
-    Ok(status.success())
+    captured.map_err(|err| err.to_string())?;
+    Ok(succeeded)
 }
 
 // Echo chunks before parsing lines: libtest prints the active test prefix
 // without a newline. Only individual verdicts travel over Cargo's JSON pipe.
-fn capture_results(mut output: impl Read) -> std::io::Result<BTreeMap<String, String>> {
+fn capture_results(
+    mut output: impl Read,
+    results: &mut BTreeMap<String, String>,
+) -> std::io::Result<()> {
     let mut attribution = suite::Attribution::default();
-    let mut results = BTreeMap::new();
     let mut buffer = [0; 8192];
     let mut line = Vec::new();
     loop {
@@ -312,14 +319,10 @@ fn capture_results(mut output: impl Read) -> std::io::Result<BTreeMap<String, St
     if let Some((name, outcome)) = attribution.read(String::from_utf8_lossy(&line).trim_end()) {
         results.insert(name, outcome);
     }
-    Ok(results)
+    Ok(())
 }
 
-fn grouped_runs(
-    root: &Path,
-    targets: &[(&str, &str)],
-    violations: &mut Vec<String>,
-) -> Result<Vec<suite::TargetRun>, String> {
+fn prepare_runner() -> Result<(PathBuf, String), String> {
     let runner = env::current_exe().map_err(|err| err.to_string())?;
     let host = suite::command("rustc", &["-vV"])
         .and_then(|info| {
@@ -327,6 +330,14 @@ fn grouped_runs(
                 .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
         })
         .ok_or("rustc did not identify the M6 host")?;
+    if let Ok(target) = env::var("CARGO_BUILD_TARGET")
+        && !target.is_empty()
+        && target != host
+    {
+        return Err(format!(
+            "M6 requires native host target {host}, not CARGO_BUILD_TARGET={target}"
+        ));
+    }
     let key = format!(
         "CARGO_TARGET_{}_RUNNER",
         host.to_ascii_uppercase().replace('-', "_")
@@ -334,6 +345,28 @@ fn grouped_runs(
     if env::var_os(&key).is_some() || runner.to_string_lossy().contains(char::is_whitespace) {
         return Err("M6 requires an unambiguous native Cargo runner".to_owned());
     }
+    Ok((runner, key))
+}
+
+struct DecodedGroup {
+    runs: Vec<suite::TargetRun>,
+    group_error: Option<String>,
+}
+
+fn grouped_runs(
+    root: &Path,
+    targets: &[(&str, &str)],
+    violations: &mut Vec<String>,
+) -> Vec<suite::TargetRun> {
+    let (runner, key) = match prepare_runner() {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            violations.push(format!("M6 runner setup failed: {error}"));
+            return (0..targets.len())
+                .map(|_| suite::TargetRun::default())
+                .collect();
+        }
+    };
     let mut runs = Vec::new();
     for group in targets.chunk_by(|a, b| a.0 == b.0 && a.1 != "__lib" && b.1 != "__lib") {
         let package = group[0].0;
@@ -352,30 +385,49 @@ fn grouped_runs(
                 "--no-fail-fast",
                 "--message-format=json-render-diagnostics",
             ])
-            .stderr(std::process::Stdio::inherit());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
         for (_, name) in group {
             command.args(target_selector(name));
         }
         let result = command
             .args(["--", "--test-threads", "1"])
-            .output()
+            .spawn()
             .map_err(|err| format!("M6 Cargo invocation failed: {err}"))
-            .and_then(|output| decode_group(group, &output.stdout, output.status.success()));
+            .and_then(|mut child| {
+                let stdout = child.stdout.take().ok_or("missing M6 Cargo stdout")?;
+                let decoded = decode_group_stream(group, BufReader::new(stdout));
+                let status = child
+                    .wait()
+                    .map_err(|err| format!("M6 Cargo wait failed: {err}"))?;
+                finalize_decoded_group(group, decoded?, status.success())
+            });
         append_group(&mut runs, group, result, violations);
     }
-    Ok(runs)
+    runs
 }
 
 // Keep the full denominator even if a link failure prevented any execution.
-// A malformed group has no trustworthy per-target evidence.
+// Salvage any complete ordered prefix of executions when a trailing target is
+// missing; discard the whole group on structurally contradictory evidence.
 fn append_group(
     runs: &mut Vec<suite::TargetRun>,
     group: &[(&str, &str)],
-    result: Result<Vec<suite::TargetRun>, String>,
+    result: Result<DecodedGroup, String>,
     violations: &mut Vec<String>,
 ) {
     match result {
-        Ok(complete) => runs.extend(complete),
+        Ok(decoded) => {
+            if let Some(error) = decoded.group_error {
+                violations.push(format!(
+                    "{} group starting at {}: {error}",
+                    group[0].0, group[0].1
+                ));
+            }
+            let expected_len = runs.len() + group.len();
+            runs.extend(decoded.runs);
+            runs.resize_with(expected_len, suite::TargetRun::default);
+        }
         Err(error) => {
             violations.push(format!(
                 "{} group starting at {}: {error}",
@@ -386,20 +438,21 @@ fn append_group(
     }
 }
 
-fn decode_group(
-    group: &[(&str, &str)],
-    stdout: &[u8],
-    success: bool,
-) -> Result<Vec<suite::TargetRun>, String> {
+struct StreamState {
+    artifacts: BTreeMap<String, String>,
+    runs: Vec<suite::TargetRun>,
+}
+
+fn decode_group_stream(group: &[(&str, &str)], reader: impl Read) -> Result<StreamState, String> {
     let mut artifacts = BTreeMap::new();
     let mut runs = Vec::new();
-    for event in serde_json::Deserializer::from_slice(stdout).into_iter::<Value>() {
+    for event in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
         let event = event.map_err(|err| format!("invalid Cargo event: {err}"))?;
-        let Some(exe) = event["executable"].as_str() else {
-            continue;
-        };
         match event["reason"].as_str() {
             Some("compiler-artifact") if event["profile"]["test"] == true => {
+                let Some(exe) = event["executable"].as_str() else {
+                    continue;
+                };
                 let target = &event["target"];
                 let name = match target["kind"][0].as_str() {
                     Some("lib") => "__lib",
@@ -411,6 +464,9 @@ fn decode_group(
                 }
             }
             Some("m6-execution") => {
+                let exe = event["executable"]
+                    .as_str()
+                    .ok_or("missing executable in m6-execution record")?;
                 let name = artifacts
                     .remove(exe)
                     .ok_or_else(|| format!("unmatched M6 execution {exe}"))?;
@@ -427,22 +483,46 @@ fn decode_group(
             _ => {}
         }
     }
-    if !artifacts.is_empty()
-        || runs.len() != group.len()
-        || success != runs.iter().all(|r| r.succeeded)
-    {
-        return Err("incomplete or contradictory M6 target execution".to_owned());
-    }
-    Ok(runs)
+    Ok(StreamState { artifacts, runs })
 }
 
-fn run_targets(
-    root: &Path,
-    targets: &[(&str, &str)],
-    violations: &mut Vec<String>,
-) -> Result<Vec<Value>, String> {
+fn finalize_decoded_group(
+    group: &[(&str, &str)],
+    state: StreamState,
+    success: bool,
+) -> Result<DecodedGroup, String> {
+    let incomplete = !state.artifacts.is_empty() || state.runs.len() != group.len();
+    let status_contradicts = !incomplete && success != state.runs.iter().all(|r| r.succeeded);
+    if status_contradicts {
+        return Err("contradictory M6 group exit status".to_owned());
+    }
+    if incomplete {
+        if success {
+            return Err("incomplete M6 target execution despite zero exit status".to_owned());
+        }
+        return Ok(DecodedGroup {
+            runs: state.runs,
+            group_error: Some("incomplete M6 target execution".to_owned()),
+        });
+    }
+    Ok(DecodedGroup {
+        runs: state.runs,
+        group_error: None,
+    })
+}
+
+#[cfg(test)]
+fn decode_group(
+    group: &[(&str, &str)],
+    stdout: &[u8],
+    success: bool,
+) -> Result<DecodedGroup, String> {
+    finalize_decoded_group(group, decode_group_stream(group, stdout)?, success)
+}
+
+fn run_targets(root: &Path, targets: &[(&str, &str)], violations: &mut Vec<String>) -> Vec<Value> {
     let mut target_reports = Vec::new();
-    for ((package, name), run) in targets.iter().zip(grouped_runs(root, targets, violations)?) {
+    for ((package, name), run) in targets.iter().zip(grouped_runs(root, targets, violations)) {
         let selector = target_selector(name);
         if !run.succeeded {
             violations.push(format!("{package}/{name} exited unsuccessfully"));
@@ -480,7 +560,7 @@ fn run_targets(
             "results": run.results,
         }));
     }
-    Ok(target_reports)
+    target_reports
 }
 
 fn target_selector(name: &str) -> Vec<String> {
@@ -1002,7 +1082,8 @@ mod tests {
         let source = b"test abc ... "
             .as_slice()
             .chain(b"ok\ntest def ... FAILED".as_slice());
-        let results = super::capture_results(source).expect("read stream");
+        let mut results = std::collections::BTreeMap::new();
+        super::capture_results(source, &mut results).expect("read stream");
         assert_eq!(results["abc"], "ok");
         assert_eq!(results["def"], "failed");
     }
@@ -1016,12 +1097,46 @@ mod tests {
         {"reason":"m6-execution","executable":"x","succeeded":false,"results":{"collision":"failed"}}
         {"reason":"m6-execution","executable":"y","succeeded":true,"results":{"collision":"ok"}}
         "#;
-        let runs = super::decode_group(&group, stream, false).expect("complete reports");
+        let decoded = super::decode_group(&group, stream, false).expect("complete reports");
+        assert!(decoded.group_error.is_none());
+        let runs = decoded.runs;
         assert!(!runs[0].succeeded);
         assert!(runs[1].succeeded);
         assert_eq!(runs[1].results["collision"], "ok");
         assert!(super::decode_group(&group, stream, true).is_err());
         assert!(super::decode_group(&[group[1], group[0]], stream, false).is_err());
+
+        // Malformed m6-execution without executable must be rejected.
+        let malformed = br#"
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"x","target":{"name":"a","kind":["test"]}}
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"y","target":{"name":"b","kind":["test"]}}
+        {"reason":"m6-execution","executable":"x","succeeded":true,"results":{"collision":"ok"}}
+        {"reason":"m6-execution","executable":"y","succeeded":true,"results":{"collision":"ok"}}
+        {"reason":"m6-execution"}
+        "#;
+        assert!(super::decode_group(&group, malformed, true).is_err());
+
+        // Missing trailing execution salvages earlier complete target and pads the missing one.
+        let partial = br#"
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"x","target":{"name":"a","kind":["test"]}}
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"y","target":{"name":"b","kind":["test"]}}
+        {"reason":"m6-execution","executable":"x","succeeded":true,"results":{"first":"ok"}}
+        "#;
+        let mut salvaged = Vec::new();
+        let mut partial_violations = Vec::new();
+        super::append_group(
+            &mut salvaged,
+            &group,
+            super::decode_group(&group, partial, false),
+            &mut partial_violations,
+        );
+        assert_eq!(salvaged.len(), group.len());
+        assert!(salvaged[0].succeeded);
+        assert_eq!(salvaged[0].results["first"], "ok");
+        assert!(!salvaged[1].succeeded && salvaged[1].results.is_empty());
+        assert_eq!(partial_violations.len(), 1);
+        assert!(partial_violations[0].contains("incomplete"));
+
         let mut failed = Vec::new();
         let mut violations = Vec::new();
         super::append_group(
