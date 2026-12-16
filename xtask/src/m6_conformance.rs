@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -266,19 +267,52 @@ pub(crate) fn capture_target(mut args: impl Iterator<Item = String>) -> Result<b
     command
         .env_remove(key)
         .env_remove("OXIDEBATCH_M6_RUNNER_KEY");
-    let output = command
-        .output()
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .map_err(|err| format!("run {binary}: {err}"))?;
-    let stdout = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
-    eprint!("{stdout}");
+    let captured = capture_results(child.stdout.take().ok_or("missing M6 stdout")?);
+    let status = child.wait().map_err(|err| err.to_string())?;
+    let results = captured.map_err(|err| err.to_string())?;
     println!(
         "{}",
         json!({
             "reason": "m6-execution", "executable": binary,
-            "succeeded": output.status.success(), "stdout": stdout,
+            "succeeded": status.success(), "results": results,
         })
     );
-    Ok(output.status.success())
+    Ok(status.success())
+}
+
+// Echo chunks before parsing lines: libtest prints the active test prefix
+// without a newline. Only individual verdicts travel over Cargo's JSON pipe.
+fn capture_results(mut output: impl Read) -> std::io::Result<BTreeMap<String, String>> {
+    let mut attribution = suite::Attribution::default();
+    let mut results = BTreeMap::new();
+    let mut buffer = [0; 8192];
+    let mut line = Vec::new();
+    loop {
+        let n = output.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        std::io::stderr().write_all(&buffer[..n])?;
+        for chunk in buffer[..n].split_inclusive(|ch| *ch == b'\n') {
+            line.extend_from_slice(chunk);
+            if chunk.ends_with(b"\n") {
+                if let Some((name, outcome)) =
+                    attribution.read(String::from_utf8_lossy(&line).trim_end())
+                {
+                    results.insert(name, outcome);
+                }
+                line.clear();
+            }
+        }
+    }
+    if let Some((name, outcome)) = attribution.read(String::from_utf8_lossy(&line).trim_end()) {
+        results.insert(name, outcome);
+    }
+    Ok(results)
 }
 
 fn grouped_runs(
@@ -383,20 +417,11 @@ fn decode_group(
                 if group.get(runs.len()).map(|t| t.1) != Some(name.as_str()) {
                     return Err(format!("unexpected M6 execution order at {name}"));
                 }
-                let mut run = suite::TargetRun {
+                let run = suite::TargetRun {
                     succeeded: event["succeeded"].as_bool().ok_or("missing exit status")?,
-                    ..suite::TargetRun::default()
+                    results: serde_json::from_value(event["results"].clone())
+                        .map_err(|err| format!("invalid M6 results: {err}"))?,
                 };
-                let mut attribution = suite::Attribution::default();
-                for line in event["stdout"]
-                    .as_str()
-                    .ok_or("missing test output")?
-                    .lines()
-                {
-                    if let Some((test, outcome)) = attribution.read(line) {
-                        run.results.insert(test, outcome);
-                    }
-                }
                 runs.push(run);
             }
             _ => {}
@@ -972,13 +997,24 @@ mod tests {
     }
 
     #[test]
+    fn capture_handles_split_prefixes_and_unterminated_outcomes() {
+        use std::io::Read;
+        let source = b"test abc ... "
+            .as_slice()
+            .chain(b"ok\ntest def ... FAILED".as_slice());
+        let results = super::capture_results(source).expect("read stream");
+        assert_eq!(results["abc"], "ok");
+        assert_eq!(results["def"], "failed");
+    }
+
+    #[test]
     fn grouped_results_require_exact_targets_and_preserve_failure_attribution() {
         let group = [("sample", "a"), ("sample", "b")];
         let stream = br#"
         {"reason":"compiler-artifact","profile":{"test":true},"executable":"x","target":{"name":"a","kind":["test"]}}
         {"reason":"compiler-artifact","profile":{"test":true},"executable":"y","target":{"name":"b","kind":["test"]}}
-        {"reason":"m6-execution","executable":"x","succeeded":false,"stdout":"test collision ... FAILED"}
-        {"reason":"m6-execution","executable":"y","succeeded":true,"stdout":"test collision ... ok"}
+        {"reason":"m6-execution","executable":"x","succeeded":false,"results":{"collision":"failed"}}
+        {"reason":"m6-execution","executable":"y","succeeded":true,"results":{"collision":"ok"}}
         "#;
         let runs = super::decode_group(&group, stream, false).expect("complete reports");
         assert!(!runs[0].succeeded);
