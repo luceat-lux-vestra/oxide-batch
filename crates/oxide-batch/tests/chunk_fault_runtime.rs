@@ -4760,7 +4760,7 @@ async fn ambiguous_retry_reservation_fences_job_without_guessing_rollback_accoun
             state.unresolved().await.expect("retained keys"),
             u32::from(committed)
         );
-        assert!(sleeper.recorded().is_empty());
+        assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
         assert!(matches!(
             launcher.launch_chunk(&mut job, &parameters, &stop).await,
             Err(LaunchError::Repository(

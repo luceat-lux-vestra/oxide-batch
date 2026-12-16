@@ -444,6 +444,10 @@ async fn prepare_fixture(url: &str, job_name: &str) -> Result<(), Box<dyn Error>
     .execute(&pool)
     .await?;
     for statement in [
+        "DELETE FROM oxide_batch.ob_flow_decision WHERE job_execution_id IN (\
+         SELECT execution.id FROM oxide_batch.ob_job_execution execution \
+         JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
+         WHERE instance.job_name = $1)",
         "DELETE FROM oxide_batch.ob_recovery_decision WHERE job_execution_id IN (\
          SELECT execution.id FROM oxide_batch.ob_job_execution execution \
          JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
@@ -676,7 +680,7 @@ async fn terminal_rollback_accounting_case(
     flow: bool,
     stop_after_reserve: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let clock = FixedClock(SystemTime::UNIX_EPOCH + Duration::from_secs(6_000));
+    let clock = FixedClock(SystemTime::UNIX_EPOCH + Duration::from_mins(100));
     let repository =
         PostgresJobRepository::connect(plaintext_config(url.to_owned())?, Arc::new(clock)).await?;
     let pool = PgPoolOptions::new().max_connections(2).connect(url).await?;
@@ -689,7 +693,7 @@ async fn terminal_rollback_accounting_case(
         ChunkDeliveryMode::AtomicSameResource,
     )?;
     let (source, stop) = StopSource::new();
-    let mut step = ChunkStep::new(
+    let mut chunk_step = ChunkStep::new(
         StepName::new(STEP)?,
         ChunkSize::new(1)?,
         OneItemReader(VecDeque::from([1])),
@@ -704,7 +708,7 @@ async fn terminal_rollback_accounting_case(
     )
     .with_fault_runtime(runtime);
     if stop_after_reserve {
-        step = step.with_item_listeners(
+        chunk_step = chunk_step.with_item_listeners(
             ItemListenerSet::new().with_retry_listener(Arc::new(StopAfterReservation(source)))?,
         );
     }
@@ -739,7 +743,7 @@ async fn terminal_rollback_accounting_case(
             .compile(&name, DefinitionRevision::new("rollback-accounting-v1")?)?;
         let job = oxide_batch::FlowJob::new(name, plan)?.with_chunk_step(
             node.clone(),
-            step,
+            chunk_step,
             &revisions,
         )?;
         let report = oxide_batch::FlowLauncher::new(&repository, &clock, &ids)
@@ -757,7 +761,7 @@ async fn terminal_rollback_accounting_case(
     } else {
         let mut job = ChunkJob::new(
             name,
-            step,
+            chunk_step,
             DefinitionRevision::new("rollback-accounting-v1")?,
             &revisions,
         )?;
@@ -779,14 +783,14 @@ async fn terminal_rollback_accounting_case(
         report.launch().step_execution().job_execution_id()
     };
     let mut inspect = repository.begin().await?;
-    let step = inspect
+    let execution = inspect
         .flow_step_execution(job_id, &node)
         .await?
         .ok_or("terminal step missing")?;
     inspect.rollback().await?;
-    assert_eq!(step.metadata().counts().rolled_back(), expected);
+    assert_eq!(execution.metadata().counts().rolled_back(), expected);
     assert_eq!(
-        step.metadata().status(),
+        execution.metadata().status(),
         if stop_after_reserve {
             oxide_batch::BatchStatus::Stopped
         } else {
@@ -794,7 +798,7 @@ async fn terminal_rollback_accounting_case(
         }
     );
     let durable = transaction_manager(&repository)
-        .load_committed_state(ChunkTransactionContext::new(job_id, step.id()))
+        .load_committed_state(ChunkTransactionContext::new(job_id, execution.id()))
         .await?;
     assert_eq!(durable.fault_progress().retries().write(), 1);
     assert_eq!(
