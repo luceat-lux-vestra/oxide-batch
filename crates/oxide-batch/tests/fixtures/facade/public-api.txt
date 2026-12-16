@@ -86,6 +86,7 @@ oxide_batch::CustomLeafHandler
 oxide_batch::CustomLeafKind
 oxide_batch::CustomLeafNode
 oxide_batch::CustomLeafRegistration
+oxide_batch::CustomLeafReservationIdentity
 oxide_batch::CustomLeafResult
 oxide_batch::CustomLeafRetirement
 oxide_batch::DEFAULT_DROP_REPORT_WINDOW

@@ -530,26 +530,38 @@ SPI.
 
 ## M8 #752 custom-leaf retirement facade review
 
-`CustomLeafRetirement` adds one always-available fault-state protocol value to
-carry the exact original retry key, execution IDs, terminal version, checkpoint
-key and terminal status. The `fault_state` group increases from 11 to 12; the
-snapshot increases from 634 to 635 names. Existing optional adapter exports are
-unchanged. Keys remain opaque and debug-redacted; no application state, driver
-or runtime handle enters the public signature. The new fault-store operations
-are fail-closed by default and require an explicitly scoped implementation.
-This additive preview API is subject to exact-candidate tests and review; it
-does not certify a durable adapter or promote support.
+`CustomLeafRetirement` and `CustomLeafReservationIdentity` add two
+always-available fault-state protocol values: `CustomLeafRetirement` carries
+the exact original retry key, execution IDs, terminal version, checkpoint key
+and terminal status, and `CustomLeafReservationIdentity` carries the opaque,
+debug-redacted non-reused `NonZeroU64` reservation generation required by
+explicit reconciliation (`complete_custom_leaf`) after capture through
+`custom_leaf_reservation_identity`. The `fault_state` group increases from 11
+to 13; the snapshot increases from 634 to 636 names. Existing optional adapter
+exports are unchanged. Keys and reservation identities remain opaque and
+debug-redacted; no application state, driver or runtime handle enters the
+public signature. The new fault-store operations are fail-closed by default and
+require an explicitly scoped implementation. This preview API is subject to
+exact-candidate tests and review; it does not certify a durable adapter or
+promote support.
 
-The staged remediation additionally introduces
-`FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
-inspection with a fail-closed default. It neither changes reservation state
-nor publishes a new facade export. The non-exhaustive
-`FlowRuntimeError::SplitSiblingUnresolved` variant retains the secondary
-error without claiming durable UNKNOWN for an active nested child.
-`InMemoryJobRepository::inject_second_job_terminal_commit_failure` extends
-the deterministic process-local fault fixture, not a production repository
-capability. The existing facade-name counts are unchanged. Lifecycle
-transition return values are documented to match persisted readback
-precision; no repository port signature or schema changes are introduced
-by that correction. Exact-candidate executable and review evidence remains
-pending.
+The staged remediation additionally introduces:
+
+- `FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
+  inspection with a fail-closed default that neither mutates reservation state
+  nor adds a facade export;
+- `FaultStateStore::reserve_with_rollback_accounting`, which reports whether a
+  confirmed reservation atomically incremented the bound step's durable
+  rollback counter (defaulting to `reserve` with `false`);
+- the non-exhaustive `FaultStateError::ReservationCommitUnknown`,
+  `LaunchError::UnknownStepJobFinalization`, and
+  `FlowRuntimeError::SplitSiblingUnresolved` variants to preserve typed
+  uncertainty without fabricating durable success or leaking payload values;
+- `InMemoryJobRepository::inject_second_job_terminal_commit_failure` to extend
+  the deterministic process-local fault fixture, not a production repository
+  capability.
+
+Lifecycle transition return values are documented to match persisted readback
+precision; no repository port signature or schema changes are introduced by
+that correction. Exact-candidate CI and final review evidence remain required
+before merge.

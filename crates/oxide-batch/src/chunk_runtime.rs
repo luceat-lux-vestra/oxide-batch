@@ -1195,12 +1195,15 @@ impl ChunkExecutionReport {
         self.retry_counts
     }
 
-    /// Returns framework rollback decisions with a durable acknowledgement.
+    /// Returns known framework rollback decisions observed in this attempt.
     ///
-    /// Each known rollback counted by a retry or terminal attempt adds one,
-    /// even when a reservation and terminal disposition refer to the same
-    /// rollback. A database abort caused by process death is not counted. Unlike the skip
-    /// and retry counts this value is scoped to the current attempt.
+    /// Each confirmed physical rollback in a retry or terminal attempt adds
+    /// one, even when a reservation and terminal disposition refer to the same
+    /// rollback. When a retry reservation's commit acknowledgement is unknown,
+    /// the known physical rollback is still counted here while the durable
+    /// step rollback counter remains unreconciled until inspected. A database
+    /// abort caused by process death is not counted. Unlike the skip and retry
+    /// counts this value is scoped to the current attempt.
     #[must_use]
     pub const fn rollback_count(&self) -> u64 {
         self.rollback_count
