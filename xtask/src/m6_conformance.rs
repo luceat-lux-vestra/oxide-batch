@@ -15,7 +15,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value, json};
 
-use crate::suite::{self, TargetCommand};
+use crate::suite;
 
 const REPORT: &str = "m6-conformance-campaign.json";
 const SHARD_REPORT_PREFIX: &str = "m6-conformance-shard-";
@@ -248,31 +248,156 @@ fn merge_shards(count: &str, directory: &Path) -> Result<Campaign, String> {
     })
 }
 
+// Cargo supplies the package working directory, dynamic library search path
+// and all other test environment. Return one record per executable so that
+// identically named tests in different targets never share attribution.
+pub(crate) fn capture_target(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
+    let binary = args.next().ok_or("missing M6 test executable")?;
+    let flags = args.collect::<Vec<_>>();
+    if flags != ["--test-threads", "1"] {
+        return Err(format!("unexpected M6 test arguments: {flags:?}"));
+    }
+    let mut command = Command::new(&binary);
+    command.args(flags).stderr(std::process::Stdio::inherit());
+    let key = env::var("OXIDEBATCH_M6_RUNNER_KEY").map_err(|err| err.to_string())?;
+    if !(key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER")) {
+        return Err("invalid M6 runner environment".to_owned());
+    }
+    command
+        .env_remove(key)
+        .env_remove("OXIDEBATCH_M6_RUNNER_KEY");
+    let output = command
+        .output()
+        .map_err(|err| format!("run {binary}: {err}"))?;
+    let stdout = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+    eprint!("{stdout}");
+    println!(
+        "{}",
+        json!({
+            "reason": "m6-execution", "executable": binary,
+            "succeeded": output.status.success(), "stdout": stdout,
+        })
+    );
+    Ok(output.status.success())
+}
+
+fn grouped_runs(root: &Path, targets: &[(&str, &str)]) -> Result<Vec<suite::TargetRun>, String> {
+    let runner = env::current_exe().map_err(|err| err.to_string())?;
+    let host = suite::command("rustc", &["-vV"])
+        .and_then(|info| {
+            info.lines()
+                .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+        })
+        .ok_or("rustc did not identify the M6 host")?;
+    let key = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        host.to_ascii_uppercase().replace('-', "_")
+    );
+    if env::var_os(&key).is_some() || runner.to_string_lossy().contains(char::is_whitespace) {
+        return Err("M6 requires an unambiguous native Cargo runner".to_owned());
+    }
+    let mut runs = Vec::new();
+    for group in targets.chunk_by(|a, b| a.0 == b.0 && a.1 != "__lib" && b.1 != "__lib") {
+        let package = group[0].0;
+        eprintln!("==> M6 {package}: {} target(s)", group.len());
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(root)
+            .env(&key, format!("{} m6-capture", runner.display()))
+            .env("OXIDEBATCH_M6_RUNNER_KEY", &key)
+            .args([
+                "test",
+                "--locked",
+                "--package",
+                package,
+                "--all-features",
+                "--no-fail-fast",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(std::process::Stdio::inherit());
+        for (_, name) in group {
+            command.args(target_selector(name));
+        }
+        let output = command
+            .args(["--", "--test-threads", "1"])
+            .output()
+            .map_err(|err| format!("M6 Cargo invocation failed: {err}"))?;
+        runs.extend(decode_group(
+            group,
+            &output.stdout,
+            output.status.success(),
+        )?);
+    }
+    Ok(runs)
+}
+
+fn decode_group(
+    group: &[(&str, &str)],
+    stdout: &[u8],
+    success: bool,
+) -> Result<Vec<suite::TargetRun>, String> {
+    let mut artifacts = BTreeMap::new();
+    let mut runs = Vec::new();
+    for event in serde_json::Deserializer::from_slice(stdout).into_iter::<Value>() {
+        let event = event.map_err(|err| format!("invalid Cargo event: {err}"))?;
+        let Some(exe) = event["executable"].as_str() else {
+            continue;
+        };
+        match event["reason"].as_str() {
+            Some("compiler-artifact") if event["profile"]["test"] == true => {
+                let target = &event["target"];
+                let name = match target["kind"][0].as_str() {
+                    Some("lib") => "__lib",
+                    Some("test") => target["name"].as_str().ok_or("unnamed test")?,
+                    _ => return Err(format!("unexpected M6 artifact {exe}")),
+                };
+                if artifacts.insert(exe.to_owned(), name.to_owned()).is_some() {
+                    return Err(format!("duplicate M6 artifact {exe}"));
+                }
+            }
+            Some("m6-execution") => {
+                let name = artifacts
+                    .remove(exe)
+                    .ok_or_else(|| format!("unmatched M6 execution {exe}"))?;
+                if group.get(runs.len()).map(|t| t.1) != Some(name.as_str()) {
+                    return Err(format!("unexpected M6 execution order at {name}"));
+                }
+                let mut run = suite::TargetRun {
+                    succeeded: event["succeeded"].as_bool().ok_or("missing exit status")?,
+                    ..suite::TargetRun::default()
+                };
+                let mut attribution = suite::Attribution::default();
+                for line in event["stdout"]
+                    .as_str()
+                    .ok_or("missing test output")?
+                    .lines()
+                {
+                    if let Some((test, outcome)) = attribution.read(line) {
+                        run.results.insert(test, outcome);
+                    }
+                }
+                runs.push(run);
+            }
+            _ => {}
+        }
+    }
+    if !artifacts.is_empty()
+        || runs.len() != group.len()
+        || success != runs.iter().all(|r| r.succeeded)
+    {
+        return Err("incomplete or contradictory M6 target execution".to_owned());
+    }
+    Ok(runs)
+}
+
 fn run_targets(
     root: &Path,
     targets: &[(&str, &str)],
     violations: &mut Vec<String>,
 ) -> Result<Vec<Value>, String> {
-    let environment = REQUIRED_FIXTURE_VARS
-        .iter()
-        .filter_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
-        .collect::<Vec<_>>();
     let mut target_reports = Vec::new();
-
-    for (package, name) in targets {
-        eprintln!("==> m6 conformance {package}/{name}");
+    for ((package, name), run) in targets.iter().zip(grouped_runs(root, targets)?) {
         let selector = target_selector(name);
-        let run = suite::run_target(
-            root,
-            &TargetCommand {
-                package,
-                selector: &selector,
-                filters: &[],
-                environment: &environment,
-                nocapture: false,
-                release: false,
-            },
-        )?;
         if !run.succeeded {
             violations.push(format!("{package}/{name} exited unsuccessfully"));
         }
@@ -823,6 +948,24 @@ mod tests {
         let expected = target_pairs(TARGETS).into_iter().collect::<BTreeSet<_>>();
         assert_eq!(observed, expected);
         assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), TARGETS.len());
+    }
+
+    #[test]
+    fn grouped_results_require_exact_targets_and_preserve_failure_attribution() {
+        let group = [("sample", "a"), ("sample", "b")];
+        let stream = br#"
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"x","target":{"name":"a","kind":["test"]}}
+        {"reason":"compiler-artifact","profile":{"test":true},"executable":"y","target":{"name":"b","kind":["test"]}}
+        {"reason":"m6-execution","executable":"x","succeeded":false,"stdout":"test collision ... FAILED"}
+        {"reason":"m6-execution","executable":"y","succeeded":true,"stdout":"test collision ... ok"}
+        "#;
+        let runs = super::decode_group(&group, stream, false).expect("complete reports");
+        assert!(!runs[0].succeeded);
+        assert!(runs[1].succeeded);
+        assert_eq!(runs[1].results["collision"], "ok");
+        assert!(super::decode_group(&group, stream, true).is_err());
+        assert!(super::decode_group(&[group[1], group[0]], stream, false).is_err());
+        assert!(super::decode_group(&group, b"", false).is_err());
     }
 
     #[test]
