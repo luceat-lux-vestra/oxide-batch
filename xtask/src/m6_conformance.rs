@@ -281,7 +281,11 @@ pub(crate) fn capture_target(mut args: impl Iterator<Item = String>) -> Result<b
     Ok(output.status.success())
 }
 
-fn grouped_runs(root: &Path, targets: &[(&str, &str)]) -> Result<Vec<suite::TargetRun>, String> {
+fn grouped_runs(
+    root: &Path,
+    targets: &[(&str, &str)],
+    violations: &mut Vec<String>,
+) -> Result<Vec<suite::TargetRun>, String> {
     let runner = env::current_exe().map_err(|err| err.to_string())?;
     let host = suite::command("rustc", &["-vV"])
         .and_then(|info| {
@@ -318,17 +322,34 @@ fn grouped_runs(root: &Path, targets: &[(&str, &str)]) -> Result<Vec<suite::Targ
         for (_, name) in group {
             command.args(target_selector(name));
         }
-        let output = command
+        let result = command
             .args(["--", "--test-threads", "1"])
             .output()
-            .map_err(|err| format!("M6 Cargo invocation failed: {err}"))?;
-        runs.extend(decode_group(
-            group,
-            &output.stdout,
-            output.status.success(),
-        )?);
+            .map_err(|err| format!("M6 Cargo invocation failed: {err}"))
+            .and_then(|output| decode_group(group, &output.stdout, output.status.success()));
+        append_group(&mut runs, group, result, violations);
     }
     Ok(runs)
+}
+
+// Keep the full denominator even if a link failure prevented any execution.
+// A malformed group has no trustworthy per-target evidence.
+fn append_group(
+    runs: &mut Vec<suite::TargetRun>,
+    group: &[(&str, &str)],
+    result: Result<Vec<suite::TargetRun>, String>,
+    violations: &mut Vec<String>,
+) {
+    match result {
+        Ok(complete) => runs.extend(complete),
+        Err(error) => {
+            violations.push(format!(
+                "{} group starting at {}: {error}",
+                group[0].0, group[0].1
+            ));
+            runs.resize_with(runs.len() + group.len(), suite::TargetRun::default);
+        }
+    }
 }
 
 fn decode_group(
@@ -396,7 +417,7 @@ fn run_targets(
     violations: &mut Vec<String>,
 ) -> Result<Vec<Value>, String> {
     let mut target_reports = Vec::new();
-    for ((package, name), run) in targets.iter().zip(grouped_runs(root, targets)?) {
+    for ((package, name), run) in targets.iter().zip(grouped_runs(root, targets, violations)?) {
         let selector = target_selector(name);
         if !run.succeeded {
             violations.push(format!("{package}/{name} exited unsuccessfully"));
@@ -965,7 +986,18 @@ mod tests {
         assert_eq!(runs[1].results["collision"], "ok");
         assert!(super::decode_group(&group, stream, true).is_err());
         assert!(super::decode_group(&[group[1], group[0]], stream, false).is_err());
-        assert!(super::decode_group(&group, b"", false).is_err());
+        let mut failed = Vec::new();
+        let mut violations = Vec::new();
+        super::append_group(
+            &mut failed,
+            &group,
+            super::decode_group(&group, b"", false),
+            &mut violations,
+        );
+        assert_eq!(failed.len(), group.len());
+        assert!(failed.iter().all(|r| !r.succeeded && r.results.is_empty()));
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("incomplete"));
     }
 
     #[test]
