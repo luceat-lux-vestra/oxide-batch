@@ -469,7 +469,7 @@ fn credential_classes() -> Result<Vec<Rendered>, Box<dyn Error>> {
         let rendered = format!("{config:?}");
         assert!(
             !rendered.contains(&password),
-            "the SQL Server configuration class disclosed its password: {rendered}",
+            "the SQL Server configuration class must withhold its password",
         );
         classes.push(("SQL Server configuration", Withheld::Marked, rendered));
     }
