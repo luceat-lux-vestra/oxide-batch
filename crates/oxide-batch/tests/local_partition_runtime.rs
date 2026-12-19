@@ -1264,3 +1264,237 @@ async fn terminal_commit_fixtures_cover_partition_aggregation() -> Result<(), Bo
     }
     Ok(())
 }
+
+struct PartitionCompleteRepeatPolicy;
+
+impl oxide_batch::RepeatPolicy for PartitionCompleteRepeatPolicy {
+    fn decide<'a>(
+        &'a self,
+        _context: oxide_batch::RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<oxide_batch::RepeatPolicyOutcome, oxide_batch::RepeatCallbackError>>
+    {
+        Box::pin(async {
+            let state = ExecutionContext::from_json(
+                br#"{"format":"oxide-batch.execution-context","format_version":1,"schema":"test.repeat","schema_version":1,"payload":{}}"#,
+                StateLimits::default(),
+            )
+            .map_err(|_| oxide_batch::RepeatCallbackError::new())?;
+            Ok(oxide_batch::RepeatPolicyOutcome::complete_with(state))
+        })
+    }
+}
+
+struct PartitionUnwindRepeatInterceptor {
+    alpha_step_id: Arc<std::sync::Mutex<Option<oxide_batch::StepExecutionId>>>,
+    beta_unwound: Arc<Notify>,
+}
+
+impl oxide_batch::RepeatInterceptor for PartitionUnwindRepeatInterceptor {
+    fn before<'a>(
+        &'a self,
+        _context: oxide_batch::RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::RepeatCallbackError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after<'a>(
+        &'a self,
+        context: oxide_batch::RepeatContext<'a>,
+        _outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::RepeatCallbackError>> {
+        let step_id = context.tasklet_context().step_execution_id();
+        let is_alpha = *self
+            .alpha_step_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == Some(step_id);
+        let beta_unwound = Arc::clone(&self.beta_unwound);
+        Box::pin(async move {
+            if is_alpha {
+                Err(oxide_batch::RepeatCallbackError::new())
+            } else {
+                beta_unwound.notify_one();
+                panic!("beta partition repeat unwind panic fixture");
+            }
+        })
+    }
+}
+
+struct OrderedUnknownPartitionWorker {
+    calls: Arc<AtomicUsize>,
+    is_alpha: bool,
+    alpha_step_id: Arc<std::sync::Mutex<Option<oxide_batch::StepExecutionId>>>,
+    beta_unwound: Arc<Notify>,
+}
+
+impl Tasklet for OrderedUnknownPartitionWorker {
+    fn execute<'a>(
+        &'a self,
+        context: TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        let step_id = context.step_execution_id();
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.is_alpha {
+                // Wait until "beta" has finished unwinding so "beta" finishes
+                // before "alpha" and canonical partition-key sorting is proven.
+                if tokio::time::timeout(Duration::from_secs(5), self.beta_unwound.notified())
+                    .await
+                    .is_err()
+                {
+                    return Err(TaskletError::new());
+                }
+                *self
+                    .alpha_step_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step_id);
+            }
+            Ok(TaskletOutcome::CommitOutcomeUnknown)
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partition_unresolved_outcome_preserves_unknown_worker_repeat_diagnostic_in_canonical_order()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        PartitionedStepNode, RepeatCallbackFailureKind, RepeatDefinition, RepeatFailureCause,
+        RepeatId, RepeatInterceptorDefinition, RepeatInterceptorId, RepeatInterceptorKind,
+        RepeatInterceptorRegistration, RepeatPolicyConfiguration, RepeatPolicyDefinition,
+        RepeatPolicyKind, RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema,
+        StateSchemaId, StateSchemaVersion,
+    };
+
+    let name = JobName::new("partition-unknown-worker-repeat-diagnostic")?;
+    let partitioned = NodeId::new("partitioned")?;
+    let worker_node = NodeId::new("worker")?;
+    let alpha_step_id = Arc::new(std::sync::Mutex::new(None));
+    let beta_unwound = Arc::new(Notify::new());
+    let repeat_def = RepeatDefinition::new(
+        RepeatId::new("partition-repeat")?,
+        RepeatPolicyDefinition::new(
+            RepeatPolicyKind::new("test-complete")?,
+            ComponentRevision::new("repeat-policy-v1")?,
+            RepeatPolicyConfiguration::new("complete")?,
+        ),
+        vec![RepeatInterceptorDefinition::new(
+            RepeatInterceptorId::new("entry")?,
+            RepeatInterceptorKind::new("test-unwind")?,
+            ComponentRevision::new("repeat-interceptor-v1")?,
+        )],
+        RepeatStateSchema::new(
+            StateSchemaId::new("test.repeat")?,
+            StateSchemaVersion::new(1)?,
+        ),
+    )?;
+    let repeat_reg = RepeatRuntimeRegistration::new(
+        RepeatId::new("partition-repeat")?,
+        RepeatPolicyRegistration::new(
+            RepeatPolicyKind::new("test-complete")?,
+            ComponentRevision::new("repeat-policy-v1")?,
+            RepeatPolicyConfiguration::new("complete")?,
+            Arc::new(PartitionCompleteRepeatPolicy),
+        ),
+        vec![RepeatInterceptorRegistration::new(
+            RepeatInterceptorId::new("entry")?,
+            RepeatInterceptorKind::new("test-unwind")?,
+            ComponentRevision::new("repeat-interceptor-v1")?,
+            Arc::new(PartitionUnwindRepeatInterceptor {
+                alpha_step_id: Arc::clone(&alpha_step_id),
+                beta_unwound: Arc::clone(&beta_unwound),
+            }),
+        )],
+    );
+    let compiled_worker = StepNode::new(
+        worker_node.clone(),
+        StepName::new("worker")?,
+        StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
+    )
+    .with_repeat_definition(repeat_def);
+    let compiled = FlowGraph::new(partitioned.clone())
+        .with_node(FlowNode::partitioned_step(
+            PartitionedStepNode::new(
+                partitioned.clone(),
+                StepName::new("partitioned")?,
+                compiled_worker,
+                ComponentRevision::new("partitioner-v1")?,
+                ComponentRevision::new("canonical-v1")?,
+                PartitionCount::new(2)?,
+                PartitionBudget::new(2, 3)?,
+            )
+            .with_failure_policy(oxide_batch::LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_sequence(
+            partitioned.clone(),
+            FlowTarget::Terminal(TerminalKind::Complete),
+        )?
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_step_name = StepName::new("worker")?;
+    let factory_step_name = worker_step_name.clone();
+    let factory_calls = Arc::clone(&calls);
+    let factory_alpha_step_id = Arc::clone(&alpha_step_id);
+    let factory_beta_unwound = Arc::clone(&beta_unwound);
+    let worker_factory = PartitionTaskletFactory::new(worker_step_name, move |input| {
+        let is_alpha = input.key().as_str() == "alpha";
+        TaskletStep::new(
+            factory_step_name.clone(),
+            Arc::new(OrderedUnknownPartitionWorker {
+                calls: Arc::clone(&factory_calls),
+                is_alpha,
+                alpha_step_id: Arc::clone(&factory_alpha_step_id),
+                beta_unwound: Arc::clone(&factory_beta_unwound),
+            }),
+        )
+    });
+    let job = FlowJob::new(name.clone(), compiled)?
+        .with_partitioned_tasklet(
+            partitioned.clone(),
+            partition_plan_factory(&["alpha", "beta"])?,
+            worker_factory,
+        )?
+        .with_repeat_registration(worker_node.clone(), repeat_reg)?;
+
+    let (clock, ids, repository) = infrastructure();
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+    let result = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
+        .launch(&job, &parameters, &stop)
+        .await;
+    let Err(FlowRuntimeError::UnresolvedPartitionOutcome {
+        step_execution_id,
+        diagnostic,
+    }) = result
+    else {
+        return Err(format!("expected UnresolvedPartitionOutcome, got {result:?}").into());
+    };
+    assert!(
+        matches!(
+            diagnostic.as_deref(),
+            Some(FlowFailure::Repeat { node, failure })
+                if node == &worker_node
+                    && matches!(
+                        failure.primary(),
+                        RepeatFailureCause::Callback(callback)
+                            if callback.kind() == RepeatCallbackFailureKind::Error
+                    )
+        ),
+        "expected canonical alpha partition repeat error diagnostic, got {diagnostic:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let mut unit = repository.begin().await?;
+    let parent = unit
+        .get_step_execution(step_execution_id)
+        .await?
+        .ok_or("parent missing")?;
+    assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
+    let job_exec = unit
+        .get_job_execution(parent.job_execution_id())
+        .await?
+        .ok_or("job execution missing")?;
+    assert_eq!(job_exec.metadata().status(), BatchStatus::Unknown);
+    unit.rollback().await?;
+    Ok(())
+}

@@ -619,6 +619,7 @@ async fn custom_leaf_reported_unknown_terminal_rejection_and_lost_ack() -> Resul
         let step_id = if reject {
             let Err(FlowRuntimeError::UnknownStepPersistence {
                 step_execution_id,
+                diagnostic: None,
                 cause,
             }) = result
             else {
@@ -2238,6 +2239,17 @@ impl oxide_batch::FaultStateStore for RetirementFailureStore {
         })
     }
 
+    fn custom_leaf_reservation_identity(
+        &self,
+        scope: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<
+        '_,
+        Result<Option<oxide_batch::CustomLeafReservationIdentity>, oxide_batch::FaultStateError>,
+    > {
+        self.inner.custom_leaf_reservation_identity(scope, key)
+    }
+
     fn complete_custom_leaf(
         &self,
         _scope: oxide_batch::RetryKey,
@@ -3525,6 +3537,17 @@ impl oxide_batch::FaultStateStore for ArmBeginFailureOnRetirement {
         self.inner.has_custom_leaf_reservations(scope)
     }
 
+    fn custom_leaf_reservation_identity(
+        &self,
+        scope: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<
+        '_,
+        Result<Option<oxide_batch::CustomLeafReservationIdentity>, oxide_batch::FaultStateError>,
+    > {
+        self.inner.custom_leaf_reservation_identity(scope, key)
+    }
+
     fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         self.inner.clear_resolved()
     }
@@ -3842,5 +3865,333 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
         }
         unit.rollback().await?;
     }
+    Ok(())
+}
+
+struct UnknownWithInvalidStateHandler;
+
+impl CustomLeafHandler for UnknownWithInvalidStateHandler {
+    fn execute<'a>(
+        &'a self,
+        _context: CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async move {
+            let wrong_schema =
+                context("example.wrong_schema", 1, 9).map_err(|_| TaskletError::new())?;
+            Ok(
+                CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown)
+                    .with_state(wrong_schema),
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_leaf_unknown_invalid_state_preserves_diagnostic_on_terminal_failure()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FlowFailure, FlowRuntimeError, RepositoryError};
+
+    let (name, id, plan) = node("custom-leaf-unknown-invalid-state-persist", None, None)?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        Arc::new(UnknownWithInvalidStateHandler),
+    );
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let (clock, ids, repository) = infrastructure();
+    repository.inject_next_step_terminal_commit_failure();
+    let (_, stop) = StopSource::new();
+    let result = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
+        .launch(&job, &JobParameters::new(), &stop)
+        .await;
+    let Err(FlowRuntimeError::UnknownStepPersistence {
+        diagnostic, cause, ..
+    }) = result
+    else {
+        return Err(format!("expected UnknownStepPersistence, got {result:?}").into());
+    };
+    assert_eq!(
+        diagnostic.as_deref(),
+        Some(&FlowFailure::CustomLeafState { node: id })
+    );
+    assert_eq!(
+        *cause,
+        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+    );
+    Ok(())
+}
+
+struct UnknownChildTasklet(InMemoryJobRepository);
+
+impl oxide_batch::Tasklet for UnknownChildTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        self.0.inject_next_job_terminal_commit_failure();
+        Box::pin(async { Ok(TaskletOutcome::CommitOutcomeUnknown) })
+    }
+}
+
+struct CompleteTasklet;
+
+impl oxide_batch::Tasklet for CompleteTasklet {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::TaskletContext<'a>,
+    ) -> BoxFuture<'a, Result<TaskletOutcome, TaskletError>> {
+        Box::pin(async { Ok(TaskletOutcome::Completed) })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_retirement_failure_preserved_when_nested_sibling_confirms_unknown()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        ExitPattern, FaultStateError, FlowGraph, FlowNode, FlowRuntimeError, FlowTarget,
+        FlowTransition, JobInstanceKey, JoinNode, LocalFailurePolicy, NestedJobNode, NodeId,
+        SplitBranch, SplitBudget, SplitNode, StepComponents, StepNode, TaskletJob, TaskletStep,
+        TerminalKind,
+    };
+
+    let (clock, ids, repository) = infrastructure();
+    let child_job = Arc::new(TaskletJob::new(
+        JobName::new("nested-unknown-child")?,
+        TaskletStep::new(
+            StepName::new("child-step")?,
+            Arc::new(UnknownChildTasklet(repository.clone())),
+        ),
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("child-v1")?,
+    )?);
+
+    let policy = retry_policy()?;
+    let name = JobName::new("split-retirement-confirmed-unknown-sibling")?;
+    let prepare = NodeId::new("prepare")?;
+    let split = NodeId::new("split")?;
+    let join = NodeId::new("join")?;
+    let leaf = NodeId::new("leaf")?;
+    let nested = NodeId::new("nested-sibling")?;
+
+    let leaf_branch = FlowGraph::new(leaf.clone())
+        .with_node(FlowNode::custom_leaf(
+            CustomLeafNode::new(
+                leaf.clone(),
+                StepName::new("leaf")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+            )
+            .with_fault_policy(policy.clone()),
+        ))
+        .with_sequence(leaf.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let sibling_branch = FlowGraph::new(nested.clone())
+        .with_node(FlowNode::nested_job(NestedJobNode::new(
+            nested.clone(),
+            child_job.definition_identity().clone(),
+            ComponentRevision::new("mapping-v1")?,
+            Vec::new(),
+        )?))
+        .with_sequence(nested.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            prepare.clone(),
+            StepName::new("prepare")?,
+            StepComponents::Tasklet(ComponentRevision::new("prepare-v1")?),
+        )))
+        .with_node(FlowNode::split(
+            SplitNode::new(
+                split.clone(),
+                vec![
+                    SplitBranch::flow(leaf_branch),
+                    SplitBranch::flow(sibling_branch),
+                ],
+                join.clone(),
+                SplitBudget::new(1, 2)?,
+            )
+            .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_sequence(prepare.clone(), FlowTarget::Node(split))?
+        .with_transition(FlowTransition::new(
+            join.clone(),
+            ExitPattern::new("*")?,
+            FlowTarget::Terminal(TerminalKind::Complete),
+        ))
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+
+    let store = Arc::new(RetirementFailureStore::new(
+        InMemoryFaultState::new_custom_leaf(policy.retry_state_limit(), RetryStateLimit::new(1)?),
+        true,
+        false,
+    ));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store,
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+
+    let job = FlowJob::new(name.clone(), plan)?
+        .with_tasklet_step(
+            prepare,
+            TaskletStep::new(StepName::new("prepare")?, Arc::new(CompleteTasklet)),
+        )?
+        .with_custom_leaf_registration(
+            leaf.clone(),
+            CustomLeafRegistration::new(
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+                Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0))),
+            )
+            .with_fault_runtime(runtime),
+        )?
+        .with_nested_tasklet_job(nested, child_job)?;
+
+    let decisions = RecordCommittedDecisions(Mutex::new(Vec::new()));
+    let parameters = JobParameters::new();
+    let (_, stop) = StopSource::new();
+    let error = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
+        .with_event_sink(&decisions)
+        .launch(&job, &parameters, &stop)
+        .await
+        .expect_err("split with retirement failure + confirmed UNKNOWN sibling must fail");
+
+    assert!(
+        matches!(
+            error,
+            FlowRuntimeError::SplitSiblingRetirementFailure {
+                node: ref failed_node,
+                error: FaultStateError::Unavailable,
+                ref sibling,
+            } if failed_node == &leaf
+                && matches!(
+                    sibling.as_ref(),
+                    FlowRuntimeError::NestedLaunchUncertainty { cause }
+                        if matches!(cause.as_ref(), oxide_batch::LaunchError::UnknownJobFinalization { .. })
+                )
+        ),
+        "expected retirement failure wrapping confirmed UNKNOWN nested sibling error, got {error:?}"
+    );
+    assert!(
+        decisions
+            .0
+            .lock()
+            .expect("decisions lock poisoned")
+            .iter()
+            .all(|source| source != &join),
+        "split join transition must not be selected"
+    );
+
+    let mut unit = repository.begin().await?;
+    let instance = unit
+        .find_job_instance(&JobInstanceKey::new(name, &parameters))
+        .await?
+        .ok_or("instance missing")?;
+    let job_exec = unit
+        .latest_job_execution(instance.id())
+        .await?
+        .ok_or("job execution missing")?;
+    assert_eq!(job_exec.metadata().status(), BatchStatus::Unknown);
+    unit.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_definition_lifecycle_recovery_requires_reconciliation_for_prior_checkpoint_reservation()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FailureCategory, FailureId, FaultStateError, FlowFailure, RecoveryRequest};
+
+    let policy = retry_policy()?;
+    let (name, id, plan) = node(
+        "custom-leaf-same-def-recovery-gate",
+        None,
+        Some(policy.clone()),
+    )?;
+    let fingerprint = *plan.fingerprint();
+    let handler = Arc::new(RetryThenUncertainLeaf(AtomicUsize::new(0)));
+    let store = Arc::new(InMemoryFaultState::new_custom_leaf(
+        policy.retry_state_limit(),
+        RetryStateLimit::new(2)?,
+    ));
+    let runtime = FaultRuntime::new(
+        policy,
+        Arc::new(ImmediateSleeper),
+        store.clone(),
+        ChunkDeliveryMode::AtLeastOnce,
+    )?;
+    let registration = CustomLeafRegistration::new(
+        CustomLeafKind::new("example.handler")?,
+        ComponentRevision::new("handler-v1")?,
+        StateSchemaId::new("example.state")?,
+        StateSchemaVersion::new(1)?,
+        handler.clone(),
+    )
+    .with_fault_runtime(runtime);
+    let job = FlowJob::new(name, plan)?.with_custom_leaf_registration(id.clone(), registration)?;
+    let (clock, ids, repository) = infrastructure();
+    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+
+    // First launch reserves a retry at initial checkpoint C0, then returns UNKNOWN
+    // while committing advanced checkpoint C1 (value = 7).
+    let first = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(first.outcome(), &FlowExecutionOutcome::Unknown);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    assert_eq!(store.unresolved().await?, 1);
+
+    // Operator performs lifecycle recovery (UNKNOWN -> FAILED) without reconciling
+    // the retained C0 reservation in the fault store.
+    {
+        let mut unit = repository.begin().await?;
+        let request = RecoveryRequest::mark_failed(
+            first.job_execution().version(),
+            "operator lifecycle recovery without reservation reconciliation",
+            "test-operator",
+            [7; 32],
+            FailureCategory::PermanentInfrastructure,
+            FailureId::new(9001)?,
+        )?;
+        unit.recover_job_execution(first.job_execution().id(), &request)
+            .await?;
+        unit.commit().await?;
+    }
+
+    // Same-definition relaunch at advanced checkpoint C1 must fail closed at
+    // admission rather than invoking the handler at RetryOrdinal::INITIAL.
+    let blocked = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(
+        blocked.outcome(),
+        &FlowExecutionOutcome::Failed(FlowFailure::CustomLeafRetryAdmission {
+            node: id.clone(),
+            error: FaultStateError::Unavailable,
+        })
+    );
+    assert_eq!(
+        handler.0.load(Ordering::SeqCst),
+        2,
+        "handler must not run before prior checkpoint reservation is explicitly reconciled"
+    );
+
+    // Explicit reconciliation of the retained C0 reservation unblocks relaunch.
+    let (owner, key_c0, _) = initial_retry_identity(&fingerprint, first.instance().id(), &id);
+    let identity = store
+        .custom_leaf_reservation_identity(owner, key_c0)
+        .await?
+        .ok_or("retained C0 reservation missing")?;
+    store.complete_custom_leaf(owner, key_c0, identity).await?;
+    assert_eq!(store.unresolved().await?, 0);
+
+    // Succeed on the recovered attempt (skipping RetryThenUncertainLeaf's call 2 error).
+    handler.0.store(3, Ordering::SeqCst);
+    let recovered = launcher.launch(&job, &parameters, &stop).await?;
+    assert_eq!(recovered.outcome(), &FlowExecutionOutcome::Completed);
+    assert_eq!(handler.0.load(Ordering::SeqCst), 4);
     Ok(())
 }

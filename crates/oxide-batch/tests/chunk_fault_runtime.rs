@@ -2891,7 +2891,9 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
         (false, true, false, UnknownPersistenceFault::None),
         (true, true, false, UnknownPersistenceFault::None),
         (false, true, true, UnknownPersistenceFault::StepReject),
+        (true, true, true, UnknownPersistenceFault::StepReject),
         (false, true, true, UnknownPersistenceFault::StepAndJobReject),
+        (true, true, true, UnknownPersistenceFault::StepAndJobReject),
         (false, true, true, UnknownPersistenceFault::StepAck),
         (true, true, true, UnknownPersistenceFault::JobReject),
         (true, true, true, UnknownPersistenceFault::JobAck),
@@ -3002,9 +3004,18 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                     UnknownPersistenceFault::StepReject,
                     Err(FlowRuntimeError::UnknownStepPersistence {
                         step_execution_id,
+                        diagnostic,
                         cause,
                     }),
                 ) => {
+                    if repeat {
+                        assert!(matches!(
+                            diagnostic.as_deref(),
+                            Some(oxide_batch::FlowFailure::Repeat { .. })
+                        ));
+                    } else {
+                        assert!(diagnostic.is_none());
+                    }
                     assert_eq!(
                         *cause,
                         FlowRuntimeError::Repository(RepositoryError::Unavailable)
@@ -3033,11 +3044,20 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                     );
                     let FlowRuntimeError::UnknownStepPersistence {
                         step_execution_id,
+                        diagnostic,
                         cause,
                     } = *prior
                     else {
                         panic!("original UNKNOWN step error missing");
                     };
+                    if repeat {
+                        assert!(matches!(
+                            diagnostic.as_deref(),
+                            Some(oxide_batch::FlowFailure::Repeat { .. })
+                        ));
+                    } else {
+                        assert!(diagnostic.is_none());
+                    }
                     assert_eq!(
                         *cause,
                         FlowRuntimeError::Repository(RepositoryError::Unavailable)
@@ -3082,9 +3102,11 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                     UnknownPersistenceFault::StepAckMismatch,
                     Err(FlowRuntimeError::UnknownStepPersistence {
                         step_execution_id,
+                        diagnostic,
                         cause,
                     }),
                 ) => {
+                    assert!(diagnostic.is_none());
                     assert_eq!(
                         *cause,
                         FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown)
@@ -3101,9 +3123,11 @@ async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
                     UnknownPersistenceFault::StepAckInspectionFailure,
                     Err(FlowRuntimeError::UnknownStepPersistence {
                         step_execution_id,
+                        diagnostic,
                         cause,
                     }),
                 ) => {
+                    assert!(diagnostic.is_none());
                     assert!(
                         matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
                         if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable))
@@ -5037,11 +5061,15 @@ async fn dropped_future_during_retry_cleanup_still_publishes_confirmed_rollback(
         let future = launcher.launch_chunk(&mut job, &parameters, &stop);
         tokio::pin!(future);
 
-        tokio::select! {
-            biased;
-            () = entered.notified() => {}
-            _ = &mut future => panic!("retry cleanup should remain suspended"),
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                () = entered.notified() => {}
+                _ = &mut future => panic!("retry cleanup should remain suspended"),
+            }
+        })
+        .await
+        .expect("retry cleanup should be reached within bounded wait");
     }
 
     let rollback_events = events
@@ -5055,4 +5083,271 @@ async fn dropped_future_during_retry_cleanup_still_publishes_confirmed_rollback(
         rollback_events, 2,
         "confirmed physical rollback must be emitted before awaiting retry cleanup"
     );
+}
+
+struct StopOnAfterRetryListener {
+    source: StopSource,
+    trace: Trace,
+    outcomes: Arc<Mutex<Vec<RetryOutcome>>>,
+}
+
+impl oxide_batch::RetryListener for StopOnAfterRetryListener {
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("after_retry");
+        self.outcomes
+            .lock()
+            .expect("retry outcomes lock poisoned")
+            .push(outcome);
+        self.source.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_commit_retry_cleanup_stop_honors_rollback_chunk_and_preserves_finish_chunk() {
+    use oxide_batch::InFlightPolicy;
+
+    for (in_flight_policy, replay_rollback_error) in [
+        (InFlightPolicy::RollbackChunk, None),
+        (
+            InFlightPolicy::RollbackChunk,
+            Some(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        (InFlightPolicy::FinishChunk, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = replay_rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let (stop_source, stop) = StopSource::new();
+        let listeners = ItemListenerSet::new()
+            .with_retry_listener(Arc::new(StopOnAfterRetryListener {
+                source: stop_source,
+                trace: trace.clone(),
+                outcomes: Arc::clone(&outcomes),
+            }))
+            .expect("static retry listener");
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FilterAfterFirstCall {
+                calls: AtomicUsize::new(0),
+                trace: trace.clone(),
+            },
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let revisions = ChunkComponentRevisions::new(
+            ComponentRevision::new("reader-v1").expect("static reader revision is valid"),
+            ComponentRevision::new("processor-v1").expect("static processor revision is valid"),
+            ComponentRevision::new("writer-v1").expect("static writer revision is valid"),
+            ComponentRevision::new("checkpoint-v1").expect("static checkpoint revision is valid"),
+            ChunkRestartContract::new(
+                StateSchemaId::new("test.chunk.checkpoint").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                StateSchemaId::new("test.chunk.context").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .with_in_flight_policy(in_flight_policy),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("pre_commit_retry_stop_policy").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &revisions,
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("chunk launch completes cleanly");
+        let chunk_report = report.chunk().expect("chunk step ran");
+
+        assert_eq!(
+            *outcomes.lock().expect("retry outcomes lock poisoned"),
+            vec![RetryOutcome::Cancelled]
+        );
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        match (in_flight_policy, replay_rollback_error) {
+            (InFlightPolicy::RollbackChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(trace.count("rollback"), 2);
+            }
+            (InFlightPolicy::RollbackChunk, Some(_)) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+            }
+            (InFlightPolicy::FinishChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 1);
+                assert_eq!(trace.count("commit"), 1);
+                assert_eq!(trace.count("rollback"), 1);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+struct FailSecondProcessWithTimeout(AtomicUsize);
+
+impl ItemProcessor<i32, i32> for FailSecondProcessWithTimeout {
+    fn process<'a>(
+        &'a self,
+        item: &'a i32,
+        _context: ProcessContext<'a>,
+    ) -> impl Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send + 'a {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(if call == 1 {
+            Err(ProcessorError::with_category(FailureCategory::Timeout))
+        } else {
+            Ok(ProcessOutcome::Item(*item))
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn schedule_retry_publishes_replay_rollback_before_closing_previous_retry() {
+    for suspend in [true, false] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let fault_policy = policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let listeners = if suspend {
+            ItemListenerSet::new()
+                .with_retry_listener(Arc::new(SuspendAfterRetry {
+                    entered: Arc::clone(&entered),
+                }))
+                .expect("static retry listener")
+        } else {
+            ItemListenerSet::new()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = RecordingLifecycleEvents(Arc::clone(&events));
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FailSecondProcessWithTimeout(AtomicUsize::new(0)),
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("schedule_retry_rollback_before_cleanup").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids).with_event_sink(&sink);
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+
+        if suspend {
+            let future = launcher.launch_chunk(&mut job, &parameters, &stop);
+            tokio::pin!(future);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    () = entered.notified() => {}
+                    _ = &mut future => panic!("previous retry cleanup should remain suspended"),
+                }
+            })
+            .await
+            .expect("previous retry cleanup should be reached within bounded wait");
+        } else {
+            let report = launcher
+                .launch_chunk(&mut job, &parameters, &stop)
+                .await
+                .expect("replay completes after second retry");
+            let chunk_report = report.chunk().expect("chunk step ran");
+            assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Completed);
+            assert_eq!(chunk_report.committed_chunks().get(), 1);
+            assert_eq!(chunk_report.rolled_back_chunks().get(), 2);
+        }
+
+        let rollback_events = events
+            .lock()
+            .expect("lifecycle events lock poisoned")
+            .iter()
+            .filter(|kind| **kind == LifecycleEventKind::ChunkRolledBack)
+            .count();
+        let expected_rollbacks = if suspend { 2 } else { 3 };
+        assert_eq!(trace.count("rollback"), expected_rollbacks);
+        assert_eq!(
+            rollback_events, expected_rollbacks,
+            "confirmed rollback must be emitted before previous retry cleanup and never duplicated"
+        );
+    }
 }

@@ -969,13 +969,13 @@ async fn parent_stop_is_owned_joined_and_propagated_to_child() -> Result<(), Box
     Ok(())
 }
 
-struct FailNthBeginRepository {
+struct FailAfterChildUnknownRepository {
     inner: InMemoryJobRepository,
-    begins: AtomicUsize,
-    fail_on_begin: usize,
+    parent_key: JobInstanceKey,
+    nested_node: NodeId,
 }
 
-impl JobRepository for FailNthBeginRepository {
+impl JobRepository for FailAfterChildUnknownRepository {
     fn connection_capacity(&self) -> u32 {
         self.inner.connection_capacity()
     }
@@ -988,11 +988,33 @@ impl JobRepository for FailNthBeginRepository {
         &'a self,
     ) -> BoxFuture<'a, Result<Box<dyn oxide_batch::RepositoryUnitOfWork + 'a>, RepositoryError>>
     {
-        let current = self.begins.fetch_add(1, Ordering::SeqCst) + 1;
-        if current == self.fail_on_begin {
-            return Box::pin(async { Err(RepositoryError::Unavailable) });
-        }
-        self.inner.begin()
+        Box::pin(async move {
+            // Probe the durable store without mutating state: once the nested
+            // child has committed `BatchStatus::Unknown`, fail the very next
+            // `begin()`. Any post-launch child reload would fail here with a
+            // plain `Repository(Unavailable)` instead of reaching parent
+            // `UnknownJobFinalization { confirmed_unknown: true, .. }`.
+            let mut probe = self.inner.begin().await?;
+            let child_unknown = if let Some(instance) =
+                probe.find_job_instance(&self.parent_key).await?
+                && let Some(parent_exec) = probe.latest_job_execution(instance.id()).await?
+                && let Some(link) = probe
+                    .nested_job_link(parent_exec.id(), &self.nested_node)
+                    .await?
+                && let Some(child_exec) = probe
+                    .get_job_execution(link.child_job_execution_id())
+                    .await?
+            {
+                child_exec.metadata().status() == BatchStatus::Unknown
+            } else {
+                false
+            };
+            probe.rollback().await?;
+            if child_unknown {
+                return Err(RepositoryError::Unavailable);
+            }
+            self.inner.begin().await
+        })
     }
 }
 
@@ -1001,55 +1023,28 @@ async fn nested_child_confirmed_unknown_uses_launch_report_without_reload()
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::FlowRuntimeError;
 
-    // Baseline pass counts how many `begin()` calls occur when the child
-    // commits UNKNOWN: the final `begin()` is the parent's UNKNOWN job write.
-    let baseline_begins = {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
-        let (parent, _) = single_nested_parent("unknown-parent", child)?;
-        let (clock, ids, inner) = infrastructure();
-        let wrapped = FailNthBeginRepository {
-            inner,
-            begins: AtomicUsize::new(0),
-            fail_on_begin: usize::MAX,
-        };
-        let (_, stop) = StopSource::new();
-        let report = FlowLauncher::new(&wrapped, clock.as_ref(), ids.as_ref())
-            .launch(
-                &parent,
-                &parent_parameters("baseline", Some("payload"))?,
-                &stop,
-            )
-            .await?;
-        assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
-        assert_eq!(
-            report.job_execution().metadata().status(),
-            BatchStatus::Unknown
-        );
-        wrapped.begins.load(Ordering::SeqCst)
-    };
-
-    // Failing the final `begin()` proves no post-launch child reload occurs:
-    // the failure hits parent UNKNOWN finalization (`UnknownJobFinalization`
-    // with `confirmed_unknown: true`), never a plain reload `Unavailable`.
+    // Anchoring the injected `begin()` failure directly to the child's durable
+    // UNKNOWN commit ensures that any restored post-launch child reload fails
+    // with a plain `Repository(Unavailable)` instead of reaching parent
+    // `UnknownJobFinalization { confirmed_unknown: true, .. }`.
     let calls = Arc::new(AtomicUsize::new(0));
     let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
     let (parent, nested) = single_nested_parent("unknown-parent", child)?;
+    let parameters = parent_parameters("reload-skipped", Some("payload"))?;
+    let parent_key = JobInstanceKey::new(JobName::new("unknown-parent")?, &parameters);
     let (clock, ids, inner) = infrastructure();
-    let wrapped = FailNthBeginRepository {
+    let wrapped = FailAfterChildUnknownRepository {
         inner: inner.clone(),
-        begins: AtomicUsize::new(0),
-        fail_on_begin: baseline_begins,
+        parent_key: parent_key.clone(),
+        nested_node: nested.clone(),
     };
     let (_, stop) = StopSource::new();
     let error = FlowLauncher::new(&wrapped, clock.as_ref(), ids.as_ref())
-        .launch(
-            &parent,
-            &parent_parameters("reload-skipped", Some("payload"))?,
-            &stop,
-        )
+        .launch(&parent, &parameters, &stop)
         .await
-        .expect_err("parent finalization begin was injected to fail");
+        .expect_err(
+            "parent finalization begin was injected to fail immediately after child UNKNOWN commit",
+        );
     assert!(
         matches!(
             error,
@@ -1064,13 +1059,9 @@ async fn nested_child_confirmed_unknown_uses_launch_report_without_reload()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let key = JobInstanceKey::new(
-        JobName::new("unknown-parent")?,
-        &parent_parameters("reload-skipped", Some("payload"))?,
-    );
     let mut unit = inner.begin().await?;
     let instance = unit
-        .find_job_instance(&key)
+        .find_job_instance(&parent_key)
         .await?
         .ok_or("parent instance missing")?;
     let parent_exec = unit

@@ -532,18 +532,21 @@ SPI.
 
 `CustomLeafRetirement` and `CustomLeafReservationIdentity` add two
 always-available fault-state protocol values: `CustomLeafRetirement` carries
-the exact original retry key, execution IDs, terminal version, checkpoint key
-and terminal status, and `CustomLeafReservationIdentity` carries the opaque,
-debug-redacted non-reused `NonZeroU64` reservation generation required by
-explicit reconciliation (`complete_custom_leaf`) after capture through
+the exact original retry key, reservation identity, execution IDs, terminal
+version, checkpoint key and terminal status, and `CustomLeafReservationIdentity`
+carries the opaque, debug-redacted non-reused `NonZeroU64` reservation
+generation required by both retirement preparation/removal and explicit
+reconciliation (`complete_custom_leaf`) after capture through
 `custom_leaf_reservation_identity`. The `fault_state` group increases from 11
 to 13; the snapshot increases from 634 to 636 names. Existing optional adapter
 exports are unchanged. Keys and reservation identities remain opaque and
 debug-redacted; no application state, driver or runtime handle enters the
-public signature. The new fault-store operations are fail-closed by default and
-require an explicitly scoped implementation. This preview API is subject to
-exact-candidate tests and review; it does not certify a durable adapter or
-promote support.
+public signature. The new scoped custom-leaf fault-store operations are
+fail-closed by default and require an explicitly scoped implementation (while
+`reserve_with_rollback_accounting` defaults to delegating to `reserve` and
+returning `false` for durable rollback accounting, as noted below). This
+preview API is subject to exact-candidate tests and review; it does not certify
+a durable adapter or promote support.
 
 The staged remediation additionally introduces:
 

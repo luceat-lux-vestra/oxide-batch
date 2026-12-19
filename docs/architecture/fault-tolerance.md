@@ -110,24 +110,36 @@ Scoped custom-leaf state must belong to one repository identity namespace.
 The built-in implementation does not provide cross-process durability.
 A stop or failure without a new committed checkpoint does not retire its
 reservation. UNKNOWN retains its reservation even when a valid new state
-is committed. Automatic retirement targets the original owner and key with sealed terminal
+is committed. Lifecycle recovery of an UNKNOWN job or step execution does not
+reconcile retained custom-leaf retry reservations: on a later same-definition
+launch, if the step's committed checkpoint advanced while an earlier checkpoint
+key remains charged for the same owner, admission fails closed rather than
+invoking the handler at `RetryOrdinal::INITIAL` until that earlier reservation
+is explicitly reconciled. Automatic retirement targets the original owner, key,
+and exact reservation identity captured before preparation with sealed terminal
 evidence. Explicit reconciliation must first capture the exact reservation
 identity through `custom_leaf_reservation_identity`, independently establish
 its disposition, then pass that identity to `complete_custom_leaf` on the same
 authoritative store. Completion is idempotent when the key is absent, but a
 replacement or ordinal advancement invalidates the old identity and remains
-charged. Adapters must not reuse identities within their reconciliation
-lifetime; durable adapters must retain that guarantee across restart.
-Process-local identities must not be persisted across store lifetimes.
+charged (including rejecting delayed replays of obsolete retirement
+preparations or removals). Adapters must not reuse identities within their
+reconciliation lifetime; durable adapters must retain that guarantee across
+restart. Process-local identities must not be persisted across store lifetimes.
 
 For a known outcome that advances the context, the scoped store retains a
-bounded retirement intent on the original reservation before committing the
-context. The runtime seals it with the exact job/step execution, expected
-terminal version, checkpoint key and known terminal status before committing
-the terminal step. No capacity is released by preparation or sealing.
-After the terminal commit, retirement uses compare-and-swap on that exact
-sealed intent. A failure blocks transition selection and finalizes the parent
-as FAILED without rewriting the committed step. Before creating an attempt
+bounded retirement intent on the original reservation (bound to its captured
+reservation identity) before committing the context. The runtime seals it with
+the exact reservation identity, job/step execution, expected terminal version,
+checkpoint key and known terminal status before committing the terminal step.
+No capacity is released by preparation or sealing. After the terminal commit,
+retirement uses compare-and-swap on that exact sealed intent. A failure blocks
+transition selection and, when no split sibling has unresolved work or
+authoritative UNKNOWN, finalizes the parent as FAILED without rewriting the
+committed step. If a split sibling's terminal write fails, the parent can
+remain STARTED; if a sibling reported or confirmed UNKNOWN, the launcher
+instead attempts to finalize the parent as UNKNOWN so later launches require
+explicit reconciliation before proceeding. Before creating an attempt
 with a fault-enabled custom leaf, the launcher reserves one genuine job-level
 failure identifier. The selected terminal job summary (including ordinary fail transitions,
 scope construction and cleanup failure) uses that identifier rather than a
@@ -152,7 +164,11 @@ identity. Any retained source reservation, including a charged retry without
 a retirement intent, rejects the upgrade without publishing an attempt.
 The store must implement authoritative owner-scoped `has_custom_leaf_reservations`
 inspection; unavailable inspection or a missing mapped fault-store binding
-also rejects the upgrade. Other owners' reservations do not block this check.
+also rejects the upgrade. Other owners' scoped reservations do not block this
+check; however, a matching legacy retry key (which does not identify its owning
+job instance or leaf) still rejects the upgrade even if stored under a
+different owner, requiring explicit reconciliation rather than inferred
+ownership or an ordinal reset.
 The application must supply the same authoritative scoped store across the
 edge; substituting an empty store is not reconciliation. Resolve pending
 evidence under its original source owner through the existing recovery

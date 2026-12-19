@@ -1277,6 +1277,7 @@ struct ExecutionState {
     no_rollback_count: u64,
     terminal_rollback: bool,
     reservation_rollback_accounted: bool,
+    attempt_rollback_emitted: bool,
     next_failure_id: u64,
 }
 
@@ -1299,6 +1300,7 @@ impl ExecutionState {
             no_rollback_count: inherited.no_rollbacks(),
             terminal_rollback: false,
             reservation_rollback_accounted: false,
+            attempt_rollback_emitted: false,
             next_failure_id: 0,
         }
     }
@@ -1990,7 +1992,10 @@ where
                 // back without counting as a rolled-back attempt. Emit the
                 // confirmed rollback before awaiting retry cleanup so dropping
                 // the future during cleanup cannot suppress the event.
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
                 let retry_failure =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
@@ -2047,7 +2052,10 @@ where
                     );
                 };
                 state.rolled_back_chunks = count;
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
                 let retry_failure =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
@@ -2081,7 +2089,10 @@ where
                 if let Ok(count) = state.rolled_back_chunks.checked_increment() {
                     state.rolled_back_chunks = count;
                 }
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
                 let _ =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
@@ -2267,7 +2278,10 @@ where
             ));
         }
     };
-    emit(ChunkRuntimeEvent::RolledBack(context.sequence()));
+    if !state.attempt_rollback_emitted {
+        state.attempt_rollback_emitted = true;
+        emit(ChunkRuntimeEvent::RolledBack(context.sequence()));
+    }
     let failures = run_after_listeners(listeners, context, ChunkAttemptOutcome::RolledBack).await;
     let completion_policy_panicked = policy_attempt
         .finish(ChunkAttemptOutcome::RolledBack)
@@ -2309,6 +2323,7 @@ where
     // Evidence belongs to this physical attempt, not to a pending retry from
     // an earlier replay of the same logical chunk.
     state.reservation_rollback_accounted = false;
+    state.attempt_rollback_emitted = false;
     let mut outputs = AttemptOutputs::new();
     let mut component_state = Vec::new();
     // Constructed first, before any other phase of this attempt: every
@@ -3143,6 +3158,16 @@ where
             Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
         };
     }
+    // Under `RollbackChunk`, a successful `after_retry` callback (or concurrent
+    // stop) can request stop before commit; `FinishChunk` masks `scope.stop` so
+    // open chunks still commit.
+    if scope.stop.is_stop_requested() {
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
+        };
+    }
     for skip in &buffer.skips {
         let failures = match (skip.phase, skip.slot, skip.output.as_ref()) {
             (FaultPhase::Process, Some(index), _) => {
@@ -3281,8 +3306,12 @@ where
         }
         Err(_) => return AttemptResult::RollbackFailed(None),
     }
-    // Rollback is known even if reservation, callbacks, or backoff are dropped.
+    // Rollback is known even if retry cleanup, reservation, callbacks, or
+    // backoff are dropped. Publish the confirmed rollback event before awaiting
+    // them so future cancellation cannot suppress `ChunkRolledBack`.
     policy_attempt.record(ChunkAttemptOutcome::RolledBack);
+    state.attempt_rollback_emitted = true;
+    emit(ChunkRuntimeEvent::RolledBack(scope.sequence));
     let listener_context =
         ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
 

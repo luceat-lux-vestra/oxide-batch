@@ -329,8 +329,8 @@ fn durable_state_retains_only_reviewed_members() -> Result<(), Box<dyn Error>> {
 async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::{
-        BatchStatus, CustomLeafRetirement, ExecutionVersion, FaultStateStore, InMemoryFaultState,
-        JobExecutionId, RetryReservation, StepExecutionId,
+        BatchStatus, CustomLeafReservationIdentity, CustomLeafRetirement, ExecutionVersion,
+        FaultStateStore, InMemoryFaultState, JobExecutionId, RetryReservation, StepExecutionId,
     };
 
     let store = InMemoryFaultState::new_custom_leaf(state_limit(1), state_limit(1));
@@ -345,26 +345,37 @@ async fn scoped_retirement_is_bounded_sealed_owner_exact_and_idempotent()
         FailureCategory::UserComponent,
         RetryOrdinal::new(1)?,
     );
-    let prepared = CustomLeafRetirement {
+    let placeholder_identity =
+        CustomLeafReservationIdentity::from_generation(std::num::NonZeroU64::MIN);
+    let absent_prepared = CustomLeafRetirement {
         key: original,
+        reservation_identity: placeholder_identity,
         job_execution_id: JobExecutionId::new(1)?,
         step_execution_id: StepExecutionId::new(2)?,
         terminal_version: ExecutionVersion::new(4),
         checkpoint_key: checkpoint,
         terminal_status: None,
     };
-    let sealed = CustomLeafRetirement {
-        terminal_status: Some(BatchStatus::Completed),
-        ..prepared
-    };
 
     assert!(
         !store
-            .prepare_custom_leaf_retirement(owner, prepared)
+            .prepare_custom_leaf_retirement(owner, absent_prepared)
             .await?
     );
     assert!(!store.has_custom_leaf_reservations(owner).await?);
     store.reserve_custom_leaf(owner, reservation).await?;
+    let reservation_identity = store
+        .custom_leaf_reservation_identity(owner, original)
+        .await?
+        .ok_or("reservation identity missing")?;
+    let prepared = CustomLeafRetirement {
+        reservation_identity,
+        ..absent_prepared
+    };
+    let sealed = CustomLeafRetirement {
+        terminal_status: Some(BatchStatus::Completed),
+        ..prepared
+    };
     assert!(store.has_custom_leaf_reservations(owner).await?);
     assert!(!store.has_custom_leaf_reservations(other_owner).await?);
     assert!(
@@ -544,5 +555,136 @@ async fn explicit_completion_cannot_remove_recreated_or_advanced_reservation()
         .complete_custom_leaf(owner, original, advanced)
         .await?;
     assert_eq!(store.unresolved().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_retirement_absent_key_identity_binding_and_cross_key_admission_guard()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        BatchStatus, CustomLeafRetirement, ExecutionVersion, FaultStateStore, InMemoryFaultState,
+        JobExecutionId, RetryReservation, StepExecutionId,
+    };
+
+    let store = InMemoryFaultState::new_custom_leaf(state_limit(2), state_limit(2));
+    let owner = key(1);
+    let k1 = key(2);
+    let k2 = key(3);
+    let absent_k3 = key(4);
+    let checkpoint = key(5);
+    let legacy = key(6);
+    let ordinal = RetryOrdinal::new(1)?;
+    let reservation = |k| {
+        RetryReservation::new(
+            k,
+            FaultPhase::Process,
+            FailureCategory::UserComponent,
+            ordinal,
+        )
+    };
+
+    store.reserve_custom_leaf(owner, reservation(k1)).await?;
+    let id1 = store
+        .custom_leaf_reservation_identity(owner, k1)
+        .await?
+        .ok_or("k1 identity missing")?;
+    store.reserve_custom_leaf(owner, reservation(k2)).await?;
+    let id2 = store
+        .custom_leaf_reservation_identity(owner, k2)
+        .await?
+        .ok_or("k2 identity missing")?;
+
+    let prepared_k1 = CustomLeafRetirement {
+        key: k1,
+        reservation_identity: id1,
+        job_execution_id: JobExecutionId::new(1)?,
+        step_execution_id: StepExecutionId::new(2)?,
+        terminal_version: ExecutionVersion::new(4),
+        checkpoint_key: checkpoint,
+        terminal_status: None,
+    };
+    let sealed_k1 = CustomLeafRetirement {
+        terminal_status: Some(BatchStatus::Completed),
+        ..prepared_k1
+    };
+
+    assert!(
+        store
+            .prepare_custom_leaf_retirement(owner, prepared_k1)
+            .await?
+    );
+    // Absent key returns Ok(false) even when the owner holds a competing intent on k1.
+    assert!(
+        !store
+            .prepare_custom_leaf_retirement(
+                owner,
+                CustomLeafRetirement {
+                    key: absent_k3,
+                    ..prepared_k1
+                },
+            )
+            .await?
+    );
+    // Existing k2 still rejects a second competing intent for the same owner.
+    assert_eq!(
+        store
+            .prepare_custom_leaf_retirement(
+                owner,
+                CustomLeafRetirement {
+                    key: k2,
+                    reservation_identity: id2,
+                    ..prepared_k1
+                },
+            )
+            .await,
+        Err(FaultStateError::StaleReservation)
+    );
+
+    // Seal and retire k1, clear k2, then reserve k1 again (getting a fresh identity).
+    assert!(
+        store
+            .prepare_custom_leaf_retirement(owner, sealed_k1)
+            .await?
+    );
+    store.retire_custom_leaf(owner, sealed_k1).await?;
+    store.complete_custom_leaf(owner, k2, id2).await?;
+
+    store.reserve_custom_leaf(owner, reservation(k1)).await?;
+    let replacement_id = store
+        .custom_leaf_reservation_identity(owner, k1)
+        .await?
+        .ok_or("replacement identity missing")?;
+    assert_ne!(id1, replacement_id);
+
+    // Delayed replay of obsolete preparation/sealing/removal must fail closed and leave replacement untouched.
+    assert_eq!(
+        store
+            .prepare_custom_leaf_retirement(owner, prepared_k1)
+            .await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.prepare_custom_leaf_retirement(owner, sealed_k1).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(
+        store.retire_custom_leaf(owner, sealed_k1).await,
+        Err(FaultStateError::StaleReservation)
+    );
+    assert_eq!(store.pending_custom_leaf_retirement(owner).await?, None);
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, k1, legacy).await?,
+        Some(ordinal)
+    );
+
+    // While k1 remains charged without a retirement intent, admission for a different checkpoint key k2 fails closed.
+    assert_eq!(
+        store.custom_leaf_ordinal(owner, k2, legacy).await,
+        Err(FaultStateError::Unavailable)
+    );
+    store
+        .complete_custom_leaf(owner, k1, replacement_id)
+        .await?;
+    assert_eq!(store.custom_leaf_ordinal(owner, k2, legacy).await?, None);
     Ok(())
 }

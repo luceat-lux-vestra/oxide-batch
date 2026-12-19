@@ -764,11 +764,14 @@ fn next_custom_leaf_reservation_identity() -> Result<CustomLeafReservationIdenti
 ///
 /// A prepared record has no terminal status. A sealed record names the
 /// intended terminal status and version, which must be verified against the
-/// repository before retirement. The checkpoint key is opaque and redacted.
+/// repository before retirement. The checkpoint key and reservation identity
+/// are opaque and redacted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CustomLeafRetirement {
     /// Original reserved key, not a key derived from the new checkpoint.
     pub key: RetryKey,
+    /// Exact reservation generation bound when retirement was prepared.
+    pub reservation_identity: CustomLeafReservationIdentity,
     /// Job execution owning the step that will supersede this reservation.
     pub job_execution_id: JobExecutionId,
     /// Exact step attempt producing the retirement evidence.
@@ -870,7 +873,9 @@ pub trait FaultStateStore: Send + Sync {
 
     /// Reads a reservation within its logical custom-leaf owner.
     ///
-    /// A retained legacy key must prevent admission.
+    /// A retained legacy key, an unresolved retirement intent for this owner,
+    /// or a retained reservation for this owner under a different checkpoint
+    /// key must prevent admission.
     fn custom_leaf_ordinal(
         &self,
         _scope: RetryKey,
@@ -917,8 +922,10 @@ pub trait FaultStateStore: Send + Sync {
     /// Attaches evidence to an existing reservation without releasing capacity.
     ///
     /// Returns false when the exact key has no reservation. An identical
-    /// request is idempotent; a prepared record may only be sealed for the
-    /// same execution, version and context. No second intent for this owner.
+    /// request is idempotent while `proof.reservation_identity` remains
+    /// current; a prepared record may only be sealed for the same reservation
+    /// identity, execution, version and context. No second intent for this
+    /// owner.
     fn prepare_custom_leaf_retirement(
         &self,
         _scope: RetryKey,
@@ -1077,10 +1084,9 @@ impl FaultStateStore for InMemoryFaultState {
             if entries.contains_key(&legacy_key) {
                 return Err(FaultStateError::Unavailable);
             }
-            if entries
-                .values()
-                .any(|entry| entry.owner == scope && entry.retirement.is_some())
-            {
+            if entries.iter().any(|(entry_key, entry)| {
+                entry.owner == scope && (entry.retirement.is_some() || *entry_key != key)
+            }) {
                 return Err(FaultStateError::Unavailable);
             }
             match entries.get(&key) {
@@ -1187,6 +1193,9 @@ impl FaultStateStore for InMemoryFaultState {
             if proof.terminal_status.is_some() && !proof.is_sealed() {
                 return Err(FaultStateError::StaleReservation);
             }
+            if !entries.contains_key(&proof.key) {
+                return Ok(false);
+            }
             if entries.iter().any(|(key, entry)| {
                 *key != proof.key && entry.owner == scope && entry.retirement.is_some()
             }) {
@@ -1195,7 +1204,7 @@ impl FaultStateStore for InMemoryFaultState {
             let Some(entry) = entries.get_mut(&proof.key) else {
                 return Ok(false);
             };
-            if entry.owner != scope {
+            if entry.owner != scope || entry.identity != proof.reservation_identity {
                 return Err(FaultStateError::StaleReservation);
             }
             if let Some(prior) = entry.retirement
@@ -1220,7 +1229,9 @@ impl FaultStateStore for InMemoryFaultState {
                 return Err(FaultStateError::StaleReservation);
             }
             if let Some(entry) = entries.get(&proof.key)
-                && (entry.owner != scope || entry.retirement != Some(proof))
+                && (entry.owner != scope
+                    || entry.identity != proof.reservation_identity
+                    || entry.retirement != Some(proof))
             {
                 return Err(FaultStateError::StaleReservation);
             }
