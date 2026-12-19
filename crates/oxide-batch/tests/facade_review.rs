@@ -456,16 +456,24 @@ fn credential_classes() -> Result<Vec<Rendered>, Box<dyn Error>> {
 
     #[cfg(feature = "sqlserver")]
     {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
         use oxide_batch::SqlServerConfig;
 
-        let config = SqlServerConfig::new(SENTINEL, "metadata", SENTINEL, SENTINEL)?
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        let password = format!("{:016x}", hasher.finish());
+
+        let config = SqlServerConfig::new(SENTINEL, "metadata", SENTINEL, &password)?
             .with_hostname_in_certificate(SENTINEL)?
             .with_ca_bundle(SENTINEL.as_bytes().to_vec())?;
-        classes.push((
-            "SQL Server configuration",
-            Withheld::Marked,
-            format!("{config:?}"),
-        ));
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains(&password),
+            "the SQL Server configuration class must withhold its password",
+        );
+        classes.push(("SQL Server configuration", Withheld::Marked, rendered));
     }
 
     #[cfg(feature = "postgres")]

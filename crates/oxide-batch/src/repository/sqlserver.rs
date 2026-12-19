@@ -2427,18 +2427,28 @@ fn decode_status(value: &str) -> Result<BatchStatus, RepositoryError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
     use super::*;
+
+    fn ephemeral_test_password() -> String {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        format!("{:016x}", hasher.finish())
+    }
 
     #[test]
     fn config_debug_redacts_connection_identity_and_secret_material() -> Result<(), Box<dyn Error>>
     {
-        let config = SqlServerConfig::new("db.internal", "batch", "batch_user", "secret")?
+        let password = ephemeral_test_password();
+        let config = SqlServerConfig::new("db.internal", "batch", "batch_user", &password)?
             .with_hostname_in_certificate("sql.example.test")?
             .with_ca_bundle(b"test-ca".to_vec())?;
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("db.internal"));
         assert!(!rendered.contains("batch_user"));
-        assert!(!rendered.contains("secret"));
+        assert!(!rendered.contains(&password));
         assert!(!rendered.contains("sql.example.test"));
         assert!(!rendered.contains("test-ca"));
         Ok(())
@@ -2446,7 +2456,12 @@ mod tests {
 
     #[test]
     fn config_rejects_operation_timeout_outside_the_frozen_range() -> Result<(), Box<dyn Error>> {
-        let base = SqlServerConfig::new("db.internal", "batch", "batch_user", "secret")?;
+        let base = SqlServerConfig::new(
+            "db.internal",
+            "batch",
+            "batch_user",
+            ephemeral_test_password(),
+        )?;
 
         assert!(matches!(
             base.clone().with_command_timeout(Duration::ZERO),

@@ -142,6 +142,10 @@ fn main() -> ExitCode {
         Some("evidence-freshness") => run_evidence_freshness_check(),
         Some("gate-b") => run_gate_b_campaign(),
         Some("gate-h") => run_gate_h_campaign(),
+        Some("m6-capture") => m6_conformance::capture_target(args).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            false
+        }),
         Some("m6-conformance") => run_m6_conformance_campaign(),
         Some("package") => run_all(PACKAGE),
         Some("performance") => run_performance_campaign(),
