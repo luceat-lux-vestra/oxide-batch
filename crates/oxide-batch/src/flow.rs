@@ -5971,12 +5971,20 @@ impl<'a> FlowLauncher<'a> {
             && outcome != TaskletExecutionOutcome::Unknown
             && let Some(fault) = registration.fault_runtime()
         {
-            let (scope, key, _) = custom_leaf_retry_keys(
+            let (scope, key, _) = match custom_leaf_retry_keys(
                 fingerprint,
                 correlation.job_instance_id(),
                 compiled,
                 previous_state,
-            )?;
+            ) {
+                Ok(keys) => keys,
+                Err(error) => {
+                    if let Some(scope) = step_scope.as_mut() {
+                        let _ = scope.close().await;
+                    }
+                    return Err(error);
+                }
+            };
             let Ok(identity) = fault
                 .state()
                 .custom_leaf_reservation_identity(scope, key)
@@ -5988,7 +5996,7 @@ impl<'a> FlowLauncher<'a> {
                 return Err(RepositoryError::Unavailable.into());
             };
             if let Some(reservation_identity) = identity {
-                let (scope, proof) = custom_leaf_retirement_proof(
+                let (scope, proof) = match custom_leaf_retirement_proof(
                     fingerprint,
                     correlation.job_instance_id(),
                     compiled,
@@ -5998,7 +6006,15 @@ impl<'a> FlowLauncher<'a> {
                     true,
                     reservation_identity,
                     None,
-                )?;
+                ) {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        if let Some(scope) = step_scope.as_mut() {
+                            let _ = scope.close().await;
+                        }
+                        return Err(error);
+                    }
+                };
                 match fault
                     .state()
                     .prepare_custom_leaf_retirement(scope, proof)

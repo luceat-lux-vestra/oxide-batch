@@ -550,6 +550,10 @@ a durable adapter or promote support.
 
 The staged remediation additionally introduces:
 
+- `FlowLaunchReport::unknown_failure()`, an additive, read-only diagnostic
+  accessor returning the redacted diagnostic retained for an `UNKNOWN` outcome
+  without altering the authoritative `Unknown` outcome or adding a new
+  top-level facade export;
 - `FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
   inspection with a fail-closed default that neither mutates reservation state
   nor adds a facade export;

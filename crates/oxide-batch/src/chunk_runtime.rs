@@ -1907,6 +1907,9 @@ where
                     )
                     .await;
                 };
+                // `commit_attempt` is the sole commit path and closes any
+                // pending retry before skip callbacks and commit, so
+                // `buffer.retry` is already cleared before resetting `buffer`.
                 buffer = ChunkBuffer::new(next_ordinal, checkpoint_digest);
 
                 let completion_context = ChunkCompletionContext::new(
@@ -3201,6 +3204,16 @@ where
             }
             return AttemptResult::RolledBack(outcome);
         }
+    }
+    // Under `RollbackChunk`, a successful skip callback (or concurrent stop)
+    // can request stop before commit; `FinishChunk` masks `scope.stop` so open
+    // chunks still commit.
+    if scope.stop.is_stop_requested() {
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
+        };
     }
 
     let read = ChunkCount::new(buffer.slots.len() as u64);

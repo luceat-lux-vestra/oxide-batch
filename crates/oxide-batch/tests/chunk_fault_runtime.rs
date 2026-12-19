@@ -279,7 +279,7 @@ struct Transactions {
     trace: Trace,
     enlisted: bool,
     commit_error: Option<ChunkTransactionError>,
-    rollback_error: Option<ChunkTransactionError>,
+    rollback_error: Option<(usize, ChunkTransactionError)>,
     accepted: Arc<Mutex<Vec<ChunkFaultProgress>>>,
     inherited: Option<InheritedStepProgress>,
 }
@@ -319,7 +319,7 @@ impl Transactions {
     }
 
     fn failing_replay_rollback(mut self, error: ChunkTransactionError) -> Self {
-        self.rollback_error = Some(error);
+        self.rollback_error = Some((1, error));
         self
     }
 
@@ -343,7 +343,7 @@ impl ChunkTransactionManager for Transactions {
             commit_error: self.commit_error,
             rollback_error: self
                 .rollback_error
-                .filter(|_| self.trace.count("rollback") == 1),
+                .and_then(|(at, err)| (self.trace.count("rollback") == at).then_some(err)),
             accepted: Arc::clone(&self.accepted),
         };
         Box::pin(async move { Ok(Box::new(transaction) as Box<dyn ChunkTransaction>) })
@@ -5349,5 +5349,149 @@ async fn schedule_retry_publishes_replay_rollback_before_closing_previous_retry(
             rollback_events, expected_rollbacks,
             "confirmed rollback must be emitted before previous retry cleanup and never duplicated"
         );
+    }
+}
+
+struct StopOnSkipProcessListener {
+    source: StopSource,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SkipListener<i32, i32> for StopOnSkipProcessListener {
+    fn on_skip_in_process<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.source.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct FailProcessAlways;
+
+impl ItemProcessor<i32, i32> for FailProcessAlways {
+    fn process<'a>(
+        &'a self,
+        _item: &'a i32,
+        _context: ProcessContext<'a>,
+    ) -> impl Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send + 'a {
+        std::future::ready(Err(ProcessorError::with_category(FailureCategory::Timeout)))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn skip_listener_stop_honors_rollback_chunk_and_preserves_finish_chunk() {
+    use oxide_batch::InFlightPolicy;
+
+    for (in_flight_policy, rollback_error) in [
+        (InFlightPolicy::RollbackChunk, None),
+        (
+            InFlightPolicy::RollbackChunk,
+            Some(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        (InFlightPolicy::FinishChunk, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let skip_calls = Arc::new(AtomicUsize::new(0));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Process,
+                FailureCategory::Timeout,
+                FaultAction::skip(RollbackDisposition::Rollback),
+            )],
+            0,
+            1,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let (stop_source, stop) = StopSource::new();
+        let listeners = ItemListenerSet::new()
+            .with_skip_listener(Arc::new(StopOnSkipProcessListener {
+                source: stop_source,
+                calls: Arc::clone(&skip_calls),
+            }))
+            .expect("static skip listener");
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FailProcessAlways,
+            writer,
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let revisions = ChunkComponentRevisions::new(
+            ComponentRevision::new("reader-v1").expect("static reader revision is valid"),
+            ComponentRevision::new("processor-v1").expect("static processor revision is valid"),
+            ComponentRevision::new("writer-v1").expect("static writer revision is valid"),
+            ComponentRevision::new("checkpoint-v1").expect("static checkpoint revision is valid"),
+            ChunkRestartContract::new(
+                StateSchemaId::new("test.chunk.checkpoint").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                StateSchemaId::new("test.chunk.context").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .with_in_flight_policy(in_flight_policy),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("skip_listener_stop_policy").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &revisions,
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("chunk launch completes cleanly");
+        let chunk_report = report.chunk().expect("chunk step ran");
+
+        assert_eq!(skip_calls.load(Ordering::SeqCst), 1);
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        match (in_flight_policy, rollback_error) {
+            (InFlightPolicy::RollbackChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(trace.count("rollback"), 2);
+            }
+            (InFlightPolicy::RollbackChunk, Some(_)) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+            }
+            (InFlightPolicy::FinishChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 1);
+                assert_eq!(trace.count("commit"), 1);
+                assert_eq!(trace.count("rollback"), 1);
+            }
+            _ => unreachable!(),
+        }
     }
 }

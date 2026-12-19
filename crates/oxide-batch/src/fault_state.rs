@@ -1193,17 +1193,15 @@ impl FaultStateStore for InMemoryFaultState {
             if proof.terminal_status.is_some() && !proof.is_sealed() {
                 return Err(FaultStateError::StaleReservation);
             }
-            if !entries.contains_key(&proof.key) {
-                return Ok(false);
-            }
-            if entries.iter().any(|(key, entry)| {
+            let has_competing = entries.iter().any(|(key, entry)| {
                 *key != proof.key && entry.owner == scope && entry.retirement.is_some()
-            }) {
-                return Err(FaultStateError::StaleReservation);
-            }
+            });
             let Some(entry) = entries.get_mut(&proof.key) else {
                 return Ok(false);
             };
+            if has_competing {
+                return Err(FaultStateError::StaleReservation);
+            }
             if entry.owner != scope || entry.identity != proof.reservation_identity {
                 return Err(FaultStateError::StaleReservation);
             }
