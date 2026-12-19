@@ -554,9 +554,11 @@ The staged remediation additionally introduces:
   confirmed reservation atomically incremented the bound step's durable
   rollback counter (defaulting to `reserve` with `false`);
 - the non-exhaustive `FaultStateError::ReservationCommitUnknown`,
-  `LaunchError::UnknownStepJobFinalization`, and
-  `FlowRuntimeError::SplitSiblingUnresolved` variants to preserve typed
-  uncertainty without fabricating durable success or leaking payload values;
+  `LaunchError::UnknownStepJobFinalization`,
+  `FlowRuntimeError::SplitSiblingUnresolved`, and
+  `FlowRuntimeError::SplitSiblingRetirementFailure` variants to preserve typed
+  uncertainty and joined retirement diagnostics without fabricating durable
+  success or leaking payload values;
 - `InMemoryJobRepository::inject_second_job_terminal_commit_failure` to extend
   the deterministic process-local fault fixture, not a production repository
   capability.

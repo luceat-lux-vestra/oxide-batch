@@ -1863,9 +1863,6 @@ where
         };
         match result {
             AttemptResult::Committed { counts, receipt } => {
-                let retry_failure =
-                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
-                        .await;
                 let Ok(next_counts) = state.committed_counts.checked_add(counts) else {
                     return finish_failed_attempt(
                         listeners,
@@ -1961,12 +1958,6 @@ where
                         original,
                     );
                 }
-                if let Some(failure) = retry_failure {
-                    return state.report(
-                        failure,
-                        terminal_outcome.or(Some(ChunkExecutionOutcome::Completed)),
-                    );
-                }
                 if let Some(outcome) = terminal_outcome {
                     return state.report(outcome, None);
                 }
@@ -1995,12 +1986,14 @@ where
                 }
             }
             AttemptResult::RolledBack(ChunkExecutionOutcome::Completed) => {
+                // The final chunk read nothing, so its unused transaction rolls
+                // back without counting as a rolled-back attempt. Emit the
+                // confirmed rollback before awaiting retry cleanup so dropping
+                // the future during cleanup cannot suppress the event.
+                emit(ChunkRuntimeEvent::RolledBack(sequence));
                 let retry_failure =
                     close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
                         .await;
-                // The final chunk read nothing, so its unused transaction rolls
-                // back without counting as a rolled-back attempt.
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
                 let failures = run_after_listeners(
                     listeners,
                     listener_context,
@@ -2033,23 +2026,31 @@ where
                 } else {
                     outcome
                 };
-                let retry_failure =
-                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
-                        .await;
+                // Record and emit the confirmed physical rollback before
+                // awaiting retry cleanup so cancellation during cleanup cannot
+                // suppress `ChunkRolledBack`.
                 state.rollback_count = state.rollback_count.saturating_add(1);
                 // The report counts the known rollback once; terminal persistence
                 // adds it only if this attempt's reservation did not already do so.
                 state.terminal_rollback = !state.reservation_rollback_accounted;
-                state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
-                    Ok(count) => count,
-                    Err(_) => {
-                        return state.drain().report(
-                            ChunkExecutionOutcome::Failed(ChunkFailure::Count),
-                            Some(outcome),
-                        );
-                    }
+                let Ok(count) = state.rolled_back_chunks.checked_increment() else {
+                    let _ = close_pending_retry(
+                        components,
+                        retry_context,
+                        &mut buffer.retry,
+                        &mut state,
+                    )
+                    .await;
+                    return state.drain().report(
+                        ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+                        Some(outcome),
+                    );
                 };
+                state.rolled_back_chunks = count;
                 emit(ChunkRuntimeEvent::RolledBack(sequence));
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 let attempt_outcome = match outcome {
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
@@ -3122,6 +3123,26 @@ where
     W: ItemWriter<O>,
 {
     let listener_context = scope.listener_context();
+    let retry_context =
+        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
+    // Close any pending retry that replay did not re-invoke before running
+    // skip callbacks or committing, so an `after_retry` failure prevents the
+    // uncommitted chunk from committing.
+    if let Some(outcome) =
+        close_pending_retry(components, retry_context, &mut buffer.retry, state).await
+    {
+        return match transaction.rollback().await {
+            Ok(()) => {
+                if scope.retry_stop.is_stop_requested() {
+                    AttemptResult::RolledBackStopped(outcome)
+                } else {
+                    AttemptResult::RolledBack(outcome)
+                }
+            }
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        };
+    }
     for skip in &buffer.skips {
         let failures = match (skip.phase, skip.slot, skip.output.as_ref()) {
             (FaultPhase::Process, Some(index), _) => {

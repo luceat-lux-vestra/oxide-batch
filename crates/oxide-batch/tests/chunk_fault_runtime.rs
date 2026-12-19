@@ -107,9 +107,11 @@ impl Trace {
     }
 
     fn count(&self, entry: &str) -> usize {
-        self.entries()
+        self.0
+            .lock()
+            .expect("trace lock poisoned")
             .iter()
-            .filter(|value| *value == entry)
+            .filter(|value| value.as_str() == entry)
             .count()
     }
 
@@ -339,11 +341,9 @@ impl ChunkTransactionManager for Transactions {
                 None
             },
             commit_error: self.commit_error,
-            rollback_error: if self.trace.count("rollback") == 1 {
-                self.rollback_error
-            } else {
-                None
-            },
+            rollback_error: self
+                .rollback_error
+                .filter(|_| self.trace.count("rollback") == 1),
             accepted: Arc::clone(&self.accepted),
         };
         Box::pin(async move { Ok(Box::new(transaction) as Box<dyn ChunkTransaction>) })
@@ -4774,4 +4774,285 @@ async fn ambiguous_retry_reservation_fences_job_without_guessing_rollback_accoun
         assert_eq!(trace.count("rollback"), 1);
         assert_eq!(trace.count("commit"), 0);
     }
+}
+
+struct FilterAfterFirstCall {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for FilterAfterFirstCall {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.trace.record(format!("processor:{item}"));
+        if call == 0 {
+            Ok(ProcessOutcome::Item(item * 10))
+        } else {
+            Ok(ProcessOutcome::Filtered)
+        }
+    }
+}
+
+struct ScriptedRetryCleanupListener {
+    trace: Trace,
+    fail_after_retry: bool,
+    outcomes: Arc<Mutex<Vec<RetryOutcome>>>,
+}
+
+impl oxide_batch::RetryListener for ScriptedRetryCleanupListener {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("after_retry");
+        self.outcomes
+            .lock()
+            .expect("retry outcomes lock poisoned")
+            .push(outcome);
+        let fail = self.fail_after_retry;
+        Box::pin(async move {
+            if fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn unused_writer_retry_closes_before_chunk_commit_and_blocks_commit_on_error() {
+    for (fail_after_retry, replay_rollback_error) in [
+        (true, None),
+        (true, Some(ChunkTransactionError::CommitOutcomeUnknown)),
+        (false, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = replay_rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let listeners = ItemListenerSet::new()
+            .with_retry_listener(Arc::new(ScriptedRetryCleanupListener {
+                trace: trace.clone(),
+                fail_after_retry,
+                outcomes: Arc::clone(&outcomes),
+            }))
+            .expect("static retry listener");
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FilterAfterFirstCall {
+                calls: AtomicUsize::new(0),
+                trace: trace.clone(),
+            },
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let (_, stop) = StopSource::new();
+        let report = step.execute(&correlation(), &stop).await;
+
+        assert_eq!(
+            *outcomes.lock().expect("retry outcomes lock poisoned"),
+            vec![RetryOutcome::Cancelled]
+        );
+        assert_eq!(trace.count("writer"), 1);
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        if !fail_after_retry {
+            assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);
+            assert_eq!(report.committed_chunks().get(), 1);
+            assert_eq!(trace.count("commit"), 1);
+            assert!(
+                trace.position("after_retry").expect("after_retry recorded")
+                    < trace.position("commit").expect("commit recorded"),
+                "unused retry must close before commit"
+            );
+        } else if replay_rollback_error.is_some() {
+            assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+            assert_eq!(report.committed_chunks().get(), 0);
+            assert_eq!(trace.count("commit"), 0);
+        } else {
+            assert_eq!(
+                report.outcome(),
+                ChunkExecutionOutcome::Failed(ChunkFailure::ItemListener)
+            );
+            assert_eq!(report.committed_chunks().get(), 0);
+            assert_eq!(report.rollback_count(), 2);
+            assert_eq!(trace.count("commit"), 0);
+            assert_eq!(trace.count("rollback"), 2);
+        }
+    }
+}
+
+struct FailSecondBeforeProcess(AtomicUsize);
+
+impl ProcessListener<i32, i32> for FailSecondBeforeProcess {
+    fn before_process<'a>(
+        &'a self,
+        _item: &'a i32,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 1 {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+struct SuspendAfterRetry {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl oxide_batch::RetryListener for SuspendAfterRetry {
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+    }
+}
+
+struct RecordingLifecycleEvents(Arc<Mutex<Vec<LifecycleEventKind>>>);
+
+impl LifecycleEventSink for RecordingLifecycleEvents {
+    fn emit(&self, event: &LifecycleEvent) {
+        self.0
+            .lock()
+            .expect("lifecycle events lock poisoned")
+            .push(event.kind());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_future_during_retry_cleanup_still_publishes_confirmed_rollback() {
+    let trace = Trace::default();
+    let (writer, _) = Writer::new(trace.clone());
+    let fault_policy = policy(
+        [rule(
+            FaultPhase::Write,
+            FailureCategory::Timeout,
+            FaultAction::retry(),
+        )],
+        1,
+        0,
+        BackoffPolicy::none(),
+    );
+    let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let listeners = ItemListenerSet::new()
+        .with_process_listener(Arc::new(FailSecondBeforeProcess(AtomicUsize::new(0))))
+        .expect("static process listener")
+        .with_retry_listener(Arc::new(SuspendAfterRetry {
+            entered: Arc::clone(&entered),
+        }))
+        .expect("static retry listener");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingLifecycleEvents(Arc::clone(&events));
+    let step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(
+        FaultRuntime::new(
+            fault_policy,
+            Arc::new(RecordingSleeper::new()),
+            state,
+            ChunkDeliveryMode::AtLeastOnce,
+        )
+        .expect("static runtime is valid"),
+    );
+    let mut job = ChunkJob::new(
+        JobName::new("dropped_retry_cleanup_rollback_event").expect("static job name"),
+        step,
+        DefinitionRevision::new("test-v1").expect("static revision"),
+        &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+    )
+    .expect("static chunk definition");
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let ids = DeterministicIds::new(NonZeroU64::MIN);
+    let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+    let launcher = JobLauncher::new(&repository, &clock, &ids).with_event_sink(&sink);
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+    {
+        let future = launcher.launch_chunk(&mut job, &parameters, &stop);
+        tokio::pin!(future);
+
+        tokio::select! {
+            biased;
+            () = entered.notified() => {}
+            _ = &mut future => panic!("retry cleanup should remain suspended"),
+        }
+    }
+
+    let rollback_events = events
+        .lock()
+        .expect("lifecycle events lock poisoned")
+        .iter()
+        .filter(|kind| **kind == LifecycleEventKind::ChunkRolledBack)
+        .count();
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(
+        rollback_events, 2,
+        "confirmed physical rollback must be emitted before awaiting retry cleanup"
+    );
 }

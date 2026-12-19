@@ -941,6 +941,17 @@ async fn partition_known_completion_keeps_sibling_start_limit_failure() -> Resul
     exercise_sibling_start_limit(false).await
 }
 
+struct RecordFlowEvents(std::sync::Mutex<Vec<(oxide_batch::FlowEventKind, String)>>);
+
+impl oxide_batch::FlowEventSink for RecordFlowEvents {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((event.kind(), event.source_node_id().as_str().to_owned()));
+    }
+}
+
 async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error>> {
     let name = JobName::new("partition-sibling-start-limit")?;
     let (clock, ids, repository) = infrastructure();
@@ -974,11 +985,40 @@ async fn exercise_sibling_start_limit(unknown: bool) -> Result<(), Box<dyn Error
         partition_plan_factory(&["alpha", "beta"])?,
         factory,
     )?;
-    let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+    let events = RecordFlowEvents(std::sync::Mutex::new(Vec::new()));
+    let launcher =
+        FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref()).with_event_sink(&events);
     let (_, stop) = StopSource::new();
     let parameters = JobParameters::new();
     let result = launcher.launch(&job, &parameters, &stop).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let recorded = events
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let start_limit_positions: Vec<_> = recorded
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (kind, _))| {
+            (*kind == oxide_batch::FlowEventKind::StartLimitExceeded).then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        start_limit_positions.len(),
+        1,
+        "StartLimitExceeded must be emitted once for the selected rejection"
+    );
+    let parent_commit_pos = recorded
+        .iter()
+        .position(|(kind, node)| {
+            *kind == oxide_batch::FlowEventKind::StepResultCommitted && node == "partitioned"
+        })
+        .ok_or("partition parent finalization event must be recorded")?;
+    assert!(
+        start_limit_positions[0] < parent_commit_pos,
+        "StartLimitExceeded must be emitted before partition-parent finalization"
+    );
     if unknown {
         let error = result.err().ok_or("UNKNOWN lost to start limit")?;
         assert!(matches!(

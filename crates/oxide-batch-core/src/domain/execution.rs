@@ -670,7 +670,10 @@ impl JobExecution {
     ///
     /// The transition never changes exit status. Restart requests from
     /// `STOPPED` or `FAILED` return
-    /// [`LifecycleError::RestartRequiresNewAttempt`].
+    /// [`LifecycleError::RestartRequiresNewAttempt`]. Job executions do not
+    /// persist execution counters, so transitions marked with
+    /// [`LifecycleTransition::with_terminal_rollback`] are rejected with
+    /// [`LifecycleError::IllegalTransition`].
     ///
     /// # Errors
     ///
@@ -681,6 +684,13 @@ impl JobExecution {
         expected_version: ExecutionVersion,
         transition: LifecycleTransition,
     ) -> Result<ExecutionVersion, LifecycleError> {
+        validate_expected_version(expected_version, self.version)?;
+        if transition.terminal_rollback() {
+            return Err(LifecycleError::IllegalTransition {
+                from: self.metadata.status(),
+                to: transition.target(),
+            });
+        }
         transition_execution(
             &mut self.metadata,
             &mut self.version,

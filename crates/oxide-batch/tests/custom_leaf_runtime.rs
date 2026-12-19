@@ -3433,3 +3433,414 @@ async fn exercise_split_join_failure_budget(
     }
     Ok(())
 }
+
+struct ArmBeginFailureOnRetirement {
+    inner: RetirementFailureStore,
+    fail_next_begin: Arc<AtomicBool>,
+}
+
+impl oxide_batch::FaultStateStore for ArmBeginFailureOnRetirement {
+    fn reserved_ordinal(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.reserved_ordinal(key)
+    }
+
+    fn custom_leaf_ordinal(
+        &self,
+        scope: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
+        legacy_key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.custom_leaf_ordinal(scope, key, legacy_key)
+    }
+
+    fn reserve(
+        &self,
+        reservation: oxide_batch::RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.reserve(reservation)
+    }
+
+    fn reserve_custom_leaf(
+        &self,
+        scope: oxide_batch::RetryKey,
+        reservation: oxide_batch::RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.reserve_custom_leaf(scope, reservation)
+    }
+
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
+    }
+
+    fn validate_custom_leaf(
+        &self,
+        limit: RetryStateLimit,
+    ) -> Result<(), oxide_batch::FaultStateError> {
+        self.inner.validate_custom_leaf(limit)
+    }
+
+    fn pending_custom_leaf_retirement(
+        &self,
+        scope: oxide_batch::RetryKey,
+    ) -> BoxFuture<
+        '_,
+        Result<Option<oxide_batch::CustomLeafRetirement>, oxide_batch::FaultStateError>,
+    > {
+        self.inner.pending_custom_leaf_retirement(scope)
+    }
+
+    fn prepare_custom_leaf_retirement(
+        &self,
+        scope: oxide_batch::RetryKey,
+        retirement: oxide_batch::CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<bool, oxide_batch::FaultStateError>> {
+        self.inner.prepare_custom_leaf_retirement(scope, retirement)
+    }
+
+    fn retire_custom_leaf(
+        &self,
+        scope: oxide_batch::RetryKey,
+        retirement: oxide_batch::CustomLeafRetirement,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        let fail_next_begin = Arc::clone(&self.fail_next_begin);
+        Box::pin(async move {
+            let result = self.inner.retire_custom_leaf(scope, retirement).await;
+            if result.is_err() {
+                fail_next_begin.store(true, Ordering::SeqCst);
+            }
+            result
+        })
+    }
+
+    fn has_custom_leaf_reservations(
+        &self,
+        scope: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<bool, oxide_batch::FaultStateError>> {
+        self.inner.has_custom_leaf_reservations(scope)
+    }
+
+    fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.clear_resolved()
+    }
+
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
+    }
+}
+
+struct ArmedBeginFailureRepository {
+    inner: InMemoryJobRepository,
+    fail_next_begin: Arc<AtomicBool>,
+}
+
+impl JobRepository for ArmedBeginFailureRepository {
+    fn connection_capacity(&self) -> u32 {
+        self.inner.connection_capacity()
+    }
+
+    fn descriptor(&self) -> oxide_batch::RepositoryDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<
+        'a,
+        Result<Box<dyn oxide_batch::RepositoryUnitOfWork + 'a>, oxide_batch::RepositoryError>,
+    > {
+        if self.fail_next_begin.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { Err(oxide_batch::RepositoryError::Unavailable) });
+        }
+        self.inner.begin()
+    }
+}
+
+struct SucceedCustomLeafHandler;
+
+impl CustomLeafHandler for SucceedCustomLeafHandler {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        Box::pin(async { Ok(CustomLeafResult::new(TaskletOutcome::Completed)) })
+    }
+}
+
+struct InjectStepTerminalFailureHandler {
+    repository: InMemoryJobRepository,
+    outcome: TaskletOutcome,
+}
+
+impl CustomLeafHandler for InjectStepTerminalFailureHandler {
+    fn execute<'a>(
+        &'a self,
+        _context: oxide_batch::CustomLeafContext<'a>,
+    ) -> BoxFuture<'a, Result<CustomLeafResult, TaskletError>> {
+        let repository = self.repository.clone();
+        let outcome = self.outcome.clone();
+        Box::pin(async move {
+            repository.inject_next_step_terminal_commit_failure();
+            Ok(CustomLeafResult::new(outcome))
+        })
+    }
+}
+
+struct RecordCommittedDecisions(Mutex<Vec<oxide_batch::NodeId>>);
+
+impl oxide_batch::FlowEventSink for RecordCommittedDecisions {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::DecisionCommitted {
+            self.0
+                .lock()
+                .expect("decisions lock poisoned")
+                .push(event.source_node_id().clone());
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_error()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        ExitPattern, FaultStateError, FlowRuntimeError, FlowTransition, JobInstanceKey, JoinNode,
+        LocalFailurePolicy, NodeId, RepositoryError, SplitBranch, SplitBudget, SplitNode,
+    };
+
+    #[derive(Clone, Copy)]
+    enum SiblingMode {
+        BeforeWork,
+        InFlightTerminal,
+        InFlightUnknownTerminal,
+    }
+
+    for mode in [
+        SiblingMode::BeforeWork,
+        SiblingMode::InFlightTerminal,
+        SiblingMode::InFlightUnknownTerminal,
+    ] {
+        let policy = retry_policy()?;
+        let name = JobName::new("split-retirement-sibling-error")?;
+        let prepare = NodeId::new("prepare")?;
+        let leaf = NodeId::new("custom")?;
+        let sibling = NodeId::new("sibling")?;
+        let split = NodeId::new("parallel")?;
+        let join = NodeId::new("joined")?;
+        let leaf_branch = FlowGraph::new(leaf.clone())
+            .with_node(FlowNode::custom_leaf(
+                CustomLeafNode::new(
+                    leaf.clone(),
+                    StepName::new("custom-step")?,
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?,
+                    StateSchemaVersion::new(1)?,
+                )
+                .with_fault_policy(policy.clone()),
+            ))
+            .with_sequence(leaf.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+        let sibling_branch = FlowGraph::new(sibling.clone())
+            .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+                sibling.clone(),
+                StepName::new("sibling-step")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+            )))
+            .with_sequence(
+                sibling.clone(),
+                FlowTarget::Terminal(TerminalKind::Complete),
+            )?;
+        let plan = FlowGraph::new(prepare.clone())
+            .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+                prepare.clone(),
+                StepName::new("prepare-step")?,
+                CustomLeafKind::new("example.handler")?,
+                ComponentRevision::new("handler-v1")?,
+                StateSchemaId::new("example.state")?,
+                StateSchemaVersion::new(1)?,
+            )))
+            .with_node(FlowNode::split(
+                SplitNode::new(
+                    split.clone(),
+                    vec![
+                        SplitBranch::flow(leaf_branch),
+                        SplitBranch::flow(sibling_branch),
+                    ],
+                    join.clone(),
+                    SplitBudget::new(1, 2)?,
+                )
+                .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+            ))
+            .with_node(FlowNode::join(JoinNode::new(join.clone())))
+            .with_sequence(prepare.clone(), FlowTarget::Node(split))?
+            .with_transition(FlowTransition::new(
+                join.clone(),
+                ExitPattern::new("*")?,
+                FlowTarget::Terminal(TerminalKind::Complete),
+            ))
+            .compile(&name, DefinitionRevision::new("v1")?)?;
+
+        let (clock, ids, inner_repo) = infrastructure();
+        let fail_next_begin = Arc::new(AtomicBool::new(false));
+        let store = Arc::new(ArmBeginFailureOnRetirement {
+            inner: RetirementFailureStore::new(
+                InMemoryFaultState::new_custom_leaf(
+                    policy.retry_state_limit(),
+                    RetryStateLimit::new(1)?,
+                ),
+                true,
+                false,
+            ),
+            fail_next_begin: if matches!(mode, SiblingMode::BeforeWork) {
+                Arc::clone(&fail_next_begin)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            },
+        });
+        let runtime = FaultRuntime::new(
+            policy,
+            Arc::new(ImmediateSleeper),
+            store,
+            ChunkDeliveryMode::AtLeastOnce,
+        )?;
+        let sibling_handler: Arc<dyn CustomLeafHandler> = match mode {
+            SiblingMode::BeforeWork => Arc::new(SucceedCustomLeafHandler),
+            SiblingMode::InFlightTerminal => Arc::new(InjectStepTerminalFailureHandler {
+                repository: inner_repo.clone(),
+                outcome: TaskletOutcome::Completed,
+            }),
+            SiblingMode::InFlightUnknownTerminal => Arc::new(InjectStepTerminalFailureHandler {
+                repository: inner_repo.clone(),
+                outcome: TaskletOutcome::CommitOutcomeUnknown,
+            }),
+        };
+        let job = FlowJob::new(name.clone(), plan)?
+            .with_custom_leaf_registration(
+                prepare,
+                CustomLeafRegistration::new(
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?,
+                    StateSchemaVersion::new(1)?,
+                    Arc::new(SucceedCustomLeafHandler),
+                ),
+            )?
+            .with_custom_leaf_registration(
+                leaf.clone(),
+                CustomLeafRegistration::new(
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?,
+                    StateSchemaVersion::new(1)?,
+                    Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0))),
+                )
+                .with_fault_runtime(runtime),
+            )?
+            .with_custom_leaf_registration(
+                sibling.clone(),
+                CustomLeafRegistration::new(
+                    CustomLeafKind::new("example.handler")?,
+                    ComponentRevision::new("handler-v1")?,
+                    StateSchemaId::new("example.state")?,
+                    StateSchemaVersion::new(1)?,
+                    sibling_handler,
+                ),
+            )?;
+        let wrapped = ArmedBeginFailureRepository {
+            inner: inner_repo.clone(),
+            fail_next_begin,
+        };
+        let decisions = RecordCommittedDecisions(Mutex::new(Vec::new()));
+        let parameters = JobParameters::new();
+        let (_, stop) = StopSource::new();
+        let error = FlowLauncher::new(&wrapped, clock.as_ref(), ids.as_ref())
+            .with_event_sink(&decisions)
+            .launch(&job, &parameters, &stop)
+            .await
+            .expect_err("split with retirement + sibling error must fail");
+
+        match mode {
+            SiblingMode::BeforeWork => {
+                assert!(
+                    matches!(
+                        error,
+                        FlowRuntimeError::SplitSiblingRetirementFailure {
+                            node: ref failed_node,
+                            error: FaultStateError::Unavailable,
+                            ref sibling,
+                        } if failed_node == &leaf
+                            && matches!(sibling.as_ref(), FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    ),
+                    "unexpected error for BeforeWork: {error:?}"
+                );
+            }
+            SiblingMode::InFlightTerminal => {
+                assert!(
+                    matches!(
+                        error,
+                        FlowRuntimeError::SplitSiblingRetirementFailure {
+                            node: ref failed_node,
+                            error: FaultStateError::Unavailable,
+                            ref sibling,
+                        } if failed_node == &leaf
+                            && matches!(sibling.as_ref(), FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    ),
+                    "unexpected error for InFlightTerminal: {error:?}"
+                );
+            }
+            SiblingMode::InFlightUnknownTerminal => {
+                assert!(
+                    matches!(
+                        error,
+                        FlowRuntimeError::SplitSiblingRetirementFailure {
+                            node: ref failed_node,
+                            error: FaultStateError::Unavailable,
+                            ref sibling,
+                        } if failed_node == &leaf
+                            && matches!(sibling.as_ref(), FlowRuntimeError::UnknownStepPersistence { .. })
+                    ),
+                    "unexpected error for InFlightUnknownTerminal: {error:?}"
+                );
+            }
+        }
+
+        let mut unit = inner_repo.begin().await?;
+        let instance = unit
+            .find_job_instance(&JobInstanceKey::new(name, &parameters))
+            .await?
+            .ok_or("instance missing")?;
+        let job_exec = unit
+            .latest_job_execution(instance.id())
+            .await?
+            .ok_or("job execution missing")?;
+        assert!(
+            decisions
+                .0
+                .lock()
+                .expect("decisions lock poisoned")
+                .iter()
+                .all(|source| source != &join),
+            "split join transition must not be selected"
+        );
+        match mode {
+            SiblingMode::BeforeWork => {
+                assert_eq!(job_exec.metadata().status(), BatchStatus::Failed);
+            }
+            SiblingMode::InFlightTerminal => {
+                assert_eq!(job_exec.metadata().status(), BatchStatus::Started);
+            }
+            SiblingMode::InFlightUnknownTerminal => {
+                assert_eq!(job_exec.metadata().status(), BatchStatus::Unknown);
+            }
+        }
+        unit.rollback().await?;
+    }
+    Ok(())
+}

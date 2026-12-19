@@ -1244,3 +1244,70 @@ fn terminal_job_commit_fixtures_cover_childless_recovery() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[test]
+fn job_transition_rejects_terminal_rollback_before_staging() -> Result<(), Box<dyn Error>> {
+    let (repository, _clock) = repository(time(100))?;
+    let mut unit = block_on(repository.begin())?;
+    let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+        .instance()
+        .clone();
+    let job = block_on(unit.create_job_execution(instance.id()))?;
+    let started_job = block_on(unit.transition_job_execution(
+        job.id(),
+        job.version(),
+        LifecycleTransition::new(BatchStatus::Started, time(101)),
+    ))?;
+    let step = block_on(unit.create_step_execution(started_job.id(), &StepName::new("step_a")?))?;
+    let started_step = block_on(unit.transition_step_execution(
+        step.id(),
+        step.version(),
+        LifecycleTransition::new(BatchStatus::Started, time(102)),
+    ))?;
+    block_on(unit.commit())?;
+
+    let mut reject_unit = block_on(repository.begin())?;
+    let err = block_on(
+        reject_unit.transition_job_execution(
+            started_job.id(),
+            started_job.version(),
+            LifecycleTransition::failed(
+                time(103),
+                FailureSummary::new(FailureCategory::UserComponent, FailureId::new(10)?),
+            )
+            .with_terminal_rollback(),
+        ),
+    )
+    .err()
+    .ok_or("job execution transition with terminal rollback must be rejected")?;
+    assert_eq!(
+        err,
+        RepositoryError::Lifecycle(LifecycleError::IllegalTransition {
+            from: BatchStatus::Started,
+            to: BatchStatus::Failed,
+        })
+    );
+    let step_failed = block_on(
+        reject_unit.transition_step_execution(
+            started_step.id(),
+            started_step.version(),
+            LifecycleTransition::failed(
+                time(103),
+                FailureSummary::new(FailureCategory::UserComponent, FailureId::new(11)?),
+            )
+            .with_terminal_rollback(),
+        ),
+    )?;
+    assert_eq!(step_failed.metadata().counts().rolled_back(), 1);
+    block_on(reject_unit.commit())?;
+
+    let mut inspect = block_on(repository.begin())?;
+    let read_job =
+        block_on(inspect.get_job_execution(started_job.id()))?.ok_or("job execution missing")?;
+    let read_step =
+        block_on(inspect.get_step_execution(started_step.id()))?.ok_or("step execution missing")?;
+    assert_eq!(read_job, started_job);
+    assert_eq!(read_step, step_failed);
+    block_on(inspect.rollback())?;
+    Ok(())
+}
