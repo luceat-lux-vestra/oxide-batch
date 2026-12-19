@@ -1164,13 +1164,23 @@ impl FaultStateStore for PostgresFaultState {
             match result {
                 Ok(()) => commit_postgres_connection(connection)
                     .await
-                    .map_err(|()| FaultStateError::Unavailable),
+                    .map_err(|()| FaultStateError::ReservationCommitUnknown),
                 Err(error) => {
                     rollback_chunk_connection(&mut connection).await;
                     Err(error)
                 }
             }
         })
+    }
+
+    fn reserve_with_rollback_accounting(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        // reserve_locked increments the bound step's rollback counter in the
+        // same transaction as the retry ordinal. Only a confirmed commit
+        // establishes that this rollback was already accounted for.
+        Box::pin(async move { self.reserve(reservation).await.map(|()| true) })
     }
 
     fn resolve(&self, _key: RetryKey) -> BoxFuture<'_, Result<(), FaultStateError>> {
@@ -4027,6 +4037,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let affected = update_job_execution(
                 &mut **self.transaction()?,
                 &execution,
@@ -4080,6 +4091,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let affected = update_step_execution(
                 &mut **self.transaction()?,
                 &execution,

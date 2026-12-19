@@ -1040,6 +1040,10 @@ pub trait RepositoryUnitOfWork: Send {
     }
 
     /// Applies a compare-and-swap lifecycle transition to a job execution.
+    ///
+    /// Returns the staged snapshot in the repository's persisted representation,
+    /// including its timestamp precision. After a successful commit, fresh
+    /// readback of this version must match the returned snapshot exactly.
     fn transition_job_execution(
         &mut self,
         id: JobExecutionId,
@@ -1056,6 +1060,10 @@ pub trait RepositoryUnitOfWork: Send {
     ) -> BoxFuture<'a, Result<JobExecution, RepositoryError>>;
 
     /// Applies a compare-and-swap lifecycle transition to a step execution.
+    ///
+    /// Returns the staged snapshot in the repository's persisted representation,
+    /// including its timestamp precision. After a successful commit, fresh
+    /// readback of this version must match the returned snapshot exactly.
     fn transition_step_execution(
         &mut self,
         id: StepExecutionId,

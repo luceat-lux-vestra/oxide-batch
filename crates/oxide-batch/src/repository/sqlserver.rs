@@ -1403,6 +1403,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let affected = {
                 let connection = self.connection()?;
                 update_job_execution(
@@ -1456,6 +1457,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let affected = {
                 let connection = self.connection()?;
                 update_step_execution(

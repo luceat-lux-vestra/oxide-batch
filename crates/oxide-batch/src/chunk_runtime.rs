@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +75,7 @@ pub struct ChunkStep<I, O, R, P, W> {
     streams: Vec<StreamRegistration>,
     in_flight_policy: InFlightPolicy,
     definition_digest: [u8; 32],
+    direct_unknown: AtomicBool,
 }
 
 impl<I, O, R, P, W> ChunkStep<I, O, R, P, W>
@@ -111,6 +113,7 @@ where
             streams: Vec::new(),
             in_flight_policy: InFlightPolicy::FinishChunk,
             definition_digest: [0; 32],
+            direct_unknown: AtomicBool::new(false),
         }
     }
 
@@ -202,8 +205,8 @@ where
 
     /// Installs bounded retry, backoff, skip, and rollback behavior.
     ///
-    /// Without a fault runtime every component failure fails the step after a
-    /// known rollback, which is the M2 behavior.
+    /// Without a fault runtime known component failures fail the step after a
+    /// known rollback. A reported `UnknownCommit` remains `UNKNOWN`.
     #[must_use]
     pub fn with_fault_runtime(mut self, fault: FaultRuntime) -> Self {
         self.fault = Some(fault);
@@ -268,6 +271,15 @@ where
     /// duration of the run. Only counts returned by successful transaction
     /// commits appear in the report. `correlation` identifies the execution for
     /// item, retry, and skip listeners; it never reaches a component.
+    ///
+    /// Direct execution has no repository-backed admission or recovery.
+    /// Once UNKNOWN is observed, this step instance is blocked, even if the
+    /// caller drops the execution future during subsequent async cleanup.
+    /// Further calls return UNKNOWN with zero new work and invoke no components.
+    /// After independently reconciling the uncertain effects, construct a
+    /// fresh step with components positioned at the reconciled checkpoint.
+    /// Moving the blocked step into a job does not clear this guard.
+    /// Known outcomes do not latch the guard.
     pub async fn execute(
         &mut self,
         correlation: &ExecutionCorrelation,
@@ -1183,11 +1195,15 @@ impl ChunkExecutionReport {
         self.retry_counts
     }
 
-    /// Returns framework rollback decisions with a durable acknowledgement.
+    /// Returns known framework rollback decisions observed in this attempt.
     ///
-    /// A retry reservation and a terminal known rollback each add one. A
-    /// database abort caused by process death is not counted. Unlike the skip
-    /// and retry counts this value is scoped to the current attempt.
+    /// Each confirmed physical rollback in a retry or terminal attempt adds
+    /// one, even when a reservation and terminal disposition refer to the same
+    /// rollback. When a retry reservation's commit acknowledgement is unknown,
+    /// the known physical rollback is still counted here while the durable
+    /// step rollback counter remains unreconciled until inspected. A database
+    /// abort caused by process death is not counted. Unlike the skip and retry
+    /// counts this value is scoped to the current attempt.
     #[must_use]
     pub const fn rollback_count(&self) -> u64 {
         self.rollback_count
@@ -1260,6 +1276,8 @@ struct ExecutionState {
     rollback_count: u64,
     no_rollback_count: u64,
     terminal_rollback: bool,
+    reservation_rollback_accounted: bool,
+    attempt_rollback_emitted: bool,
     next_failure_id: u64,
 }
 
@@ -1281,6 +1299,8 @@ impl ExecutionState {
             rollback_count: 0,
             no_rollback_count: inherited.no_rollbacks(),
             terminal_rollback: false,
+            reservation_rollback_accounted: false,
+            attempt_rollback_emitted: false,
             next_failure_id: 0,
         }
     }
@@ -1341,6 +1361,17 @@ struct PendingRetry {
     key: RetryKey,
     fault: FaultDescriptor,
     entered: usize,
+    completion: RetryOutcome,
+}
+
+fn record_retry_completion(
+    retry: &mut Option<PendingRetry>,
+    key: RetryKey,
+    completion: RetryOutcome,
+) {
+    if let Some(pending) = retry.as_mut().filter(|pending| pending.key == key) {
+        pending.completion = completion;
+    }
 }
 
 /// Chunk-scoped work that survives a rollback and its replay.
@@ -1424,6 +1455,10 @@ enum AttemptResult {
     Replay,
     /// The attempt rolled back and the step is finished.
     RolledBack(ChunkExecutionOutcome),
+    /// Rollback succeeded; retry cleanup failed and requested a stop.
+    RolledBackStopped(ChunkExecutionOutcome),
+    /// Business rollback succeeded, but its reservation/accounting commit is uncertain.
+    RolledBackReservationUnknown,
     /// Rollback itself failed after an earlier outcome.
     RollbackFailed(Option<ChunkExecutionOutcome>),
     /// The commit outcome is unknown and must never be guessed.
@@ -1441,6 +1476,15 @@ struct Components<'a, I, O, P, W> {
     definition_digest: [u8; 32],
     size: ChunkSize,
     completion_policy: Option<&'a dyn CompletionPolicy>,
+    direct_unknown: Option<&'a AtomicBool>,
+}
+
+impl<I, O, P, W> Components<'_, I, O, P, W> {
+    fn latch_direct_unknown(&self) {
+        if let Some(latch) = self.direct_unknown {
+            latch.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Borrowed call state for one chunk attempt.
@@ -1448,6 +1492,9 @@ struct Components<'a, I, O, P, W> {
 struct AttemptScope<'a> {
     correlation: &'a ExecutionCorrelation,
     stop: &'a StopToken,
+    // Unlike the in-transaction token, this remains visible
+    // at the known-rollback retry boundary.
+    retry_stop: &'a StopToken,
     sequence: ChunkCount,
 }
 
@@ -1506,6 +1553,11 @@ where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
+    // A direct call has no durable execution record to reconcile. This
+    // guard also covers a previously direct-executed step moved into a job.
+    if step.direct_unknown.load(Ordering::Relaxed) {
+        return ExecutionState::new().report(ChunkExecutionOutcome::Unknown, None);
+    }
     let ChunkStep {
         name,
         size,
@@ -1521,6 +1573,7 @@ where
         streams,
         in_flight_policy,
         definition_digest,
+        direct_unknown,
         ..
     } = step;
     let components = Components {
@@ -1533,6 +1586,7 @@ where
         definition_digest: *definition_digest,
         size: *size,
         completion_policy: completion_policy.as_deref(),
+        direct_unknown: transaction_context.is_none().then_some(&*direct_unknown),
     };
 
     let (inherited, opened) = match inherited_progress(
@@ -1549,6 +1603,9 @@ where
             outcome,
             close_failed,
         } => {
+            if outcome == ChunkExecutionOutcome::Unknown {
+                components.latch_direct_unknown();
+            }
             let report = ExecutionState::new().report(outcome, None);
             return if close_failed {
                 report.with_stream_close_failure()
@@ -1578,6 +1635,9 @@ where
     )
     .await;
 
+    if report.outcome() == ChunkExecutionOutcome::Unknown {
+        components.latch_direct_unknown();
+    }
     close_opened_streams(&opened, stop, report).await
 }
 
@@ -1657,12 +1717,26 @@ where
     let mut sequence = ChunkCount::ZERO;
     loop {
         if stop.is_stop_requested() {
-            return state.report(ChunkExecutionOutcome::Stopped, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                ChunkExecutionOutcome::Stopped,
+            )
+            .await;
         }
         sequence = match sequence.checked_increment() {
             Ok(value) => value,
             Err(_) => {
-                return state.report(ChunkExecutionOutcome::Failed(ChunkFailure::Count), None);
+                return report_pending_retry_exit(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    state,
+                    ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+                )
+                .await;
             }
         };
         let listener_context = ChunkListenerContext::new(sequence, state.committed_counts, stop);
@@ -1670,10 +1744,24 @@ where
         if let Some(failure) = run_before_listeners(listeners, listener_context).await {
             let outcome = listener_failure_outcome(failure.kind());
             state.listener_failures.push(failure);
-            return state.report(outcome, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                outcome,
+            )
+            .await;
         }
         if stop.is_stop_requested() {
-            return state.report(ChunkExecutionOutcome::Stopped, None);
+            return report_pending_retry_exit(
+                components,
+                ItemListenerContext::new(correlation, sequence, stop),
+                &mut buffer.retry,
+                state,
+                ChunkExecutionOutcome::Stopped,
+            )
+            .await;
         }
 
         let begun = match transaction_context {
@@ -1686,6 +1774,13 @@ where
                 ChunkTransactionError::NotCommitted
                 | ChunkTransactionError::ComponentStateUnsupported,
             ) => {
+                let _ = close_pending_retry(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 // No transaction ever began this attempt, so its
                 // `begin_chunk` never ran either -- `not_begun` reports this
                 // truthfully rather than invoking `end_chunk` for a `begin`
@@ -1701,6 +1796,14 @@ where
                 .await;
             }
             Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                components.latch_direct_unknown();
+                let _ = close_pending_retry(
+                    components,
+                    ItemListenerContext::new(correlation, sequence, stop),
+                    &mut buffer.retry,
+                    &mut state,
+                )
+                .await;
                 return finish_failed_attempt(
                     listeners,
                     CompletionPolicyAttempt::not_begun(components.completion_policy),
@@ -1733,6 +1836,7 @@ where
         let scope = AttemptScope {
             correlation,
             stop: attempt_stop,
+            retry_stop: stop,
             sequence,
         };
 
@@ -1746,8 +1850,19 @@ where
             &mut emit,
         )
         .await;
+        if matches!(
+            &result,
+            AttemptResult::Unknown | AttemptResult::RolledBackReservationUnknown
+        ) {
+            components.latch_direct_unknown();
+        }
         drop(transaction);
+        let retry_context = ItemListenerContext::new(correlation, sequence, stop);
 
+        let stopped_failure = match &result {
+            AttemptResult::RolledBackStopped(failure) => Some(*failure),
+            _ => None,
+        };
         match result {
             AttemptResult::Committed { counts, receipt } => {
                 let Ok(next_counts) = state.committed_counts.checked_add(counts) else {
@@ -1792,6 +1907,9 @@ where
                     )
                     .await;
                 };
+                // `commit_attempt` is the sole commit path and closes any
+                // pending retry before skip callbacks and commit, so
+                // `buffer.retry` is already cleared before resetting `buffer`.
                 buffer = ChunkBuffer::new(next_ordinal, checkpoint_digest);
 
                 let completion_context = ChunkCompletionContext::new(
@@ -1850,7 +1968,7 @@ where
                 }
             }
             AttemptResult::Replay => {
-                if let Err(report) = record_rolled_back_attempt(
+                if let Err(mut report) = record_rolled_back_attempt(
                     listeners,
                     policy_attempt,
                     listener_context,
@@ -1859,13 +1977,31 @@ where
                 )
                 .await
                 {
+                    let _ = close_pending_retry(
+                        components,
+                        retry_context,
+                        &mut buffer.retry,
+                        &mut state,
+                    )
+                    .await;
+                    report
+                        .item_listener_failures
+                        .append(&mut state.item_listener_failures);
                     return *report;
                 }
             }
             AttemptResult::RolledBack(ChunkExecutionOutcome::Completed) => {
                 // The final chunk read nothing, so its unused transaction rolls
-                // back without counting as a rolled-back attempt.
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                // back without counting as a rolled-back attempt. Emit the
+                // confirmed rollback before awaiting retry cleanup so dropping
+                // the future during cleanup cannot suppress the event.
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 let failures = run_after_listeners(
                     listeners,
                     listener_context,
@@ -1887,36 +2023,96 @@ where
                         None,
                     );
                 }
+                if let Some(failure) = retry_failure {
+                    return state.report(failure, Some(ChunkExecutionOutcome::Completed));
+                }
                 return state.report(ChunkExecutionOutcome::Completed, None);
             }
-            AttemptResult::RolledBack(outcome) => {
-                state.rollback_count = state.rollback_count.saturating_add(1);
-                state.terminal_rollback = true;
-                state.rolled_back_chunks = match state.rolled_back_chunks.checked_increment() {
-                    Ok(count) => count,
-                    Err(_) => {
-                        return state.drain().report(
-                            ChunkExecutionOutcome::Failed(ChunkFailure::Count),
-                            Some(outcome),
-                        );
-                    }
+            AttemptResult::RolledBack(outcome) | AttemptResult::RolledBackStopped(outcome) => {
+                let outcome = if stopped_failure.is_some() {
+                    ChunkExecutionOutcome::Stopped
+                } else {
+                    outcome
                 };
-                emit(ChunkRuntimeEvent::RolledBack(sequence));
+                // Record and emit the confirmed physical rollback before
+                // awaiting retry cleanup so cancellation during cleanup cannot
+                // suppress `ChunkRolledBack`.
+                state.rollback_count = state.rollback_count.saturating_add(1);
+                // The report counts the known rollback once; terminal persistence
+                // adds it only if this attempt's reservation did not already do so.
+                state.terminal_rollback = !state.reservation_rollback_accounted;
+                let Ok(count) = state.rolled_back_chunks.checked_increment() else {
+                    let _ = close_pending_retry(
+                        components,
+                        retry_context,
+                        &mut buffer.retry,
+                        &mut state,
+                    )
+                    .await;
+                    return state.drain().report(
+                        ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+                        Some(outcome),
+                    );
+                };
+                state.rolled_back_chunks = count;
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
+                let retry_failure =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 let attempt_outcome = match outcome {
                     ChunkExecutionOutcome::Stopped => ChunkAttemptOutcome::Stopped,
                     _ => ChunkAttemptOutcome::RolledBack,
                 };
-                return finish_failed_attempt(
+                let superseding_failure = stopped_failure.or_else(|| {
+                    retry_failure.filter(|_| outcome == ChunkExecutionOutcome::Stopped)
+                });
+                let mut report = finish_failed_attempt(
                     listeners,
                     policy_attempt,
                     listener_context,
                     attempt_outcome,
-                    outcome,
+                    superseding_failure.unwrap_or(outcome),
+                    &mut state,
+                )
+                .await;
+                if superseding_failure.is_some() {
+                    report.original_outcome = Some(outcome);
+                }
+                return report;
+            }
+            AttemptResult::RolledBackReservationUnknown => {
+                // The physical transaction is known rolled back. Its durable
+                // counter may already have been charged by the unconfirmed
+                // reservation. Fence the step, but never guess a second write.
+                state.rollback_count = state.rollback_count.saturating_add(1);
+                state.terminal_rollback = false;
+                if let Ok(count) = state.rolled_back_chunks.checked_increment() {
+                    state.rolled_back_chunks = count;
+                }
+                if !state.attempt_rollback_emitted {
+                    state.attempt_rollback_emitted = true;
+                    emit(ChunkRuntimeEvent::RolledBack(sequence));
+                }
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
+                return finish_failed_attempt(
+                    listeners,
+                    policy_attempt,
+                    listener_context,
+                    ChunkAttemptOutcome::RolledBack,
+                    ChunkExecutionOutcome::Unknown,
                     &mut state,
                 )
                 .await;
             }
             AttemptResult::RollbackFailed(original) => {
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 // Rollback failure must never suppress a policy lifecycle
                 // this attempt already began: the transaction's fate is no
                 // longer knowable, so `end_chunk` observes `Unknown` rather
@@ -1938,6 +2134,9 @@ where
             }
             AttemptResult::Unknown => {
                 emit(ChunkRuntimeEvent::Unknown(sequence));
+                let _ =
+                    close_pending_retry(components, retry_context, &mut buffer.retry, &mut state)
+                        .await;
                 return finish_failed_attempt(
                     listeners,
                     policy_attempt,
@@ -2082,7 +2281,10 @@ where
             ));
         }
     };
-    emit(ChunkRuntimeEvent::RolledBack(context.sequence()));
+    if !state.attempt_rollback_emitted {
+        state.attempt_rollback_emitted = true;
+        emit(ChunkRuntimeEvent::RolledBack(context.sequence()));
+    }
     let failures = run_after_listeners(listeners, context, ChunkAttemptOutcome::RolledBack).await;
     let completion_policy_panicked = policy_attempt
         .finish(ChunkAttemptOutcome::RolledBack)
@@ -2121,6 +2323,10 @@ where
     W: ItemWriter<O>,
     R: ItemReader<I>,
 {
+    // Evidence belongs to this physical attempt, not to a pending retry from
+    // an earlier replay of the same logical chunk.
+    state.reservation_rollback_accounted = false;
+    state.attempt_rollback_emitted = false;
     let mut outputs = AttemptOutputs::new();
     let mut component_state = Vec::new();
     // Constructed first, before any other phase of this attempt: every
@@ -2128,7 +2334,7 @@ where
     // once one has) owes exactly one `begin_chunk`/`end_chunk` pair,
     // regardless of what happens afterward in this attempt -- see the
     // lifecycle contract on `CompletionPolicy::begin_chunk`.
-    let policy_attempt = CompletionPolicyAttempt::begin(components.completion_policy);
+    let mut policy_attempt = CompletionPolicyAttempt::begin(components.completion_policy);
 
     let verdict = 'body: {
         if policy_attempt.begin_panicked() {
@@ -2186,24 +2392,47 @@ where
             .await
         }
         Verdict::Retry(request) => {
-            schedule_retry(components, scope, buffer, state, transaction, request, emit).await
+            schedule_retry(
+                components,
+                scope,
+                buffer,
+                state,
+                transaction,
+                request,
+                emit,
+                &mut policy_attempt,
+            )
+            .await
         }
-        Verdict::Replay => {
-            if transaction.rollback().await.is_err() {
-                AttemptResult::RollbackFailed(None)
-            } else {
-                AttemptResult::Replay
-            }
-        }
+        Verdict::Replay => match transaction.rollback().await {
+            Ok(()) => AttemptResult::Replay,
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(None),
+        },
         Verdict::Terminal(ChunkExecutionOutcome::Unknown) => AttemptResult::Unknown,
-        Verdict::Terminal(outcome) => {
-            if transaction.rollback().await.is_err() {
-                AttemptResult::RollbackFailed(Some(outcome))
-            } else {
-                AttemptResult::RolledBack(outcome)
-            }
-        }
+        Verdict::Terminal(outcome) => match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(outcome),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        },
     };
+    let disposition = match &result {
+        AttemptResult::Committed { .. } => ChunkAttemptOutcome::Committed,
+        AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped)
+        | AttemptResult::RolledBackStopped(_) => ChunkAttemptOutcome::Stopped,
+        AttemptResult::Replay
+        | AttemptResult::RolledBack(_)
+        | AttemptResult::RolledBackReservationUnknown => ChunkAttemptOutcome::RolledBack,
+        AttemptResult::RollbackFailed(_) | AttemptResult::Unknown => ChunkAttemptOutcome::Unknown,
+    };
+    policy_attempt.record(disposition);
+    // The commit already superseded durable retry keys. Record its disposition
+    // before pruning process-local bookkeeping, which can suspend.
+    if matches!(&result, AttemptResult::Committed { .. })
+        && let Some(fault) = components.fault
+    {
+        let _ = fault.state().clear_resolved().await;
+    }
     (result, policy_attempt)
 }
 
@@ -2276,7 +2505,17 @@ where
             return Verdict::Terminal(item_listener_outcome(failure.kind()));
         }
 
-        match invoke_reader(reader, ReadContext::new(scope.stop)).await {
+        let invoked = invoke_reader(reader, ReadContext::new(scope.stop)).await;
+        record_retry_completion(
+            &mut buffer.retry,
+            key,
+            match &invoked {
+                Invoked::Completed(ReadOutcome::Stopped) => RetryOutcome::Cancelled,
+                Invoked::Completed(_) => RetryOutcome::Recovered,
+                _ => RetryOutcome::Failed,
+            },
+        );
+        match invoked {
             Invoked::Completed(ReadOutcome::Item(item)) => {
                 let failures = components
                     .item_listeners
@@ -2306,7 +2545,22 @@ where
                 });
                 buffer.read_ordinal = buffer.read_ordinal.saturating_add(1);
             }
-            Invoked::Completed(ReadOutcome::EndOfInput) => buffer.end_of_input = true,
+            Invoked::Completed(ReadOutcome::EndOfInput) => {
+                if let Some(outcome) = complete_retry(
+                    components,
+                    listener_context,
+                    &mut buffer.retry,
+                    state,
+                    key,
+                    RetryOutcome::Recovered,
+                )
+                .await
+                {
+                    return Verdict::Terminal(outcome);
+                }
+                resolve_key(components, key).await;
+                buffer.end_of_input = true;
+            }
             Invoked::Completed(ReadOutcome::Stopped) => {
                 return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
             }
@@ -2321,6 +2575,10 @@ where
                     ChunkFailure::Reader
                 };
                 let advanced = !panicked && error.has_checkpoint_advanced();
+                let unknown = error.category() == FailureCategory::UnknownCommit;
+                if unknown {
+                    components.latch_direct_unknown();
+                }
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2328,6 +2586,9 @@ where
                     FaultPhase::Read,
                     error.category(),
                 ) else {
+                    if unknown {
+                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                    }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
                 let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2336,6 +2597,10 @@ where
                     .item_listeners
                     .on_read_error(before.entered(), fault, listener_context)
                     .await;
+                if unknown {
+                    state.item_listener_failures.extend(failures);
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
                     return Verdict::Terminal(item_listener_outcome(first.kind()));
@@ -2455,6 +2720,15 @@ where
             ProcessContext::new(scope.stop),
         )
         .await;
+        record_retry_completion(
+            &mut buffer.retry,
+            key,
+            match &invoked {
+                Invoked::Completed(ProcessOutcome::Stopped) => RetryOutcome::Cancelled,
+                Invoked::Completed(_) => RetryOutcome::Recovered,
+                _ => RetryOutcome::Failed,
+            },
+        );
         match invoked {
             Invoked::Completed(ProcessOutcome::Item(output)) => {
                 let failures = components
@@ -2528,6 +2802,10 @@ where
                 } else {
                     ChunkFailure::Processor
                 };
+                let unknown = error.category() == FailureCategory::UnknownCommit;
+                if unknown {
+                    components.latch_direct_unknown();
+                }
                 let Some(fault) = descriptor(
                     components,
                     state,
@@ -2535,6 +2813,9 @@ where
                     FaultPhase::Process,
                     error.category(),
                 ) else {
+                    if unknown {
+                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                    }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
                 let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2548,6 +2829,10 @@ where
                         listener_context,
                     )
                     .await;
+                if unknown {
+                    state.item_listener_failures.extend(failures);
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                }
                 if let Some(first) = failures.first().copied() {
                     state.item_listener_failures.extend(failures);
                     return Verdict::Terminal(item_listener_outcome(first.kind()));
@@ -2667,7 +2952,17 @@ where
     }
 
     let write_context = WriteContext::with_resources(scope.stop, transaction.writer_resources());
-    match invoke_writer(components.writer, &outputs.values, write_context).await {
+    let invoked = invoke_writer(components.writer, &outputs.values, write_context).await;
+    record_retry_completion(
+        &mut buffer.retry,
+        key,
+        match &invoked {
+            Invoked::Completed(WriteOutcome::Stopped) => RetryOutcome::Cancelled,
+            Invoked::Completed(_) => RetryOutcome::Recovered,
+            _ => RetryOutcome::Failed,
+        },
+    );
+    match invoked {
         Invoked::Completed(WriteOutcome::Written) => {
             let failures = components
                 .item_listeners
@@ -2712,6 +3007,10 @@ where
                     .rolled_back_output()
                     .filter(|index| *index < outputs.values.len())
             };
+            let unknown = error.category() == FailureCategory::UnknownCommit;
+            if unknown {
+                components.latch_direct_unknown();
+            }
             let Some(fault) = descriptor(
                 components,
                 state,
@@ -2719,6 +3018,9 @@ where
                 FaultPhase::Write,
                 error.category(),
             ) else {
+                if unknown {
+                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
             let fault = with_reserved_ordinal(components, key, fault).await;
@@ -2727,6 +3029,10 @@ where
                 .item_listeners
                 .on_write_error(before.entered(), &outputs.values, fault, listener_context)
                 .await;
+            if unknown {
+                state.item_listener_failures.extend(failures);
+                return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+            }
             if let Some(first) = failures.first().copied() {
                 state.item_listener_failures.extend(failures);
                 return Verdict::Terminal(item_listener_outcome(first.kind()));
@@ -2835,6 +3141,36 @@ where
     W: ItemWriter<O>,
 {
     let listener_context = scope.listener_context();
+    let retry_context =
+        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
+    // Close any pending retry that replay did not re-invoke before running
+    // skip callbacks or committing, so an `after_retry` failure prevents the
+    // uncommitted chunk from committing.
+    if let Some(outcome) =
+        close_pending_retry(components, retry_context, &mut buffer.retry, state).await
+    {
+        return match transaction.rollback().await {
+            Ok(()) => {
+                if scope.retry_stop.is_stop_requested() {
+                    AttemptResult::RolledBackStopped(outcome)
+                } else {
+                    AttemptResult::RolledBack(outcome)
+                }
+            }
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        };
+    }
+    // Under `RollbackChunk`, a successful `after_retry` callback (or concurrent
+    // stop) can request stop before commit; `FinishChunk` masks `scope.stop` so
+    // open chunks still commit.
+    if scope.stop.is_stop_requested() {
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
+        };
+    }
     for skip in &buffer.skips {
         let failures = match (skip.phase, skip.slot, skip.output.as_ref()) {
             (FaultPhase::Process, Some(index), _) => {
@@ -2859,11 +3195,25 @@ where
         if let Some(first) = failures.first().copied() {
             state.item_listener_failures.extend(failures);
             let outcome = item_listener_outcome(first.kind());
-            if transaction.rollback().await.is_err() {
-                return AttemptResult::RollbackFailed(Some(outcome));
+            match transaction.rollback().await {
+                Ok(()) => {}
+                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                    return AttemptResult::Unknown;
+                }
+                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
             }
             return AttemptResult::RolledBack(outcome);
         }
+    }
+    // Under `RollbackChunk`, a successful skip callback (or concurrent stop)
+    // can request stop before commit; `FinishChunk` masks `scope.stop` so open
+    // chunks still commit.
+    if scope.stop.is_stop_requested() {
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
+        };
     }
 
     let read = ChunkCount::new(buffer.slots.len() as u64);
@@ -2875,48 +3225,59 @@ where
         ChunkCount::new(outputs.filtered),
     ) else {
         let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        if transaction.rollback().await.is_err() {
-            return AttemptResult::RollbackFailed(Some(outcome));
+        match transaction.rollback().await {
+            Ok(()) => {}
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                return AttemptResult::Unknown;
+            }
+            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
         }
         return AttemptResult::RolledBack(outcome);
     };
 
     let Some(accepted) = accepted_fault_progress(&buffer.skips) else {
         let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        if transaction.rollback().await.is_err() {
-            return AttemptResult::RollbackFailed(Some(outcome));
+        match transaction.rollback().await {
+            Ok(()) => {}
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                return AttemptResult::Unknown;
+            }
+            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
         }
         return AttemptResult::RolledBack(outcome);
     };
 
+    // Validate the local counter before the irreversible commit. An overflow
+    // must not fabricate a rollback after a successful commit.
+    let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
+        let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
+        return match transaction.rollback().await {
+            Ok(()) => AttemptResult::RolledBack(outcome),
+            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+        };
+    };
     match transaction
         .commit_with_component_state(counts, accepted, component_state)
         .await
     {
         Ok(receipt) => {
-            let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
-                return AttemptResult::RolledBack(ChunkExecutionOutcome::Failed(
-                    ChunkFailure::Count,
-                ));
-            };
             state.skip_counts = next_skips;
             state.no_rollback_count = state
                 .no_rollback_count
                 .saturating_add(accepted.no_rollbacks());
-            // The commit that advanced the checkpoint superseded every retry
-            // key of the previous generation, so the durable clear is already
-            // authoritative and this only prunes process-local bookkeeping.
-            if let Some(fault) = components.fault {
-                let _ = fault.state().clear_resolved().await;
-            }
             AttemptResult::Committed { counts, receipt }
         }
         Err(
             ChunkTransactionError::NotCommitted | ChunkTransactionError::ComponentStateUnsupported,
         ) => {
             let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::TransactionCommit);
-            if transaction.rollback().await.is_err() {
-                return AttemptResult::RollbackFailed(Some(outcome));
+            match transaction.rollback().await {
+                Ok(()) => {}
+                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+                    return AttemptResult::Unknown;
+                }
+                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
             }
             AttemptResult::RolledBack(outcome)
         }
@@ -2927,7 +3288,7 @@ where
 /// Rolls back, reserves the retry ordinal durably, then waits for backoff.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the retry scope needs components, scope, buffer, state, transaction, request, and events"
+    reason = "retry needs components, scope, buffer, state, transaction, request, events, and policy lifecycle"
 )]
 async fn schedule_retry<I, O, E, P, W>(
     components: &Components<'_, I, O, P, W>,
@@ -2937,6 +3298,7 @@ async fn schedule_retry<I, O, E, P, W>(
     transaction: &mut dyn ChunkTransaction,
     request: RetryRequest,
     emit: &mut E,
+    policy_attempt: &mut CompletionPolicyAttempt<'_>,
 ) -> AttemptResult
 where
     I: Send + Sync,
@@ -2950,10 +3312,35 @@ where
             ChunkFailure::RetryReservation,
         ));
     };
-    if transaction.rollback().await.is_err() {
-        return AttemptResult::RollbackFailed(None);
+    match transaction.rollback().await {
+        Ok(()) => {}
+        Err(ChunkTransactionError::CommitOutcomeUnknown) => {
+            return AttemptResult::Unknown;
+        }
+        Err(_) => return AttemptResult::RollbackFailed(None),
     }
-    if scope.stop.is_stop_requested() {
+    // Rollback is known even if retry cleanup, reservation, callbacks, or
+    // backoff are dropped. Publish the confirmed rollback event before awaiting
+    // them so future cancellation cannot suppress `ChunkRolledBack`.
+    policy_attempt.record(ChunkAttemptOutcome::RolledBack);
+    state.attempt_rollback_emitted = true;
+    emit(ChunkRuntimeEvent::RolledBack(scope.sequence));
+    let listener_context =
+        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
+
+    // A replay can fail at a different operation. End its previously
+    // entered retry callback scope before opening another one.
+    if let Some(outcome) =
+        close_pending_retry(components, listener_context, &mut buffer.retry, state).await
+    {
+        return if scope.retry_stop.is_stop_requested() {
+            AttemptResult::RolledBackStopped(outcome)
+        } else {
+            AttemptResult::RolledBack(outcome)
+        };
+    }
+
+    if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
 
@@ -2963,8 +3350,15 @@ where
         request.fault.category(),
         request.ordinal,
     );
-    match fault_runtime.state().reserve(reservation).await {
-        Ok(()) => {}
+    match fault_runtime
+        .state()
+        .reserve_with_rollback_accounting(reservation)
+        .await
+    {
+        Ok(accounted) => state.reservation_rollback_accounted = accounted,
+        Err(crate::FaultStateError::ReservationCommitUnknown) => {
+            return AttemptResult::RolledBackReservationUnknown;
+        }
         Err(crate::FaultStateError::CapacityExhausted { .. }) => {
             return AttemptResult::RolledBack(ChunkExecutionOutcome::Failed(
                 ChunkFailure::RetryStateExhausted,
@@ -2976,7 +3370,6 @@ where
             ));
         }
     }
-    state.rollback_count = state.rollback_count.saturating_add(1);
     state.retry_counts = state.retry_counts.increment(request.phase);
     emit(ChunkRuntimeEvent::Fault(
         FaultRuntimeEvent::new(
@@ -2996,22 +3389,27 @@ where
         .with_summary(request.fault.summary()),
     ));
 
-    let listener_context = scope.listener_context();
     let before = components
         .item_listeners
         .before_retry(request.fault, listener_context)
         .await;
-    if let Some(failure) = before.failure() {
-        state.item_listener_failures.push(failure);
-        return AttemptResult::RolledBack(item_listener_outcome(failure.kind()));
-    }
     buffer.retry = Some(PendingRetry {
         key: request.key,
         fault: request.fault,
         entered: before.entered(),
+        completion: RetryOutcome::Cancelled,
     });
+    if let Some(failure) = before.failure() {
+        state.item_listener_failures.push(failure);
+        let outcome = item_listener_outcome(failure.kind());
+        return if scope.retry_stop.is_stop_requested() {
+            AttemptResult::RolledBackStopped(outcome)
+        } else {
+            AttemptResult::RolledBack(outcome)
+        };
+    }
 
-    if scope.stop.is_stop_requested() {
+    if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
     emit(ChunkRuntimeEvent::Fault(
@@ -3025,7 +3423,7 @@ where
     ));
     if fault_runtime
         .sleeper()
-        .sleep(request.delay, scope.stop)
+        .sleep(request.delay, scope.retry_stop)
         .await
         == BackoffOutcome::Stopped
     {
@@ -3040,9 +3438,12 @@ where
         ));
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
-    if scope.stop.is_stop_requested() {
+    if scope.retry_stop.is_stop_requested() {
         return AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped);
     }
+    // The terminal RolledBack path counts its own rollback. Only a replay
+    // accounts for the rollback here, so cancellation cannot count twice.
+    state.rollback_count = state.rollback_count.saturating_add(1);
     AttemptResult::Replay
 }
 
@@ -3069,6 +3470,46 @@ where
     let first = failures.first().copied()?;
     state.item_listener_failures.extend(failures);
     Some(item_listener_outcome(first.kind()))
+}
+
+/// Closes the entered retry scope with its actual re-invocation disposition.
+async fn close_pending_retry<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    listener_context: ItemListenerContext<'_>,
+    retry: &mut Option<PendingRetry>,
+    state: &mut ExecutionState,
+) -> Option<ChunkExecutionOutcome>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    let pending = retry.as_ref()?;
+    let (key, completion) = (pending.key, pending.completion);
+    complete_retry(components, listener_context, retry, state, key, completion).await
+}
+
+async fn report_pending_retry_exit<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    context: ItemListenerContext<'_>,
+    retry: &mut Option<PendingRetry>,
+    mut state: ExecutionState,
+    outcome: ChunkExecutionOutcome,
+) -> ChunkExecutionReport
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    let listener_outcome = close_pending_retry(components, context, retry, &mut state).await;
+    if outcome == ChunkExecutionOutcome::Stopped
+        && let Some(failure) = listener_outcome
+    {
+        return state.report(failure, Some(outcome));
+    }
+    state.report(outcome, None)
 }
 
 /// Decides one fault and runs the exhaustion callback when the budget is spent.
@@ -3486,15 +3927,14 @@ fn invoke_completion_policy_end(
 /// without the runtime later owing a matching `end_chunk`.
 ///
 /// Dropping an attempt that began successfully but was never explicitly
-/// [`finish`](Self::finish)ed -- reachable only by a future bug in this
-/// module, never by any call path today -- still invokes `end_chunk`, with
-/// [`ChunkAttemptOutcome::Unknown`] standing in for whatever outcome was
-/// never reported. A missed call site therefore fails safe (a possibly
-/// imprecise outcome) rather than silently leaking the lifecycle.
+/// [`finish`](Self::finish)ed (including cancellation during async cleanup)
+/// still invokes `end_chunk` with its last recorded disposition, or
+/// [`ChunkAttemptOutcome::Unknown`] if no disposition was established.
 struct CompletionPolicyAttempt<'a> {
     policy: Option<&'a dyn CompletionPolicy>,
     began: bool,
     finished: bool,
+    disposition: Option<ChunkAttemptOutcome>,
 }
 
 impl<'a> CompletionPolicyAttempt<'a> {
@@ -3512,6 +3952,7 @@ impl<'a> CompletionPolicyAttempt<'a> {
             policy,
             began,
             finished: false,
+            disposition: None,
         }
     }
 
@@ -3524,6 +3965,7 @@ impl<'a> CompletionPolicyAttempt<'a> {
             policy,
             began: false,
             finished: false,
+            disposition: None,
         }
     }
 
@@ -3532,6 +3974,11 @@ impl<'a> CompletionPolicyAttempt<'a> {
     /// all, which also leaves nothing owed but is not a failure.
     const fn begin_panicked(&self) -> bool {
         self.policy.is_some() && !self.began
+    }
+
+    /// Records an established disposition before any further suspension.
+    fn record(&mut self, outcome: ChunkAttemptOutcome) {
+        self.disposition = Some(outcome);
     }
 
     /// Calls `end_chunk` with `outcome`, exactly once, only when this
@@ -3554,6 +4001,9 @@ impl Drop for CompletionPolicyAttempt<'_> {
         if self.finished || !self.began {
             return;
         }
-        let _ = invoke_completion_policy_end(self.policy, ChunkAttemptOutcome::Unknown);
+        let _ = invoke_completion_policy_end(
+            self.policy,
+            self.disposition.unwrap_or(ChunkAttemptOutcome::Unknown),
+        );
     }
 }

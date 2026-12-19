@@ -2,6 +2,9 @@
 
 #![allow(clippy::panic)]
 
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
+
 use std::error::Error;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -965,5 +968,419 @@ async fn repeated_split_runs_leave_no_active_branch() -> Result<(), Box<dyn Erro
     for _ in 0..32 {
         assert_eq!(normalized_success("split-repeat", 4).await?, baseline);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_unknown_survives_sibling_diagnostic_failure() -> Result<(), Box<dyn Error>> {
+    for (first_unknown, reject_job) in [(false, false), (true, false), (true, true)] {
+        let name = JobName::new("split-unknown-sibling-error")?;
+        let plan = split_plan_with(
+            &name,
+            &["first", "second"],
+            1,
+            LocalFailurePolicy::DrainSiblings,
+        )?;
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let job = FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                NodeId::new("prepare")?,
+                concrete_step("prepare", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("first")?,
+                factory(
+                    "first",
+                    Arc::clone(&first_calls),
+                    if first_unknown {
+                        Outcome::Unknown
+                    } else {
+                        Outcome::Complete
+                    },
+                )?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("second")?,
+                factory("second", Arc::clone(&second_calls), Outcome::FailOnce)?,
+            )?;
+
+        let (clock, ids, repository) = infrastructure();
+        let unavailable = failure_ids::WithoutFailureIds(ids.as_ref());
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), &unavailable);
+        let (_, stop) = StopSource::new();
+
+        if reject_job {
+            repository.inject_next_job_terminal_commit_failure();
+        }
+        let result = launcher.launch(&job, &JobParameters::new(), &stop).await;
+
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+        if reject_job {
+            let Err(FlowRuntimeError::UnknownJobFinalization {
+                job_execution_id,
+                confirmed_unknown: true,
+                prior: Some(prior),
+                cause,
+                ..
+            }) = result
+            else {
+                return Err("job rejection discarded split UNKNOWN evidence".into());
+            };
+            assert_eq!(
+                *cause,
+                FlowRuntimeError::Repository(RepositoryError::Unavailable)
+            );
+            assert!(
+                matches!(*prior, FlowRuntimeError::SplitSiblingUnknown { diagnostic: None, sibling }
+                if matches!(*sibling, FlowRuntimeError::Repository(RepositoryError::Identifier(_))))
+            );
+            let mut unit = repository.begin().await?;
+            let durable = unit
+                .get_job_execution(job_execution_id)
+                .await?
+                .ok_or("job missing")?;
+            let branch_execution = unit
+                .flow_step_execution(job_execution_id, &NodeId::new("first")?)
+                .await?
+                .ok_or("UNKNOWN branch missing")?;
+            assert_eq!(durable.metadata().status(), BatchStatus::Started);
+            assert_eq!(branch_execution.metadata().status(), BatchStatus::Unknown);
+            unit.rollback().await?;
+            assert!(matches!(
+                launcher.launch(&job, &JobParameters::new(), &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Started,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        } else if first_unknown {
+            assert!(matches!(
+                result,
+                Err(FlowRuntimeError::SplitSiblingUnknown { diagnostic: None, sibling })
+                    if matches!(
+                        sibling.as_ref(),
+                        FlowRuntimeError::Repository(RepositoryError::Identifier(_))
+                    )
+            ));
+
+            assert!(matches!(
+                launcher.launch(&job, &JobParameters::new(), &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Unknown,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(FlowRuntimeError::Repository(RepositoryError::Identifier(_)))
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+struct FailAfterBranchCommit<'a> {
+    inner: &'a InMemoryJobRepository,
+    armed: std::sync::atomic::AtomicBool,
+    failures: AtomicUsize,
+}
+
+impl JobRepository for FailAfterBranchCommit<'_> {
+    fn connection_capacity(&self) -> u32 {
+        self.inner.connection_capacity()
+    }
+
+    fn descriptor(&self) -> RepositoryDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Box<dyn RepositoryUnitOfWork + 'a>, RepositoryError>> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(RepositoryError::Unavailable) })
+        } else {
+            self.inner.begin()
+        }
+    }
+}
+
+impl oxide_batch::FlowEventSink for FailAfterBranchCommit<'_> {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
+            && event.source_node_id().as_str() == "first"
+        {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_committed_unknown_survives_reload_failure() -> Result<(), Box<dyn Error>> {
+    for unknown in [false, true] {
+        let name = JobName::new("split-postcommit-reload-failure")?;
+        let plan = split_plan_with(
+            &name,
+            &["first", "second"],
+            1,
+            LocalFailurePolicy::DrainSiblings,
+        )?;
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let job = FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                NodeId::new("prepare")?,
+                concrete_step("prepare", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("first")?,
+                factory(
+                    "first",
+                    Arc::clone(&calls),
+                    if unknown {
+                        Outcome::Unknown
+                    } else {
+                        Outcome::Complete
+                    },
+                )?,
+            )?
+            .with_split_tasklet_factory(
+                NodeId::new("second")?,
+                factory("second", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+            )?;
+
+        let (clock, ids, repository) = infrastructure();
+        let injected = FailAfterBranchCommit {
+            inner: &repository,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+        };
+
+        let launcher =
+            FlowLauncher::new(&injected, clock.as_ref(), ids.as_ref()).with_event_sink(&injected);
+
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+
+        let error = launcher
+            .launch(&job, &parameters, &stop)
+            .await
+            .err()
+            .ok_or("reload unexpectedly succeeded")?;
+
+        assert_eq!(injected.failures.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        if unknown {
+            assert!(matches!(
+                launcher.launch(&job, &parameters, &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive {
+                        status: BatchStatus::Unknown,
+                        ..
+                    }
+                ))
+            ));
+
+            assert!(matches!(
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<FlowRuntimeError>()),
+                Some(FlowRuntimeError::Repository(RepositoryError::Unavailable))
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                FlowRuntimeError::Repository(RepositoryError::Unavailable)
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+struct SplitCompleteRepeatPolicy;
+
+impl oxide_batch::RepeatPolicy for SplitCompleteRepeatPolicy {
+    fn decide<'a>(
+        &'a self,
+        _context: oxide_batch::RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<oxide_batch::RepeatPolicyOutcome, oxide_batch::RepeatCallbackError>>
+    {
+        Box::pin(async {
+            let state = oxide_batch::ExecutionContext::from_json(
+                br#"{"format":"oxide-batch.execution-context","format_version":1,"schema":"test.repeat","schema_version":1,"payload":{}}"#,
+                oxide_batch::StateLimits::default(),
+            )
+            .map_err(|_| oxide_batch::RepeatCallbackError::new())?;
+            Ok(oxide_batch::RepeatPolicyOutcome::complete_with(state))
+        })
+    }
+}
+
+struct SplitFailAfterRepeatInterceptor;
+
+impl oxide_batch::RepeatInterceptor for SplitFailAfterRepeatInterceptor {
+    fn before<'a>(
+        &'a self,
+        _context: oxide_batch::RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::RepeatCallbackError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after<'a>(
+        &'a self,
+        _context: oxide_batch::RepeatContext<'a>,
+        _outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::RepeatCallbackError>> {
+        Box::pin(async { Err(oxide_batch::RepeatCallbackError::new()) })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn split_sibling_unknown_preserves_repeat_unwind_diagnostic_alongside_sibling_error()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::{
+        FlowFailure, RepeatDefinition, RepeatId, RepeatInterceptorDefinition, RepeatInterceptorId,
+        RepeatInterceptorKind, RepeatInterceptorRegistration, RepeatPolicyConfiguration,
+        RepeatPolicyDefinition, RepeatPolicyKind, RepeatPolicyRegistration,
+        RepeatRuntimeRegistration, RepeatStateSchema, StateSchemaId, StateSchemaVersion,
+    };
+
+    let name = JobName::new("split-sibling-unknown-repeat-diagnostic")?;
+    let prepare = NodeId::new("prepare")?;
+    let split = NodeId::new("split")?;
+    let join = NodeId::new("join")?;
+    let first = NodeId::new("first")?;
+    let second = NodeId::new("second")?;
+
+    let repeat_def = RepeatDefinition::new(
+        RepeatId::new("split-repeat")?,
+        RepeatPolicyDefinition::new(
+            RepeatPolicyKind::new("test-complete")?,
+            ComponentRevision::new("repeat-policy-v1")?,
+            RepeatPolicyConfiguration::new("complete")?,
+        ),
+        vec![RepeatInterceptorDefinition::new(
+            RepeatInterceptorId::new("entry")?,
+            RepeatInterceptorKind::new("test-fail-after")?,
+            ComponentRevision::new("repeat-interceptor-v1")?,
+        )],
+        RepeatStateSchema::new(
+            StateSchemaId::new("test.repeat")?,
+            StateSchemaVersion::new(1)?,
+        ),
+    )?;
+    let repeat_reg = RepeatRuntimeRegistration::new(
+        RepeatId::new("split-repeat")?,
+        RepeatPolicyRegistration::new(
+            RepeatPolicyKind::new("test-complete")?,
+            ComponentRevision::new("repeat-policy-v1")?,
+            RepeatPolicyConfiguration::new("complete")?,
+            Arc::new(SplitCompleteRepeatPolicy),
+        ),
+        vec![RepeatInterceptorRegistration::new(
+            RepeatInterceptorId::new("entry")?,
+            RepeatInterceptorKind::new("test-fail-after")?,
+            ComponentRevision::new("repeat-interceptor-v1")?,
+            Arc::new(SplitFailAfterRepeatInterceptor),
+        )],
+    );
+
+    let first_branch = FlowGraph::new(first.clone())
+        .with_node(FlowNode::step(
+            StepNode::new(
+                first.clone(),
+                StepName::new("first")?,
+                StepComponents::Tasklet(ComponentRevision::new("first-v1")?),
+            )
+            .with_repeat_definition(repeat_def),
+        ))
+        .with_sequence(first.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let second_branch = FlowGraph::new(second.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            second.clone(),
+            StepName::new("second")?,
+            StepComponents::Tasklet(ComponentRevision::new("second-v1")?),
+        )))
+        .with_sequence(second.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            prepare.clone(),
+            StepName::new("prepare")?,
+            StepComponents::Tasklet(ComponentRevision::new("prepare-v1")?),
+        )))
+        .with_node(FlowNode::split(
+            SplitNode::new(
+                split.clone(),
+                vec![
+                    SplitBranch::flow(first_branch),
+                    SplitBranch::flow(second_branch),
+                ],
+                join.clone(),
+                SplitBudget::new(1, 2)?,
+            )
+            .with_failure_policy(LocalFailurePolicy::DrainSiblings),
+        ))
+        .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_sequence(prepare.clone(), FlowTarget::Node(split))?
+        .with_sequence(join, FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+
+    let job = FlowJob::new(name, plan)?
+        .with_tasklet_step(
+            prepare,
+            concrete_step("prepare", Arc::new(AtomicUsize::new(0)), Outcome::Complete)?,
+        )?
+        .with_tasklet_step(
+            first.clone(),
+            concrete_step("first", Arc::new(AtomicUsize::new(0)), Outcome::Unknown)?,
+        )?
+        .with_repeat_registration(first.clone(), repeat_reg)?
+        .with_tasklet_step(
+            second,
+            concrete_step("second", Arc::new(AtomicUsize::new(0)), Outcome::FailOnce)?,
+        )?;
+
+    let (clock, ids, repository) = infrastructure();
+    let exhausted_ids = failure_ids::WithoutFailureIds(ids.as_ref());
+    let (_, stop) = StopSource::new();
+
+    let result = FlowLauncher::new(&repository, clock.as_ref(), &exhausted_ids)
+        .launch(&job, &JobParameters::new(), &stop)
+        .await;
+    let Err(FlowRuntimeError::SplitSiblingUnknown {
+        diagnostic,
+        sibling,
+    }) = result
+    else {
+        return Err(format!("expected SplitSiblingUnknown, got {result:?}").into());
+    };
+    assert!(
+        matches!(
+            diagnostic.as_deref(),
+            Some(FlowFailure::Repeat { node, .. }) if node == &first
+        ),
+        "expected UNKNOWN branch repeat diagnostic, got {diagnostic:?}"
+    );
+    assert!(matches!(
+        sibling.as_ref(),
+        FlowRuntimeError::Repository(RepositoryError::Identifier(_))
+    ));
     Ok(())
 }

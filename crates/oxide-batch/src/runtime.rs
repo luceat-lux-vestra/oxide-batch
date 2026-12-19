@@ -742,6 +742,36 @@ impl LaunchReport {
 pub enum LaunchError {
     /// Metadata creation, transition, or commit failed.
     Repository(RepositoryError),
+    /// A commit acknowledgement was lost and fresh inspection also failed.
+    CommitReconciliation {
+        /// Failure encountered while inspecting the ambiguous commit.
+        cause: Box<LaunchError>,
+    },
+    /// The step reported UNKNOWN but its terminal persistence is unconfirmed.
+    UnknownStepPersistence {
+        /// Step whose handler reported an uncertain outcome.
+        step_execution_id: StepExecutionId,
+        /// Error preventing terminal confirmation.
+        cause: Box<LaunchError>,
+    },
+    /// Both the reported UNKNOWN step write and its job fence are unconfirmed.
+    UnknownStepJobFinalization {
+        /// Job whose UNKNOWN fence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Original typed UNKNOWN step persistence error.
+        prior: Box<LaunchError>,
+        /// Error preventing the job fence from being confirmed.
+        cause: Box<LaunchError>,
+    },
+    /// The step is durably UNKNOWN but job finalization is unconfirmed.
+    UnknownJobFinalization {
+        /// Job whose terminal persistence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Durably UNKNOWN step.
+        step_execution_id: StepExecutionId,
+        /// Error preventing terminal confirmation.
+        cause: Box<LaunchError>,
+    },
     /// The compiled plan could not route a produced exit outcome.
     Flow(FlowSelectionError),
     /// The launcher was given a plan it cannot execute.
@@ -762,6 +792,33 @@ impl fmt::Display for LaunchError {
             Self::Repository(error) => {
                 write!(formatter, "job repository operation failed: {error}")
             }
+            Self::CommitReconciliation { cause } => write!(
+                formatter,
+                "repository commit outcome is unknown and reconciliation failed: {cause}"
+            ),
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } => write!(
+                formatter,
+                "step {step_execution_id} reported UNKNOWN but terminal persistence was not confirmed: {cause}"
+            ),
+            Self::UnknownStepJobFinalization {
+                job_execution_id,
+                prior,
+                cause,
+            } => write!(
+                formatter,
+                "job {job_execution_id} UNKNOWN fence was not confirmed after {prior}: {cause}"
+            ),
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause,
+            } => write!(
+                formatter,
+                "job {job_execution_id} finalization was not confirmed after durable UNKNOWN step {step_execution_id}: {cause}"
+            ),
             Self::Flow(error) => write!(formatter, "compiled plan could not route: {error}"),
             Self::UnsupportedPlan => {
                 formatter.write_str("this launcher executes one-step compatibility plans only")
@@ -778,8 +835,52 @@ impl Error for LaunchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Repository(error) => Some(error),
+            Self::CommitReconciliation { cause }
+            | Self::UnknownStepPersistence { cause, .. }
+            | Self::UnknownJobFinalization { cause, .. }
+            | Self::UnknownStepJobFinalization { cause, .. } => Some(cause.as_ref()),
             Self::Flow(error) => Some(error),
             Self::UnsupportedPlan | Self::InvalidStopPollInterval | Self::ShuttingDown => None,
+        }
+    }
+}
+
+impl LaunchError {
+    fn reconciliation(self) -> Self {
+        Self::CommitReconciliation {
+            cause: Box::new(self),
+        }
+    }
+
+    fn step_persistence(
+        self,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn job_finalization(
+        self,
+        job_execution_id: JobExecutionId,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause: Box::new(self),
+            }
+        } else {
+            self
         }
     }
 }
@@ -1073,7 +1174,9 @@ impl<'a> JobLauncher<'a> {
                 .await?;
             let mut listener_failures = vec![failure];
             let mut original_outcome = None;
-            let after_job_failures = self.run_after_job(&job.listeners, context, outcome).await?;
+            let after_job_failures = self
+                .run_after_job(&job.listeners, context, outcome, true)
+                .await?;
             if !after_job_failures.is_empty() {
                 original_outcome = Some(outcome);
                 listener_failures.extend(after_job_failures);
@@ -1153,7 +1256,12 @@ impl<'a> JobLauncher<'a> {
         let mut outcome = provisional_outcome;
         let mut original_outcome = None;
         let mut listener_failures = self
-            .run_after_step(&job.step.listeners, context, outcome)
+            .run_after_step(
+                &job.step.listeners,
+                context,
+                outcome,
+                tasklet_failure.is_some(),
+            )
             .await?;
         if let Some(failure) = listener_failures.first()
             && outcome != TaskletExecutionOutcome::Unknown
@@ -1166,9 +1274,12 @@ impl<'a> JobLauncher<'a> {
             .first()
             .map(|failure| failure.summary())
             .or(tasklet_failure);
-        let durable_step = self.reload_step(started_step.id()).await?;
-        let step_execution = self
-            .finish_step(
+        let step_result = async {
+            let durable_step = self
+                .reload_step(started_step.id())
+                .await
+                .map_err(|error| error.step_persistence(started_step.id(), outcome))?;
+            self.finish_step(
                 &durable_step,
                 outcome,
                 step_failure,
@@ -1176,14 +1287,45 @@ impl<'a> JobLauncher<'a> {
                 terminal_rollback.load(Ordering::Acquire),
                 &graph.correlation,
             )
-            .await?;
+            .await
+            .map_err(|error| error.step_persistence(durable_step.id(), outcome))
+        }
+        .await;
+        let step_execution = match step_result {
+            Ok(execution) => execution,
+            Err(prior) if outcome == TaskletExecutionOutcome::Unknown => {
+                // Do not claim the step write succeeded. Fence the job using
+                // the handler's reported uncertainty, keeping both errors if
+                // the independent job write is also unconfirmed.
+                return match self
+                    .finish_job(&started_job, BatchStatus::Unknown, None, &graph.correlation)
+                    .await
+                {
+                    Ok(_) => Err(prior),
+                    Err(cause) => Err(LaunchError::UnknownStepJobFinalization {
+                        job_execution_id: started_job.id(),
+                        prior: Box::new(prior),
+                        cause: Box::new(cause),
+                    }),
+                };
+            }
+            Err(error) => return Err(error),
+        };
 
-        let after_job_failures = self.run_after_job(&job.listeners, context, outcome).await?;
+        let after_job_failures = self
+            .run_after_job(&job.listeners, context, outcome, step_failure.is_some())
+            .await
+            .map_err(|error| {
+                error.job_finalization(started_job.id(), step_execution.id(), outcome)
+            })?;
+        let job_listener_supersedes_step = !after_job_failures.is_empty()
+            && listener_failures.is_empty()
+            && outcome != TaskletExecutionOutcome::Unknown;
         if !after_job_failures.is_empty() {
             if original_outcome.is_none() && outcome != TaskletExecutionOutcome::Unknown {
                 original_outcome = Some(outcome);
             }
-            if listener_failures.is_empty() && outcome != TaskletExecutionOutcome::Unknown {
+            if job_listener_supersedes_step {
                 outcome = listener_failure_outcome(after_job_failures[0].kind());
             }
             listener_failures.extend(after_job_failures);
@@ -1192,18 +1334,19 @@ impl<'a> JobLauncher<'a> {
             .first()
             .map(|failure| failure.summary())
             .or(tasklet_failure);
+        // An after-job failure can supersede the outcome of an already
+        // committed step. Do not route that new outcome by the old step exit.
+        let job_status = if job_listener_supersedes_step {
+            Self::terminal_status(plan, outcome)?
+        } else {
+            Self::terminal_status_for_exit(plan, outcome, step_execution.metadata().exit_status())?
+        };
         let job_execution = self
-            .finish_job(
-                &started_job,
-                Self::terminal_status_for_exit(
-                    plan,
-                    outcome,
-                    step_execution.metadata().exit_status(),
-                )?,
-                job_failure,
-                &graph.correlation,
-            )
-            .await?;
+            .finish_job(&started_job, job_status, job_failure, &graph.correlation)
+            .await
+            .map_err(|error| {
+                error.job_finalization(started_job.id(), step_execution.id(), outcome)
+            })?;
 
         Ok(LaunchReport {
             instance: graph.instance,
@@ -1511,7 +1654,28 @@ impl<'a> JobLauncher<'a> {
         let job = unit
             .transition_job_execution(job.id(), job.version(), transition)
             .await?;
-        unit.commit().await?;
+        match unit.commit().await {
+            Ok(()) => {}
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                let mut inspection = self
+                    .repository
+                    .begin()
+                    .await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
+                let durable = inspection
+                    .get_job_execution(job.id())
+                    .await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
+                inspection
+                    .rollback()
+                    .await
+                    .map_err(|error| LaunchError::from(error).reconciliation())?;
+                if durable.as_ref() != Some(&job) {
+                    return Err(RepositoryError::CommitOutcomeUnknown.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.emit_event(job_event_kind(status), correlation, failure);
         Ok(job)
     }
@@ -1539,7 +1703,20 @@ impl<'a> JobLauncher<'a> {
         let step = unit
             .transition_step_execution(step.id(), step.version(), transition)
             .await?;
-        unit.commit().await?;
+        match unit.commit().await {
+            Ok(()) => {}
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                if self
+                    .reload_step(step.id())
+                    .await
+                    .map_err(LaunchError::reconciliation)?
+                    != step
+                {
+                    return Err(RepositoryError::CommitOutcomeUnknown.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.emit_final_event(outcome, correlation, failure);
         Ok(step)
     }
@@ -1647,16 +1824,27 @@ impl<'a> JobLauncher<'a> {
         listeners: &[Arc<dyn JobExecutionListener>],
         context: ListenerContext<'_>,
         outcome: TaskletExecutionOutcome,
+        existing_failure: bool,
     ) -> Result<Vec<ListenerFailure>, LaunchError> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_job(listener.as_ref(), context, outcome).await {
-                failures.push(self.listener_failure(
-                    ListenerPhase::AfterJob,
-                    index,
-                    kind,
-                    context,
-                )?);
+                match self.listener_failure(ListenerPhase::AfterJob, index, kind, context) {
+                    Ok(failure) => failures.push(failure),
+                    // Keep authoritative uncertainty or an allocated failure.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || existing_failure
+                            || !failures.is_empty() =>
+                    {
+                        self.emit_event(
+                            LifecycleEventKind::JobAfterListenerFailed,
+                            context.correlation(),
+                            None,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(failures)
@@ -1667,16 +1855,27 @@ impl<'a> JobLauncher<'a> {
         listeners: &[Arc<dyn StepExecutionListener>],
         context: ListenerContext<'_>,
         outcome: TaskletExecutionOutcome,
+        existing_failure: bool,
     ) -> Result<Vec<ListenerFailure>, LaunchError> {
         let mut failures = Vec::new();
         for (index, listener) in listeners.iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
-                failures.push(self.listener_failure(
-                    ListenerPhase::AfterStep,
-                    index,
-                    kind,
-                    context,
-                )?);
+                match self.listener_failure(ListenerPhase::AfterStep, index, kind, context) {
+                    Ok(failure) => failures.push(failure),
+                    // Keep authoritative uncertainty or an allocated failure.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || existing_failure
+                            || !failures.is_empty() =>
+                    {
+                        self.emit_event(
+                            LifecycleEventKind::StepAfterListenerFailed,
+                            context.correlation(),
+                            None,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(failures)

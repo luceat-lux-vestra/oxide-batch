@@ -79,8 +79,10 @@ impl<'a> ItemListenerContext<'a> {
 pub enum RetryOutcome {
     /// A re-invocation succeeded.
     Recovered,
-    /// A re-invocation failed again.
+    /// A re-invocation failed again or its success could not be established.
     Failed,
+    /// The reserved re-invocation was not performed or stopped before completion.
+    Cancelled,
 }
 
 /// Observes reader invocations for one item.
@@ -200,7 +202,14 @@ pub trait RetryListener: Send + Sync {
         ready_ok()
     }
 
-    /// Runs in reverse registration order after a re-invocation completes.
+    /// Unwinds entered retry callbacks in reverse registration order.
+    ///
+    /// Runs after the reserved re-invocation completes, or with
+    /// [`RetryOutcome::Cancelled`] when the reserved invocation never runs
+    /// (for example, when backoff is stopped, a replay cannot begin, or replay
+    /// filters or skips work before reaching that invocation). Cooperative
+    /// stop still unwinds entered callbacks; dropping the execution future may
+    /// interrupt the reverse pass before all entered callbacks run.
     fn after_retry<'a>(
         &'a self,
         fault: FaultDescriptor,

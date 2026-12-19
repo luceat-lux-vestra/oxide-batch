@@ -1548,6 +1548,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             let mut execution = decode_job_execution(&row)?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let collection = self.repository.collection(EXECUTIONS);
             let result = collection
                 .update_one(
@@ -1626,6 +1627,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             let mut execution = decode_step_execution(&row)?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let collection = self.repository.collection(STEPS);
             let result = collection
                 .update_one(

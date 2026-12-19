@@ -1301,6 +1301,20 @@ pub enum FlowFailure {
         /// Logical nested-job node.
         node: NodeId,
     },
+    /// A custom leaf could not safely admit work or reserve a retry.
+    CustomLeafRetryAdmission {
+        /// Logical custom-leaf node.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
+    /// A known terminal custom leaf could not retire its exact reservation.
+    CustomLeafRetryRetirement {
+        /// Logical custom-leaf node.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
     /// A custom leaf produced or inherited state outside its declared schema.
     CustomLeafState {
         /// Logical custom-leaf node.
@@ -1340,6 +1354,7 @@ pub struct FlowLaunchReport {
     decisions: Vec<FlowDecision>,
     outcome: FlowExecutionOutcome,
     listener_failures: Vec<ListenerFailure>,
+    unknown_failure: Option<FlowFailure>,
 }
 
 /// Stable, post-commit observations for the bounded flow runtime.
@@ -1354,6 +1369,10 @@ pub enum FlowEventKind {
     CompletedStepReused,
     /// The instance-wide logical-step start limit rejected another start.
     StartLimitExceeded,
+    /// An after-step listener failed without an available diagnostic identifier.
+    ///
+    /// This event does not imply an UNKNOWN step outcome.
+    StepAfterListenerFailed,
 }
 
 impl FlowEventKind {
@@ -1365,6 +1384,7 @@ impl FlowEventKind {
             Self::DecisionCommitted => crate::TelemetryEventKind::FlowDecisionCommitted,
             Self::CompletedStepReused => crate::TelemetryEventKind::FlowCompletedStepReused,
             Self::StartLimitExceeded => crate::TelemetryEventKind::StepStartLimitExceeded,
+            Self::StepAfterListenerFailed => crate::TelemetryEventKind::StepAfterListenerFailed,
         }
     }
 
@@ -1376,6 +1396,7 @@ impl FlowEventKind {
             Self::DecisionCommitted => "flow.decision_committed",
             Self::CompletedStepReused => "flow.completed_step_reused",
             Self::StartLimitExceeded => "step.start_limit_exceeded",
+            Self::StepAfterListenerFailed => "step.after_listener.failed",
         }
     }
 }
@@ -1523,6 +1544,15 @@ impl FlowLaunchReport {
     pub fn listener_failures(&self) -> &[ListenerFailure] {
         &self.listener_failures
     }
+
+    /// Borrows the selected redacted failure diagnostic for an unknown outcome,
+    /// if one was retained (for example, a failing repeat unwind callback).
+    ///
+    /// This diagnostic never changes the authoritative `Unknown` outcome.
+    #[must_use]
+    pub const fn unknown_failure(&self) -> Option<&FlowFailure> {
+        self.unknown_failure.as_ref()
+    }
 }
 
 /// A flow operation that could not produce a trustworthy final report.
@@ -1535,6 +1565,102 @@ pub enum FlowRuntimeError {
     Incrementer(crate::IncrementerError),
     /// A repository transaction failed.
     Repository(RepositoryError),
+    /// The source custom-leaf retry scope could not be cleared for upgrade.
+    DefinitionUpgradeRetirementBlocked {
+        /// Source node whose reservations must be reconciled before upgrading.
+        node: NodeId,
+        /// Value-redacted fault-state rejection.
+        error: crate::FaultStateError,
+    },
+    /// A commit acknowledgement was lost and fresh inspection also failed.
+    CommitReconciliation {
+        /// Failure encountered while inspecting the ambiguous commit.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// More than one parallel execution reported or confirmed uncertainty.
+    ParallelUncertainty {
+        /// Higher-priority uncertainty (confirmed before unconfirmed).
+        primary: Box<FlowRuntimeError>,
+        /// Other uncertainty that must not be discarded.
+        secondary: Box<FlowRuntimeError>,
+    },
+    /// A nested standalone launch could not confirm its persistence.
+    NestedLaunchUncertainty {
+        /// Original standalone launch error, including child execution identity.
+        cause: Box<crate::LaunchError>,
+    },
+    /// A nested child was unresolved, but parent job finalization also failed.
+    NestedUnresolvedFinalization {
+        /// Original unresolved child error, including the observed status.
+        prior: Box<FlowRuntimeError>,
+        /// Error preventing parent finalization.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// A step reported UNKNOWN, but its terminal persistence was not confirmed.
+    ///
+    /// The execution must not be replayed or treated as durably terminal.
+    UnknownStepPersistence {
+        /// Execution whose handler reported uncertainty.
+        step_execution_id: StepExecutionId,
+        /// Original value-redacted flow diagnostic, when available.
+        diagnostic: Option<Box<FlowFailure>>,
+        /// Error preventing confirmation of the terminal record.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// A durable UNKNOWN child was observed, but parent finalization failed.
+    UnknownPartitionFinalization {
+        /// Parent step whose terminal persistence was not confirmed.
+        step_execution_id: StepExecutionId,
+        /// Original worker error, when present.
+        prior: Option<Box<FlowRuntimeError>>,
+        /// Error preventing parent finalization.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// An UNKNOWN job disposition was selected, but finalization was not confirmed.
+    UnknownJobFinalization {
+        /// Job whose terminal persistence could not be confirmed.
+        job_execution_id: JobExecutionId,
+        /// Whether an exact durable UNKNOWN child or step was observed.
+        confirmed_unknown: bool,
+        /// Original parallel or nested execution error, when present.
+        prior: Option<Box<FlowRuntimeError>>,
+        /// Original value-redacted flow diagnostic, when available.
+        diagnostic: Option<Box<FlowFailure>>,
+        /// Error preventing job finalization.
+        cause: Box<FlowRuntimeError>,
+    },
+    /// A split observed a durable UNKNOWN branch and a sibling error.
+    ///
+    /// The job must be finalized as UNKNOWN rather than reporting a
+    /// complete split aggregate.
+    SplitSiblingUnknown {
+        /// Original value-redacted diagnostic from the selected UNKNOWN branch, when available.
+        diagnostic: Option<Box<FlowFailure>>,
+        /// Original error from the sibling execution.
+        sibling: Box<FlowRuntimeError>,
+    },
+    /// A split observed an unresolved (not confirmed UNKNOWN) nested child
+    /// alongside a sibling error. The parent must still fail closed.
+    SplitSiblingUnresolved {
+        /// Original error from the sibling execution.
+        sibling: Box<FlowRuntimeError>,
+    },
+    /// A split observed a custom-leaf retry retirement failure alongside a
+    /// sibling error.
+    SplitSiblingRetirementFailure {
+        /// Logical custom-leaf node whose reservation could not be retired.
+        node: NodeId,
+        /// Value-redacted fault-state rejection from retirement.
+        error: crate::FaultStateError,
+        /// Original error from the sibling execution.
+        sibling: Box<FlowRuntimeError>,
+    },
+    /// A durable UNKNOWN child was observed before a secondary
+    /// parallel execution or state-reload error.
+    ParallelChildUnknown {
+        /// The secondary error, without a fabricated aggregate result.
+        cause: Box<FlowRuntimeError>,
+    },
     /// The decision sequence exceeded `u64`.
     DecisionSequenceExhausted,
     /// A facade count could not be represented safely.
@@ -1569,8 +1695,10 @@ pub enum FlowRuntimeError {
     },
     /// A durable ambiguous child blocks assignment and parent aggregation.
     UnresolvedPartitionOutcome {
-        /// Parent partitioned step execution left non-terminal.
+        /// Parent partitioned step execution blocked by uncertainty.
         step_execution_id: StepExecutionId,
+        /// Original value-redacted diagnostic from the selected UNKNOWN worker, when available.
+        diagnostic: Option<Box<FlowFailure>>,
     },
     /// The application partitioner failed before a complete plan committed.
     PartitionerRejected {
@@ -1609,6 +1737,90 @@ impl fmt::Display for FlowRuntimeError {
             Self::Repository(error) => {
                 write!(formatter, "flow repository operation failed: {error}")
             }
+            Self::DefinitionUpgradeRetirementBlocked { node, error } => write!(
+                formatter,
+                "definition upgrade blocked by source custom-leaf retry state at {}: {error}",
+                node.as_str()
+            ),
+            Self::CommitReconciliation { cause } => write!(
+                formatter,
+                "repository commit outcome is unknown and reconciliation failed: {cause}"
+            ),
+            Self::ParallelUncertainty { primary, secondary } => write!(
+                formatter,
+                "parallel uncertainty: {primary}; additional uncertainty: {secondary}"
+            ),
+            Self::NestedLaunchUncertainty { cause } => {
+                write!(formatter, "nested launch persistence is uncertain: {cause}")
+            }
+            Self::NestedUnresolvedFinalization { prior, cause } => write!(
+                formatter,
+                "nested child is unresolved: {prior}; parent finalization failed: {cause}"
+            ),
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+                ..
+            } => write!(
+                formatter,
+                "step {step_execution_id} reported UNKNOWN but terminal persistence was not confirmed: {cause}"
+            ),
+            Self::UnknownPartitionFinalization {
+                step_execution_id,
+                prior,
+                cause,
+            } => {
+                write!(
+                    formatter,
+                    "partition parent {step_execution_id} finalization was not confirmed after durable UNKNOWN: {cause}"
+                )?;
+                if let Some(prior) = prior {
+                    write!(formatter, "; original error: {prior}")?;
+                }
+                Ok(())
+            }
+            Self::UnknownJobFinalization {
+                job_execution_id,
+                confirmed_unknown,
+                prior,
+                cause,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    "job {job_execution_id} UNKNOWN finalization was not confirmed (durable UNKNOWN evidence: {confirmed_unknown}): {cause}"
+                )?;
+                if let Some(prior) = prior {
+                    write!(formatter, "; original error: {prior}")?;
+                }
+                Ok(())
+            }
+            Self::SplitSiblingUnknown { sibling, .. } => {
+                write!(
+                    formatter,
+                    "split contains an UNKNOWN branch and a sibling error: {sibling}"
+                )
+            }
+            Self::SplitSiblingUnresolved { sibling } => {
+                write!(
+                    formatter,
+                    "split contains an unresolved nested child and a sibling error: {sibling}"
+                )
+            }
+            Self::SplitSiblingRetirementFailure {
+                node,
+                error,
+                sibling,
+            } => {
+                write!(
+                    formatter,
+                    "split custom-leaf {} retry retirement failed ({error}) alongside a sibling error: {sibling}",
+                    node.as_str()
+                )
+            }
+            Self::ParallelChildUnknown { cause } => {
+                write!(formatter, "parallel child is UNKNOWN: {cause}")
+            }
             Self::DecisionSequenceExhausted => {
                 formatter.write_str("flow decision sequence is exhausted")
             }
@@ -1637,7 +1849,9 @@ impl fmt::Display for FlowRuntimeError {
                 formatter,
                 "flow requires {required} repository connections but only {configured} are configured"
             ),
-            Self::UnresolvedPartitionOutcome { step_execution_id } => write!(
+            Self::UnresolvedPartitionOutcome {
+                step_execution_id, ..
+            } => write!(
                 formatter,
                 "partition parent step execution {step_execution_id} is blocked by an unknown child outcome"
             ),
@@ -1690,6 +1904,18 @@ impl Error for FlowRuntimeError {
             Self::Job(error) => Some(error),
             Self::Incrementer(error) => Some(error),
             Self::Repository(error) => Some(error),
+            Self::DefinitionUpgradeRetirementBlocked { error, .. } => Some(error),
+            Self::CommitReconciliation { cause }
+            | Self::NestedUnresolvedFinalization { cause, .. }
+            | Self::UnknownStepPersistence { cause, .. }
+            | Self::UnknownPartitionFinalization { cause, .. }
+            | Self::UnknownJobFinalization { cause, .. }
+            | Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
+            Self::NestedLaunchUncertainty { cause } => Some(cause.as_ref()),
+            Self::ParallelUncertainty { primary, .. } => Some(primary.as_ref()),
+            Self::SplitSiblingUnknown { sibling, .. }
+            | Self::SplitSiblingUnresolved { sibling }
+            | Self::SplitSiblingRetirementFailure { sibling, .. } => Some(sibling.as_ref()),
             Self::DecisionSequenceExhausted
             | Self::CountExhausted
             | Self::ShuttingDown
@@ -1701,6 +1927,286 @@ impl Error for FlowRuntimeError {
             | Self::PartitionerRejected { .. }
             | Self::ScopeResolution { .. }
             | Self::ScopeConstruction { .. } => None,
+        }
+    }
+}
+
+impl FlowRuntimeError {
+    fn step_persistence(
+        self,
+        step_execution_id: StepExecutionId,
+        outcome: TaskletExecutionOutcome,
+        diagnostic: Option<FlowFailure>,
+    ) -> Self {
+        if outcome == TaskletExecutionOutcome::Unknown {
+            Self::UnknownStepPersistence {
+                step_execution_id,
+                diagnostic: diagnostic.map(Box::new),
+                cause: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn reconciliation(self) -> Self {
+        Self::CommitReconciliation {
+            cause: Box::new(self),
+        }
+    }
+
+    fn merge_parallel_error(prior: Option<Self>, error: Self) -> Self {
+        let Some(prior) = prior else {
+            return error;
+        };
+        let prior_priority = prior.uncertainty_priority();
+        let error_priority = error.uncertainty_priority();
+        if prior_priority > 0 && error_priority > 0 {
+            let (primary, secondary) = if error_priority > prior_priority {
+                (error, prior)
+            } else {
+                (prior, error)
+            };
+            Self::ParallelUncertainty {
+                primary: Box::new(primary),
+                secondary: Box::new(secondary),
+            }
+        } else if error_priority > prior_priority {
+            error
+        } else {
+            prior
+        }
+    }
+
+    fn uncertainty_priority(&self) -> u8 {
+        if let Self::ParallelUncertainty { primary, .. } = self {
+            return primary.uncertainty_priority();
+        }
+        if let Self::SplitSiblingRetirementFailure { sibling, .. } = self {
+            return sibling.uncertainty_priority();
+        }
+        if self.carries_confirmed_unknown() {
+            2
+        } else {
+            u8::from(matches!(
+                self,
+                Self::UnknownStepPersistence { .. }
+                    | Self::UnknownJobFinalization {
+                        confirmed_unknown: false,
+                        ..
+                    }
+                    | Self::NestedUnresolvedFinalization { .. }
+                    | Self::SplitSiblingUnresolved { .. }
+                    | Self::NestedLaunchUncertainty { .. }
+                    | Self::CommitReconciliation { .. }
+                    | Self::Repository(
+                        RepositoryError::NestedJobChildUnresolved { .. }
+                            | RepositoryError::CommitOutcomeUnknown
+                    )
+            ))
+        }
+    }
+
+    // A handler's UNKNOWN is sufficient to fence the job even when the
+    // terminal step write is not confirmed. Do not promote this evidence to
+    // a confirmed durable step or partition result.
+    fn carries_reported_unknown(&self) -> bool {
+        match self {
+            Self::ParallelUncertainty { primary, secondary } => {
+                primary.carries_reported_unknown() || secondary.carries_reported_unknown()
+            }
+            Self::SplitSiblingUnresolved { sibling }
+            | Self::SplitSiblingRetirementFailure { sibling, .. } => {
+                sibling.carries_reported_unknown()
+            }
+            Self::UnknownStepPersistence { .. } => true,
+            Self::UnknownJobFinalization {
+                prior: Some(prior), ..
+            } => prior.carries_reported_unknown(),
+            Self::NestedLaunchUncertainty { cause } => matches!(
+                cause.as_ref(),
+                crate::LaunchError::UnknownStepPersistence { .. }
+                    | crate::LaunchError::UnknownStepJobFinalization { .. }
+            ),
+            _ => false,
+        }
+    }
+
+    fn requires_unresolved_nested_finalization(&self) -> bool {
+        match self {
+            Self::ParallelUncertainty { primary, secondary } => {
+                primary.requires_unresolved_nested_finalization()
+                    || secondary.requires_unresolved_nested_finalization()
+            }
+            Self::Repository(RepositoryError::NestedJobChildUnresolved { .. })
+            | Self::SplitSiblingUnresolved { .. } => true,
+            Self::SplitSiblingRetirementFailure { sibling, .. } => {
+                sibling.requires_unresolved_nested_finalization()
+            }
+            _ => false,
+        }
+    }
+
+    fn carries_confirmed_unknown(&self) -> bool {
+        if let Self::ParallelUncertainty { primary, .. } = self {
+            return primary.carries_confirmed_unknown();
+        }
+        if let Self::SplitSiblingRetirementFailure { sibling, .. } = self {
+            return sibling.carries_confirmed_unknown();
+        }
+        if let Self::NestedLaunchUncertainty { cause } = self {
+            return matches!(
+                cause.as_ref(),
+                crate::LaunchError::UnknownJobFinalization { .. }
+            );
+        }
+        matches!(
+            self,
+            Self::SplitSiblingUnknown { .. }
+                | Self::ParallelChildUnknown { .. }
+                | Self::UnknownPartitionFinalization { .. }
+                | Self::UnknownJobFinalization {
+                    confirmed_unknown: true,
+                    ..
+                }
+                | Self::UnresolvedPartitionOutcome { .. }
+                | Self::Repository(RepositoryError::NestedJobChildUnresolved {
+                    status: BatchStatus::Unknown,
+                    ..
+                })
+        )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod uncertainty_priority_tests {
+    use super::*;
+
+    #[test]
+    fn raw_commit_uncertainty_outranks_ordinary_error_in_either_order() {
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        for (first, second) in [
+            (ordinary.clone(), uncertain.clone()),
+            (uncertain.clone(), ordinary),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert_eq!(merged, uncertain);
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn unresolved_nested_split_retains_fail_closed_disposition_without_confirming_unknown() {
+        let unresolved = FlowRuntimeError::SplitSiblingUnresolved {
+            sibling: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [
+            (unresolved.clone(), uncertain.clone()),
+            (uncertain.clone(), unresolved.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.requires_unresolved_nested_finalization());
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn split_selection_retains_unknown_diagnostic_and_failed_precedence() {
+        let node = NodeId::new("leaf").expect("fixture node");
+        let diagnostic = FlowFailure::CustomLeafState { node: node.clone() };
+        let blocked = FlowFailure::CustomLeafRetryAdmission {
+            node,
+            error: crate::FaultStateError::StaleReservation,
+        };
+        let branch = |index, status, flow_failure| SplitBranchRun {
+            index,
+            confirmed_unknown: status == BatchStatus::Unknown,
+            status,
+            exit_status: ExitStatus::unknown(),
+            failure: None,
+            flow_failure,
+            states: Vec::new(),
+            step_executions: Vec::new(),
+            decisions: Vec::new(),
+            listener_failures: Vec::new(),
+        };
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, Some(diagnostic.clone())),
+            branch(2, BatchStatus::Unknown, Some(blocked.clone())),
+            branch(3, BatchStatus::Failed, Some(blocked.clone())),
+        ];
+        let selected =
+            select_split_branch(&branches, BatchStatus::Unknown).expect("an UNKNOWN branch");
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.flow_failure.as_ref(), Some(&diagnostic));
+
+        let branches = [
+            branch(0, BatchStatus::Failed, Some(diagnostic)),
+            branch(1, BatchStatus::Failed, Some(blocked)),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Failed)
+                .expect("a FAILED branch")
+                .index,
+            1
+        );
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, None),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Unknown)
+                .expect("an UNKNOWN branch")
+                .index,
+            0
+        );
+    }
+
+    #[test]
+    fn reported_unknown_survives_an_unrelated_commit_uncertainty_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            diagnostic: None,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let other = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [(reported.clone(), other.clone()), (other.clone(), reported)] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_reported_unknown());
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn parallel_uncertainty_retains_both_errors_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            diagnostic: None,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let confirmed = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+            diagnostic: None,
+        };
+        for (first, second) in [
+            (reported.clone(), confirmed.clone()),
+            (confirmed.clone(), reported.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_confirmed_unknown());
+            assert_eq!(
+                merged,
+                FlowRuntimeError::ParallelUncertainty {
+                    primary: Box::new(confirmed.clone()),
+                    secondary: Box::new(reported.clone()),
+                }
+            );
         }
     }
 }
@@ -1757,6 +2263,54 @@ impl From<FlowJobError> for FlowRuntimeError {
 impl From<crate::IncrementerError> for FlowRuntimeError {
     fn from(error: crate::IncrementerError) -> Self {
         Self::Incrementer(error)
+    }
+}
+
+enum NestedJobDisposition {
+    Terminal(Box<crate::NestedJobLink>),
+    Unresolved(BatchStatus),
+}
+
+struct ScopeError {
+    error: FlowRuntimeError,
+    /// True only when no step, nested child, or partition started by the scope
+    /// remains in an unconfirmed non-terminal state.
+    terminal_confirmed: bool,
+}
+
+impl ScopeError {
+    fn confirmed(error: FlowRuntimeError) -> Self {
+        let terminal_confirmed = error.uncertainty_priority() == 0;
+        Self {
+            error,
+            terminal_confirmed,
+        }
+    }
+
+    const fn new(error: FlowRuntimeError, terminal_confirmed: bool) -> Self {
+        Self {
+            error,
+            terminal_confirmed,
+        }
+    }
+
+    const fn unconfirmed(error: FlowRuntimeError) -> Self {
+        Self {
+            error,
+            terminal_confirmed: false,
+        }
+    }
+}
+
+impl From<FlowRuntimeError> for ScopeError {
+    fn from(error: FlowRuntimeError) -> Self {
+        Self::confirmed(error)
+    }
+}
+
+impl From<RepositoryError> for ScopeError {
+    fn from(error: RepositoryError) -> Self {
+        Self::confirmed(error.into())
     }
 }
 
@@ -1956,10 +2510,35 @@ impl<'a> FlowLauncher<'a> {
         job.validate()?;
         self.validate_repository_capabilities(job.compiled_plan())?;
         self.validate_repository_capacity(job.compiled_plan())?;
+        for registration in job.custom_leaves.values() {
+            if let Some(fault) = registration.fault_runtime() {
+                fault
+                    .state()
+                    .validate_custom_leaf(fault.policy().retry_state_limit())
+                    .map_err(|_| RepositoryError::Unavailable)?;
+            }
+        }
         let split_tasklets = job.materialize_split_tasklets()?;
+        // Reserve one real job-failure identifier before creating an attempt
+        // that may need to reject custom-leaf admission or retirement. Any
+        // job-level terminal failure may use it; only the selected terminal
+        // scope persists the summary, never a step or listener diagnostic.
+        let retry_boundary_id = if job
+            .custom_leaves
+            .values()
+            .any(|registration| registration.fault_runtime().is_some())
+        {
+            Some(
+                self.ids
+                    .next_failure_id()
+                    .map_err(RepositoryError::Identifier)?,
+            )
+        } else {
+            None
+        };
         let key = JobInstanceKey::new(job.name.clone(), parameters);
         let (instance, mut execution, attempt) = self
-            .create_job_execution(&key, &job.plan, parameters, upgrade)
+            .create_job_execution(&key, job, parameters, upgrade)
             .await?;
         let mut job_scope = match self
             .build_live_scope(
@@ -1974,7 +2553,8 @@ impl<'a> FlowLauncher<'a> {
         {
             Ok(scope) => scope,
             Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
+                let summary =
+                    self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
                 return Err(error);
@@ -2013,6 +2593,7 @@ impl<'a> FlowLauncher<'a> {
                 stop_token,
                 job_scope.as_ref(),
                 0,
+                retry_boundary_id,
             )
             .await;
         let job_cleanup = match job_scope.as_mut() {
@@ -2022,31 +2603,88 @@ impl<'a> FlowLauncher<'a> {
 
         let mut run = match run_result {
             Ok(run) => run,
-            Err(
-                error @ FlowRuntimeError::Repository(RepositoryError::NestedJobChildUnresolved {
-                    ..
-                }),
-            ) => {
-                // The restart attempt is already STARTED when a prior child
-                // is found unresolved. Preserve the durable ambiguity on the
-                // parent instead of leaving a misleading active execution.
-                self.finish_job(&execution, BatchStatus::Unknown, None)
-                    .await?;
-                return Err(error);
+            Err(scope_error) if scope_error.error.carries_confirmed_unknown() => {
+                let error = scope_error.error;
+                return match self
+                    .finish_job(&execution, BatchStatus::Unknown, None)
+                    .await
+                {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id: execution.id(),
+                        confirmed_unknown: true,
+                        prior: Some(Box::new(error)),
+                        diagnostic: None,
+                        cause: Box::new(cause),
+                    }),
+                };
             }
-            Err(error) if is_scope_assembly_failure(&error) => {
-                let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
+            Err(scope_error) if scope_error.error.carries_reported_unknown() => {
+                let error = scope_error.error;
+                // The failed step write is not success. Persist only the
+                // job's UNKNOWN fence; preserve the original typed error.
+                return match self
+                    .finish_job(&execution, BatchStatus::Unknown, None)
+                    .await
+                {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id: execution.id(),
+                        confirmed_unknown: false,
+                        prior: Some(Box::new(error)),
+                        diagnostic: None,
+                        cause: Box::new(cause),
+                    }),
+                };
+            }
+            Err(scope_error) if scope_error.error.requires_unresolved_nested_finalization() => {
+                let error = scope_error.error;
+                // Preserve the existing fail-closed parent disposition without
+                // claiming the unresolved child itself has a durable UNKNOWN.
+                return match self
+                    .finish_job(&execution, BatchStatus::Unknown, None)
+                    .await
+                {
+                    Ok(_) => Err(error),
+                    Err(cause) => Err(FlowRuntimeError::NestedUnresolvedFinalization {
+                        prior: Box::new(error),
+                        cause: Box::new(cause),
+                    }),
+                };
+            }
+            Err(scope_error) if is_scope_assembly_failure(&scope_error.error) => {
+                let summary =
+                    self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
                     .await?;
-                return Err(error);
+                return Err(scope_error.error);
             }
-            Err(error) => return Err(error),
+            Err(scope_error)
+                if scope_error.terminal_confirmed
+                    && matches!(
+                        scope_error.error,
+                        FlowRuntimeError::SplitSiblingRetirementFailure { .. }
+                    ) =>
+            {
+                let category = match &scope_error.error {
+                    FlowRuntimeError::SplitSiblingRetirementFailure { error, .. } => {
+                        fault_state_category(*error)
+                    }
+                    _ => FailureCategory::TransientInfrastructure,
+                };
+                let summary = self.job_failure_summary(category, retry_boundary_id)?;
+                self.finish_job(&execution, BatchStatus::Failed, Some(summary))
+                    .await?;
+                return Err(scope_error.error);
+            }
+            Err(scope_error) => return Err(scope_error.error),
         };
         if !job_cleanup.is_clean() && run.status == BatchStatus::Completed {
-            let failure = self.next_failure_summary(FailureCategory::UserComponent)?;
+            let failure =
+                self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
             run.status = BatchStatus::Failed;
             run.exit_status = ExitStatus::failed();
-            run.failure = Some(failure);
+            run.failure = Some(ScopeFailure::Allocated(failure));
             run.flow_failure = Some(FlowFailure::ScopedCleanup {
                 scope: ScopeKind::Job,
                 failures: job_cleanup.failures().len(),
@@ -2067,7 +2705,26 @@ impl<'a> FlowLauncher<'a> {
                 ));
             }
         };
-        let final_job = self.finish_job(&execution, run.status, run.failure).await?;
+        let failure = match run.failure {
+            Some(ScopeFailure::Deferred(category)) => {
+                Some(self.job_failure_summary(category, retry_boundary_id)?)
+            }
+            Some(ScopeFailure::Allocated(summary)) => Some(summary),
+            None => None,
+        };
+        let final_job = match self.finish_job(&execution, run.status, failure).await {
+            Ok(finished) => finished,
+            Err(cause) if run.status == BatchStatus::Unknown => {
+                return Err(FlowRuntimeError::UnknownJobFinalization {
+                    job_execution_id: execution.id(),
+                    confirmed_unknown: run.confirmed_unknown,
+                    prior: None,
+                    diagnostic: run.flow_failure.map(Box::new),
+                    cause: Box::new(cause),
+                });
+            }
+            Err(cause) => return Err(cause),
+        };
         Ok(FlowLaunchReport {
             instance,
             job_execution: final_job,
@@ -2075,6 +2732,11 @@ impl<'a> FlowLauncher<'a> {
             decisions: run.decisions,
             outcome,
             listener_failures: run.listener_failures,
+            unknown_failure: if run.status == BatchStatus::Unknown {
+                run.flow_failure
+            } else {
+                None
+            },
         })
     }
 
@@ -2091,7 +2753,8 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &'b StopToken,
         job_scope: Option<&'b crate::scope_live::LiveScope>,
         ordinal_base: usize,
-    ) -> BoxFuture<'b, Result<ScopeRun, FlowRuntimeError>> {
+        retry_boundary_id: Option<crate::FailureId>,
+    ) -> BoxFuture<'b, Result<ScopeRun, ScopeError>> {
         Box::pin(async move {
             let mut node_id = scope.entry().clone();
             let mut preceding: Option<FlowStepState> = None;
@@ -2120,6 +2783,7 @@ impl<'a> FlowLauncher<'a> {
                         node: node_id.clone(),
                     })
                 })?;
+                let mut source_failure_category = FailureCategory::UserComponent;
                 let (
                     transition_node,
                     observed,
@@ -2187,8 +2851,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure =
+                                        ScopeFailure::Deferred(FailureCategory::IllegalTransition);
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2203,7 +2867,7 @@ impl<'a> FlowLauncher<'a> {
                                         listener_failures,
                                     ));
                                 }
-                                Err(error) => return Err(error),
+                                Err(error) => return Err(ScopeError::confirmed(error)),
                             };
                             let correlation = correlation(
                                 &job.name,
@@ -2213,7 +2877,8 @@ impl<'a> FlowLauncher<'a> {
                                 compiled.step_name(),
                                 created.id(),
                                 ordinal_base.saturating_add(steps.len()),
-                            )?;
+                            )
+                            .map_err(ScopeError::unconfirmed)?;
                             let run = self
                                 .run_step(
                                     job,
@@ -2226,15 +2891,16 @@ impl<'a> FlowLauncher<'a> {
                                     job_scope,
                                     &correlation,
                                 )
-                                .await?;
+                                .await
+                                .map_err(ScopeError::unconfirmed)?;
                             listener_failures.extend(run.listener_failures);
                             steps.push(run.execution.clone());
                             if run.outcome == TaskletExecutionOutcome::Unknown {
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Unknown,
                                     ExitStatus::unknown(),
-                                    run.failure,
-                                    None,
+                                    run.failure.map(ScopeFailure::Allocated),
+                                    run.flow_failure,
                                     steps,
                                     decisions,
                                     states,
@@ -2278,7 +2944,7 @@ impl<'a> FlowLauncher<'a> {
                             .is_some_and(|state| !custom_leaf_state_matches(compiled, state))
                         {
                             let failure =
-                                self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                                ScopeFailure::Deferred(FailureCategory::InvalidDefinition);
                             return Ok(ScopeRun::terminal(
                                 BatchStatus::Failed,
                                 ExitStatus::failed(),
@@ -2292,9 +2958,76 @@ impl<'a> FlowLauncher<'a> {
                                 listener_failures,
                             ));
                         }
+                        let registration = job.custom_leaves.get(&node_id).ok_or_else(|| {
+                            FlowRuntimeError::Job(FlowJobError::MissingBinding {
+                                node: node_id.clone(),
+                            })
+                        })?;
+                        let reuse = historical.as_ref().is_some_and(|history| {
+                            history.execution().metadata().status() == BatchStatus::Completed
+                                && !compiled.start_controls().allow_start_if_complete()
+                        });
+                        if let Some(fault) = registration.fault_runtime() {
+                            let (scope, key, legacy_key) = custom_leaf_retry_keys(
+                                job.plan.fingerprint(),
+                                instance_id,
+                                compiled,
+                                previous_state,
+                            )?;
+                            let admission = async {
+                                recover_custom_leaf_retirement(
+                                    fault.state(),
+                                    scope,
+                                    key,
+                                    historical.as_ref(),
+                                )
+                                .await?;
+                                if !reuse {
+                                    fault
+                                        .state()
+                                        .custom_leaf_ordinal(scope, key, legacy_key)
+                                        .await?;
+                                }
+                                Ok::<(), crate::FaultStateError>(())
+                            }
+                            .await;
+                            if let Err(error) = admission {
+                                let flow_failure = Some(FlowFailure::CustomLeafRetryAdmission {
+                                    node: node_id.clone(),
+                                    error,
+                                });
+                                if historical.as_ref().is_some_and(|history| {
+                                    history.execution().metadata().status() == BatchStatus::Unknown
+                                }) {
+                                    return Ok(ScopeRun::terminal(
+                                        BatchStatus::Unknown,
+                                        ExitStatus::unknown(),
+                                        None,
+                                        flow_failure,
+                                        steps,
+                                        decisions,
+                                        states,
+                                        listener_failures,
+                                    ));
+                                }
+                                let failure = ScopeFailure::Allocated(retry_boundary_summary(
+                                    error,
+                                    retry_boundary_id,
+                                )?);
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Failed,
+                                    ExitStatus::failed(),
+                                    Some(failure),
+                                    flow_failure,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                ));
+                            }
+                        }
                         if let Some(history) = historical.as_ref()
-                            && history.execution().metadata().status() == BatchStatus::Completed
-                            && !compiled.start_controls().allow_start_if_complete()
+                            && reuse
                         {
                             let digest = step_input_digest(job.plan.fingerprint(), history);
                             let reused = self
@@ -2318,12 +3051,6 @@ impl<'a> FlowLauncher<'a> {
                                 None,
                             )
                         } else {
-                            let registration =
-                                job.custom_leaves.get(&node_id).ok_or_else(|| {
-                                    FlowRuntimeError::Job(FlowJobError::MissingBinding {
-                                        node: node_id.clone(),
-                                    })
-                                })?;
                             let created = match self
                                 .create_step(
                                     execution_id,
@@ -2349,8 +3076,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure =
+                                        ScopeFailure::Deferred(FailureCategory::IllegalTransition);
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2365,7 +3092,7 @@ impl<'a> FlowLauncher<'a> {
                                         listener_failures,
                                     ));
                                 }
-                                Err(error) => return Err(error),
+                                Err(error) => return Err(ScopeError::confirmed(error)),
                             };
                             let correlation = correlation(
                                 &job.name,
@@ -2375,7 +3102,8 @@ impl<'a> FlowLauncher<'a> {
                                 compiled.step_name(),
                                 created.id(),
                                 ordinal_base.saturating_add(steps.len()),
-                            )?;
+                            )
+                            .map_err(ScopeError::unconfirmed)?;
                             let run = self
                                 .run_custom_leaf(
                                     job,
@@ -2388,15 +3116,29 @@ impl<'a> FlowLauncher<'a> {
                                     stop_token,
                                     job_scope,
                                     &correlation,
+                                    retry_boundary_id,
                                 )
-                                .await?;
+                                .await
+                                .map_err(ScopeError::unconfirmed)?;
                             listener_failures.extend(run.listener_failures);
                             steps.push(run.execution.clone());
                             if run.outcome == TaskletExecutionOutcome::Unknown {
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Unknown,
                                     ExitStatus::unknown(),
-                                    run.failure,
+                                    run.failure.map(ScopeFailure::Allocated),
+                                    run.flow_failure,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                ));
+                            }
+                            if blocks_flow_transition(run.flow_failure.as_ref()) {
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Failed,
+                                    ExitStatus::failed(),
+                                    run.failure.map(ScopeFailure::Allocated),
                                     run.flow_failure,
                                     steps,
                                     decisions,
@@ -2492,7 +3234,7 @@ impl<'a> FlowLauncher<'a> {
                                 ),
                                 Err(flow_failure) => {
                                     let failure =
-                                        self.next_failure_summary(FailureCategory::UserComponent)?;
+                                        ScopeFailure::Deferred(FailureCategory::UserComponent);
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2521,11 +3263,11 @@ impl<'a> FlowLauncher<'a> {
                         {
                             Ok(link) => link,
                             Err(NestedJobPrepareError::Repository(error)) => {
-                                return Err(error.into());
+                                return Err(ScopeError::unconfirmed(error.into()));
                             }
                             Err(NestedJobPrepareError::Mapping(failure_kind)) => {
                                 let failure =
-                                    self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                                    ScopeFailure::Deferred(FailureCategory::InvalidDefinition);
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -2541,20 +3283,25 @@ impl<'a> FlowLauncher<'a> {
                                 ));
                             }
                         };
-                        let terminal_link = self
+                        let terminal_link = match self
                             .run_or_observe_nested_job(job, compiled, link, stop_token)
-                            .await?;
-                        let Some(terminal_link) = terminal_link else {
-                            return Ok(ScopeRun::terminal(
-                                BatchStatus::Unknown,
-                                ExitStatus::unknown(),
-                                None,
-                                None,
-                                steps,
-                                decisions,
-                                states,
-                                listener_failures,
-                            ));
+                            .await
+                            .map_err(ScopeError::unconfirmed)?
+                        {
+                            NestedJobDisposition::Terminal(link) => link,
+                            NestedJobDisposition::Unresolved(child_status) => {
+                                return Ok(ScopeRun::terminal(
+                                    BatchStatus::Unknown,
+                                    ExitStatus::unknown(),
+                                    None,
+                                    None,
+                                    steps,
+                                    decisions,
+                                    states,
+                                    listener_failures,
+                                )
+                                .with_confirmed_unknown(child_status == BatchStatus::Unknown));
+                            }
                         };
                         let terminal =
                             terminal_link
@@ -2590,7 +3337,7 @@ impl<'a> FlowLauncher<'a> {
                             }
                             BatchStatus::Failed => {
                                 let failure =
-                                    self.next_failure_summary(FailureCategory::UserComponent)?;
+                                    ScopeFailure::Deferred(FailureCategory::UserComponent);
                                 return Ok(ScopeRun::terminal(
                                     BatchStatus::Failed,
                                     ExitStatus::failed(),
@@ -2615,9 +3362,9 @@ impl<'a> FlowLauncher<'a> {
                                 ));
                             }
                             _ => {
-                                return Err(FlowRuntimeError::Repository(
+                                return Err(ScopeError::confirmed(FlowRuntimeError::Repository(
                                     RepositoryError::FlowStateCorrupt,
-                                ));
+                                )));
                             }
                         }
                     }
@@ -2634,6 +3381,7 @@ impl<'a> FlowLauncher<'a> {
                                 stop_token,
                                 job_scope,
                                 ordinal_base.saturating_add(steps.len()),
+                                retry_boundary_id,
                             )
                             .await?;
                         steps.extend(run.step_executions);
@@ -2645,6 +3393,21 @@ impl<'a> FlowLauncher<'a> {
                             return Ok(ScopeRun::terminal(
                                 BatchStatus::Unknown,
                                 ExitStatus::unknown(),
+                                run.failure,
+                                run.flow_failure,
+                                steps,
+                                decisions,
+                                states,
+                                listener_failures,
+                            )
+                            .with_confirmed_unknown(run.confirmed_unknown));
+                        }
+                        if run.status == BatchStatus::Failed
+                            && blocks_flow_transition(run.flow_failure.as_ref())
+                        {
+                            return Ok(ScopeRun::terminal(
+                                BatchStatus::Failed,
+                                ExitStatus::failed(),
                                 run.failure,
                                 run.flow_failure,
                                 steps,
@@ -2664,6 +3427,12 @@ impl<'a> FlowLauncher<'a> {
                                 states,
                                 listener_failures,
                             ));
+                        }
+                        if let Some(failure) = run.failure {
+                            source_failure_category = match failure {
+                                ScopeFailure::Deferred(category) => category,
+                                ScopeFailure::Allocated(summary) => summary.category(),
+                            };
                         }
                         let reused = self
                             .reusable_decision(
@@ -2752,8 +3521,8 @@ impl<'a> FlowLauncher<'a> {
                                         None,
                                         self.clock.now(),
                                     ));
-                                    let failure = self
-                                        .next_failure_summary(FailureCategory::IllegalTransition)?;
+                                    let failure =
+                                        ScopeFailure::Deferred(FailureCategory::IllegalTransition);
                                     return Ok(ScopeRun::terminal(
                                         BatchStatus::Failed,
                                         ExitStatus::failed(),
@@ -2768,7 +3537,7 @@ impl<'a> FlowLauncher<'a> {
                                         listener_failures,
                                     ));
                                 }
-                                Err(error) => return Err(error),
+                                Err(error) => return Err(ScopeError::unconfirmed(error)),
                             };
                             listener_failures.extend(run.listener_failures);
                             steps.extend(run.worker_executions);
@@ -2784,6 +3553,9 @@ impl<'a> FlowLauncher<'a> {
                                     states,
                                     listener_failures,
                                 ));
+                            }
+                            if let Some(failure) = run.parent.metadata().failure() {
+                                source_failure_category = failure.category();
                             }
                             let state = self.latest_step(instance_id, &node_id).await?.ok_or(
                                 FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
@@ -2803,17 +3575,18 @@ impl<'a> FlowLauncher<'a> {
                         }
                     }
                     FlowNode::Join(_) | _ => {
-                        return Err(FlowRuntimeError::Job(FlowJobError::UnsupportedManifest {
-                            format: job.plan.manifest_format(),
-                        }));
+                        return Err(ScopeError::confirmed(FlowRuntimeError::Job(
+                            FlowJobError::UnsupportedManifest {
+                                format: job.plan.manifest_format(),
+                            },
+                        )));
                     }
                 };
 
                 let target = match job.plan.select_target(&transition_node, observed.code()) {
                     Ok(target) => target.clone(),
                     Err(FlowSelectionError::UnmappedExitOutcome { node, code }) => {
-                        let failure =
-                            self.next_failure_summary(FailureCategory::InvalidDefinition)?;
+                        let failure = ScopeFailure::Deferred(FailureCategory::InvalidDefinition);
                         return Ok(ScopeRun::terminal(
                             BatchStatus::Failed,
                             ExitStatus::failed(),
@@ -2826,14 +3599,18 @@ impl<'a> FlowLauncher<'a> {
                         ));
                     }
                     Err(FlowSelectionError::UnknownNode { .. }) => {
-                        return Err(FlowRuntimeError::Job(FlowJobError::MissingBinding {
-                            node: transition_node,
-                        }));
+                        return Err(ScopeError::confirmed(FlowRuntimeError::Job(
+                            FlowJobError::MissingBinding {
+                                node: transition_node,
+                            },
+                        )));
                     }
                     Err(_) => {
-                        return Err(FlowRuntimeError::Job(FlowJobError::UnsupportedManifest {
-                            format: job.plan.manifest_format(),
-                        }));
+                        return Err(ScopeError::confirmed(FlowRuntimeError::Job(
+                            FlowJobError::UnsupportedManifest {
+                                format: job.plan.manifest_format(),
+                            },
+                        )));
                     }
                 };
                 let sequence = decision_sequence_for(&job.plan, &transition_node, decisions.len())?;
@@ -2880,9 +3657,11 @@ impl<'a> FlowLauncher<'a> {
                 match target {
                     FlowTarget::Node(next) => {
                         if !scope.contains(&next) {
-                            return Err(FlowRuntimeError::Job(FlowJobError::UnsupportedManifest {
-                                format: job.plan.manifest_format(),
-                            }));
+                            return Err(ScopeError::confirmed(FlowRuntimeError::Job(
+                                FlowJobError::UnsupportedManifest {
+                                    format: job.plan.manifest_format(),
+                                },
+                            )));
                         }
                         node_id = next;
                     }
@@ -2901,7 +3680,7 @@ impl<'a> FlowLauncher<'a> {
                             ),
                         };
                         let failure = if terminal_status == BatchStatus::Failed {
-                            Some(self.next_failure_summary(FailureCategory::UserComponent)?)
+                            Some(ScopeFailure::Deferred(source_failure_category))
                         } else {
                             None
                         };
@@ -3103,9 +3882,9 @@ impl<'a> FlowLauncher<'a> {
         compiled: &crate::NestedJobNode,
         link: crate::NestedJobLink,
         stop_token: &StopToken,
-    ) -> Result<Option<crate::NestedJobLink>, FlowRuntimeError> {
+    ) -> Result<NestedJobDisposition, FlowRuntimeError> {
         if link.terminal().is_some() {
-            return Ok(Some(link));
+            return Ok(NestedJobDisposition::Terminal(Box::new(link)));
         }
         if link.child_definition() != compiled.child_definition() {
             return Err(RepositoryError::FlowStateCorrupt.into());
@@ -3133,7 +3912,7 @@ impl<'a> FlowLauncher<'a> {
                         if let Some(signal) = self.shutdown_signal {
                             launcher = launcher.with_shutdown_signal(signal);
                         }
-                        launcher
+                        let report = launcher
                             .launch_precreated(
                                 child.as_ref(),
                                 &parameters,
@@ -3143,12 +3922,15 @@ impl<'a> FlowLauncher<'a> {
                             )
                             .await
                             .map_err(nested_launch_error)?;
+                        if report.job_execution().metadata().status() == BatchStatus::Unknown {
+                            return Ok(NestedJobDisposition::Unresolved(BatchStatus::Unknown));
+                        }
                     }
                 }
             }
             BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped => {}
-            BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping => {
-                return Ok(None);
+            status @ (BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping) => {
+                return Ok(NestedJobDisposition::Unresolved(status));
             }
             _ => return Err(RepositoryError::FlowStateCorrupt.into()),
         }
@@ -3160,8 +3942,10 @@ impl<'a> FlowLauncher<'a> {
             BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped => self
                 .observe_nested_job_terminal(link.parent_job_execution_id(), compiled.id())
                 .await
-                .map(Some),
-            BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping => Ok(None),
+                .map(|link| NestedJobDisposition::Terminal(Box::new(link))),
+            status @ (BatchStatus::Unknown | BatchStatus::Started | BatchStatus::Stopping) => {
+                Ok(NestedJobDisposition::Unresolved(status))
+            }
             _ => Err(RepositoryError::FlowStateCorrupt.into()),
         }
     }
@@ -3179,7 +3963,8 @@ impl<'a> FlowLauncher<'a> {
         parent_stop: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation_base: usize,
-    ) -> Result<SplitRun, FlowRuntimeError> {
+        retry_boundary_id: Option<crate::FailureId>,
+    ) -> Result<SplitRun, ScopeError> {
         let (split_stop_source, split_stop) = crate::StopSource::new();
         if parent_stop.is_stop_requested() {
             split_stop_source.request_stop();
@@ -3214,6 +3999,7 @@ impl<'a> FlowLauncher<'a> {
                         parameters,
                         &split_stop,
                         job_scope,
+                        retry_boundary_id,
                     )
                     .await
                 }
@@ -3223,7 +4009,8 @@ impl<'a> FlowLauncher<'a> {
         tokio::pin!(branches);
 
         let mut joined = Vec::with_capacity(split.branches().len());
-        let mut first_error = None;
+        let mut first_error: Option<FlowRuntimeError> = None;
+        let mut all_errors_terminal_confirmed = true;
         let mut parent_stop_observed = parent_stop.is_stop_requested();
         loop {
             tokio::select! {
@@ -3238,11 +4025,12 @@ impl<'a> FlowLauncher<'a> {
                             }
                             joined.push(branch);
                         }
-                        Err(error) => {
+                        Err(scope_error) => {
                             split_stop_source.request_stop();
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
+                            all_errors_terminal_confirmed &= scope_error.terminal_confirmed;
+                            first_error = Some(FlowRuntimeError::merge_parallel_error(
+                                first_error.take(), scope_error.error,
+                            ));
                         }
                     }
                 }
@@ -3253,9 +4041,54 @@ impl<'a> FlowLauncher<'a> {
             }
         }
         if let Some(error) = first_error {
-            return Err(error);
+            joined.sort_by_key(|branch| branch.index);
+            let retirement = joined
+                .iter()
+                .find_map(|branch| match branch.flow_failure.as_ref() {
+                    Some(FlowFailure::CustomLeafRetryRetirement { node, error }) => {
+                        Some((node.clone(), *error))
+                    }
+                    _ => None,
+                });
+            let wrap_retirement = |sibling: FlowRuntimeError| match retirement {
+                Some((node, retirement_error)) => FlowRuntimeError::SplitSiblingRetirementFailure {
+                    node,
+                    error: retirement_error,
+                    sibling: Box::new(sibling),
+                },
+                None => sibling,
+            };
+            if error.carries_confirmed_unknown() {
+                return Err(ScopeError::unconfirmed(wrap_retirement(error)));
+            }
+            if joined.iter().any(|branch| branch.confirmed_unknown) {
+                let diagnostic = joined
+                    .iter()
+                    .filter(|branch| branch.confirmed_unknown)
+                    .find_map(|branch| branch.flow_failure.clone())
+                    .map(Box::new);
+                return Err(ScopeError::unconfirmed(wrap_retirement(
+                    FlowRuntimeError::SplitSiblingUnknown {
+                        diagnostic,
+                        sibling: Box::new(error),
+                    },
+                )));
+            }
+            if joined
+                .iter()
+                .any(|branch| branch.status == BatchStatus::Unknown)
+            {
+                return Err(ScopeError::unconfirmed(wrap_retirement(
+                    FlowRuntimeError::SplitSiblingUnresolved {
+                        sibling: Box::new(error),
+                    },
+                )));
+            }
+            let combined = wrap_retirement(error);
+            let confirmed = all_errors_terminal_confirmed && combined.uncertainty_priority() == 0;
+            return Err(ScopeError::new(combined, confirmed));
         }
-        Self::finish_split_run(job, split, joined)
+        Self::finish_split_run(job, split, joined).map_err(ScopeError::confirmed)
     }
 
     fn finish_split_run(
@@ -3277,15 +4110,13 @@ impl<'a> FlowLauncher<'a> {
             .ok_or(FlowRuntimeError::Repository(
                 RepositoryError::FlowStateCorrupt,
             ))?;
-        let selected = joined
-            .iter()
-            .find(|branch| branch.status == aggregate_status)
-            .ok_or(FlowRuntimeError::Repository(
-                RepositoryError::FlowStateCorrupt,
-            ))?;
+        let selected = select_split_branch(&joined, aggregate_status).ok_or(
+            FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
+        )?;
         let exit_status = selected.exit_status.clone();
         let failure = selected.failure;
         let flow_failure = selected.flow_failure.clone();
+        let confirmed_unknown = joined.iter().any(|branch| branch.confirmed_unknown);
         let input_digest = split_input_digest(job.plan.fingerprint(), split.join(), &joined);
         let mut step_executions = Vec::new();
         let mut decisions = Vec::new();
@@ -3299,6 +4130,7 @@ impl<'a> FlowLauncher<'a> {
         }
         decisions.sort_by_key(FlowDecision::sequence);
         Ok(SplitRun {
+            confirmed_unknown,
             status: aggregate_status,
             exit_status,
             failure,
@@ -3326,7 +4158,8 @@ impl<'a> FlowLauncher<'a> {
         parameters: &JobParameters,
         stop: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
-    ) -> Result<SplitBranchRun, FlowRuntimeError> {
+        retry_boundary_id: Option<crate::FailureId>,
+    ) -> Result<SplitBranchRun, ScopeError> {
         if let Some(scope) = scope.as_ref() {
             let run = self
                 .run_scope(
@@ -3340,10 +4173,12 @@ impl<'a> FlowLauncher<'a> {
                     stop,
                     job_scope,
                     ordinal_base,
+                    retry_boundary_id,
                 )
                 .await?;
             return Ok(SplitBranchRun {
                 index,
+                confirmed_unknown: run.confirmed_unknown,
                 status: run.status,
                 exit_status: run.exit_status,
                 failure: run.failure,
@@ -3412,14 +4247,14 @@ impl<'a> FlowLauncher<'a> {
                     ));
                     status = BatchStatus::Failed;
                     exit_status = ExitStatus::failed();
-                    failure = Some(self.next_failure_summary(FailureCategory::IllegalTransition)?);
+                    failure = Some(ScopeFailure::Deferred(FailureCategory::IllegalTransition));
                     flow_failure = Some(FlowFailure::StartLimitExceeded {
                         node: compiled.id().clone(),
                         limit,
                     });
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(ScopeError::confirmed(error)),
             };
             let correlation = correlation(
                 &job.name,
@@ -3429,7 +4264,8 @@ impl<'a> FlowLauncher<'a> {
                 compiled.step_name(),
                 created.id(),
                 ordinal_base.saturating_add(offset),
-            )?;
+            )
+            .map_err(ScopeError::unconfirmed)?;
             let run = self
                 .run_step(
                     job,
@@ -3442,16 +4278,32 @@ impl<'a> FlowLauncher<'a> {
                     job_scope,
                     &correlation,
                 )
-                .await?;
+                .await
+                .map_err(ScopeError::unconfirmed)?;
             status = status_for_tasklet(run.outcome);
             exit_status = run.exit_status;
-            failure = run.failure;
+            failure = run.failure.map(ScopeFailure::Allocated);
             flow_failure = run.flow_failure;
             listener_failures.extend(run.listener_failures);
             step_executions.push(run.execution);
-            let state = self.latest_step(instance_id, compiled.id()).await?.ok_or(
-                FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
-            )?;
+            let state = match self
+                .latest_step(instance_id, compiled.id())
+                .await
+                .and_then(|state| {
+                    state.ok_or(FlowRuntimeError::Repository(
+                        RepositoryError::FlowStateCorrupt,
+                    ))
+                }) {
+                Ok(state) => state,
+                Err(cause) if status == BatchStatus::Unknown => {
+                    return Err(ScopeError::unconfirmed(
+                        FlowRuntimeError::ParallelChildUnknown {
+                            cause: Box::new(cause),
+                        },
+                    ));
+                }
+                Err(cause) => return Err(ScopeError::confirmed(cause)),
+            };
             durable_states.push(state);
             if status != BatchStatus::Completed {
                 break;
@@ -3460,6 +4312,9 @@ impl<'a> FlowLauncher<'a> {
 
         Ok(SplitBranchRun {
             index,
+            confirmed_unknown: step_executions
+                .iter()
+                .any(|step| step.metadata().status() == BatchStatus::Unknown),
             status,
             exit_status,
             failure,
@@ -3565,8 +4420,18 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
+            self.finish_unknown_partition_parent(
+                job,
+                compiled.id(),
+                instance_id,
+                execution_id,
+                attempt,
+                &parent,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
+                diagnostic: None,
             });
         }
 
@@ -3633,9 +4498,9 @@ impl<'a> FlowLauncher<'a> {
                         }
                         Err(error) => {
                             partition_stop_source.request_stop();
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
+                            first_error = Some(FlowRuntimeError::merge_parallel_error(
+                                first_error.take(), error,
+                            ));
                         }
                     }
                 }
@@ -3645,6 +4510,84 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
         }
+        let confirmed_unknown = joined
+            .iter()
+            .any(|worker| worker.partition.status() == BatchStatus::Unknown)
+            || first_error
+                .as_ref()
+                .is_some_and(FlowRuntimeError::carries_confirmed_unknown);
+
+        if confirmed_unknown {
+            joined.sort_by(|left, right| left.partition.key().cmp(right.partition.key()));
+            let diagnostic = joined
+                .iter()
+                .filter(|worker| worker.partition.status() == BatchStatus::Unknown)
+                .find_map(|worker| worker.flow_failure.clone())
+                .map(Box::new);
+            if first_error.is_none()
+                && let Some((node_id, _)) = start_limit_failure.as_ref()
+            {
+                self.emit_flow_event(&FlowEvent::new(
+                    FlowEventKind::StartLimitExceeded,
+                    job.name.clone(),
+                    instance_id,
+                    execution_id,
+                    attempt,
+                    node_id.clone(),
+                    None,
+                    None,
+                    self.clock.now(),
+                ));
+            }
+            if let Err(cause) = self
+                .finish_unknown_partition_parent(
+                    job,
+                    compiled.id(),
+                    instance_id,
+                    execution_id,
+                    attempt,
+                    &parent,
+                )
+                .await
+            {
+                // A durable child was observed independently of the parent write.
+                return Err(match first_error {
+                    Some(prior) => FlowRuntimeError::UnknownPartitionFinalization {
+                        step_execution_id: parent.id(),
+                        prior: Some(Box::new(prior)),
+                        cause: Box::new(cause),
+                    },
+                    None => cause,
+                });
+            }
+
+            if let Some(cause) = first_error {
+                if cause.carries_confirmed_unknown() {
+                    return Err(cause);
+                }
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
+
+            if let Some((node_id, limit)) = start_limit_failure {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(FlowRuntimeError::Repository(
+                        RepositoryError::StartLimitExceeded {
+                            instance_id,
+                            node_id,
+                            limit,
+                        },
+                    )),
+                });
+            }
+
+            return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
+                step_execution_id: parent.id(),
+                diagnostic,
+            });
+        }
+
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -3703,8 +4646,18 @@ impl<'a> FlowLauncher<'a> {
             .iter()
             .any(|partition| partition.status() == BatchStatus::Unknown)
         {
+            self.finish_unknown_partition_parent(
+                job,
+                compiled.id(),
+                instance_id,
+                execution_id,
+                attempt,
+                &parent,
+            )
+            .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
+                diagnostic: None,
             });
         }
         let parent = self
@@ -3743,6 +4696,42 @@ impl<'a> FlowLauncher<'a> {
         })
     }
 
+    async fn finish_unknown_partition_parent(
+        &self,
+        job: &FlowJob,
+        node: &NodeId,
+        instance_id: JobInstanceId,
+        execution_id: JobExecutionId,
+        attempt: ExecutionAttempt,
+        parent: &StepExecution,
+    ) -> Result<(), FlowRuntimeError> {
+        let committed = self
+            .finish_step(
+                parent,
+                TaskletExecutionOutcome::Unknown,
+                &ExitStatus::unknown(),
+                None,
+                false,
+            )
+            .await
+            .map_err(|cause| FlowRuntimeError::ParallelChildUnknown {
+                cause: Box::new(cause),
+            })?;
+        self.emit_flow_event(&FlowEvent::new(
+            FlowEventKind::StepResultCommitted,
+            job.name.clone(),
+            instance_id,
+            execution_id,
+            attempt,
+            node.clone(),
+            Some(committed.id()),
+            None,
+            self.clock.now(),
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn create_partition_plan(
         &self,
         binding: &PartitionedTaskletBinding,
@@ -3871,9 +4860,18 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
         };
-        let completed = self
+        let completed = match self
             .publish_partition_result(&assigned, run.execution.id())
-            .await?;
+            .await
+        {
+            Ok(completed) => completed,
+            Err(cause) if run.outcome == TaskletExecutionOutcome::Unknown => {
+                return Err(FlowRuntimeError::ParallelChildUnknown {
+                    cause: Box::new(cause),
+                });
+            }
+            Err(cause) => return Err(cause),
+        };
         Ok(PartitionWorkerRun {
             partition: completed,
             execution: run.execution,
@@ -4211,10 +5209,11 @@ impl<'a> FlowLauncher<'a> {
     async fn create_job_execution(
         &self,
         key: &JobInstanceKey,
-        plan: &crate::CompiledExecutionPlan,
+        job: &FlowJob,
         parameters: &JobParameters,
         upgrade: Option<&crate::DefinitionUpgradeExecution>,
     ) -> Result<(JobInstance, JobExecution, ExecutionAttempt), FlowRuntimeError> {
+        let plan = &job.plan;
         let definition = plan.definition_identity();
         let mut unit = self.repository.begin().await?;
         let instance = unit
@@ -4244,6 +5243,32 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
         }
+        // Capture source history before the upgrade inserts transformed target seeds.
+        let source_retry_keys = match upgrade {
+            Some(upgrade) => {
+                collect_upgrade_retry_keys(
+                    &mut *unit,
+                    instance.id(),
+                    prior_attempt.is_some(),
+                    upgrade,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        let expected_upgrade_attempt = if source_retry_keys.is_empty() {
+            None
+        } else {
+            let prior = match &prior_attempt {
+                Some(prior) => unit.job_execution_attempt(prior.id()).await?.get(),
+                None => 0,
+            };
+            Some(
+                prior
+                    .checked_add(1)
+                    .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+            )
+        };
         let execution = match (upgrade, plan.scoped_components().len() != 0) {
             (Some(upgrade), true) => {
                 unit.create_job_execution_with_upgrade_and_parameters(
@@ -4270,6 +5295,25 @@ impl<'a> FlowLauncher<'a> {
                     .await?
             }
         };
+        // The repository has accepted the exact edge and serialized the launch.
+        // Reject a changed source attempt rather than use stale retry keys.
+        if let Some(expected) = expected_upgrade_attempt {
+            let same_prior = match &prior_attempt {
+                Some(prior) => unit.get_job_execution(prior.id()).await?.as_ref() == Some(prior),
+                None => true,
+            };
+            if !same_prior || unit.job_execution_attempt(execution.id()).await?.get() != expected {
+                unit.rollback().await?;
+                return Err(RepositoryError::DefinitionUpgradeFailed.into());
+            }
+        }
+        if let Some(upgrade) = upgrade
+            && let Err(error) =
+                ensure_upgrade_retry_scopes_clear(job, upgrade, &source_retry_keys).await
+        {
+            unit.rollback().await?;
+            return Err(error);
+        }
         let execution = if let Some((owner, _)) = self.execution_control {
             unit.claim_execution_owner(
                 execution.id(),
@@ -4410,8 +5454,30 @@ impl<'a> FlowLauncher<'a> {
         let finished = unit
             .transition_job_execution(enriched.id(), enriched.version(), transition)
             .await?;
-        unit.commit().await?;
-        Ok(finished)
+        match unit.commit().await {
+            Ok(()) => Ok(finished),
+            Err(RepositoryError::CommitOutcomeUnknown) => {
+                let mut inspection = self
+                    .repository
+                    .begin()
+                    .await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
+                let durable = inspection
+                    .get_job_execution(finished.id())
+                    .await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
+                inspection
+                    .rollback()
+                    .await
+                    .map_err(|error| FlowRuntimeError::from(error).reconciliation())?;
+                if durable.as_ref() == Some(&finished) {
+                    Ok(finished)
+                } else {
+                    Err(RepositoryError::CommitOutcomeUnknown.into())
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn create_step(
@@ -4548,7 +5614,7 @@ impl<'a> FlowLauncher<'a> {
         tasklet_context: TaskletContext<'_>,
         previous_state: Option<&crate::ExecutionContext>,
         stop: &StopToken,
-    ) -> Result<Result<crate::CustomLeafResult, TaskletFailure>, FlowRuntimeError> {
+    ) -> Result<CustomLeafInvocation, FlowRuntimeError> {
         let Some(fault) = registration.fault_runtime() else {
             return self
                 .invoke_custom_leaf_once_with_execution_control(
@@ -4558,13 +5624,19 @@ impl<'a> FlowLauncher<'a> {
                     previous_state,
                     stop,
                 )
-                .await;
+                .await
+                .map(CustomLeafInvocation::Handler);
         };
-        let key = custom_leaf_retry_key(fingerprint, compiled, previous_state)?;
+        let (scope, key, legacy_key) = custom_leaf_retry_keys(
+            fingerprint,
+            tasklet_context.correlation().job_instance_id(),
+            compiled,
+            previous_state,
+        )?;
         loop {
             let retry_ordinal = fault
                 .state()
-                .reserved_ordinal(key)
+                .custom_leaf_ordinal(scope, key, legacy_key)
                 .await
                 .map_err(|_| RepositoryError::Unavailable)?
                 .unwrap_or(RetryOrdinal::INITIAL);
@@ -4578,19 +5650,9 @@ impl<'a> FlowLauncher<'a> {
                 )
                 .await?;
             match invoked {
-                Ok(result) => {
-                    fault
-                        .state()
-                        .resolve(key)
-                        .await
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    fault
-                        .state()
-                        .clear_resolved()
-                        .await
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    return Ok(Ok(result));
-                }
+                // Only durable lifecycle completion or a committed new
+                // checkpoint generation may retire this owner's reservation.
+                Ok(result) => return Ok(CustomLeafInvocation::Handler(Ok(result))),
                 Err(failure) => {
                     let summary = self.next_failure_summary(FailureCategory::UserComponent)?;
                     let descriptor = FaultDescriptor::new(
@@ -4603,37 +5665,62 @@ impl<'a> FlowLauncher<'a> {
                     );
                     match fault.policy().decide(&descriptor, FaultEvidence::NONE) {
                         FaultDecision::Retry { ordinal, delay } => {
-                            fault
+                            match fault
                                 .state()
-                                .reserve(RetryReservation::new(
-                                    key,
-                                    FaultPhase::Process,
-                                    FailureCategory::UserComponent,
-                                    ordinal,
-                                ))
+                                .reserve_custom_leaf(
+                                    scope,
+                                    RetryReservation::new(
+                                        key,
+                                        FaultPhase::Process,
+                                        FailureCategory::UserComponent,
+                                        ordinal,
+                                    ),
+                                )
                                 .await
-                                .map_err(|_| RepositoryError::Unavailable)?;
+                            {
+                                Ok(()) => {}
+                                Err(error @ crate::FaultStateError::CapacityExhausted { .. }) => {
+                                    return Ok(CustomLeafInvocation::ClassifiedFailure {
+                                        failure,
+                                        summary,
+                                        retry_rejection: Some(error),
+                                    });
+                                }
+                                Err(crate::FaultStateError::ReservationCommitUnknown) => {
+                                    return Ok(CustomLeafInvocation::Handler(Ok(
+                                        crate::CustomLeafResult::new(
+                                            TaskletOutcome::CommitOutcomeUnknown,
+                                        ),
+                                    )));
+                                }
+                                Err(_) => return Err(RepositoryError::Unavailable.into()),
+                            }
                             match fault.sleeper().sleep(delay, stop).await {
                                 BackoffOutcome::Elapsed => {}
                                 BackoffOutcome::Stopped => {
-                                    return Ok(Ok(crate::CustomLeafResult::new(
-                                        TaskletOutcome::Stopped,
+                                    return Ok(CustomLeafInvocation::Handler(Ok(
+                                        crate::CustomLeafResult::new(TaskletOutcome::Stopped),
                                     )));
                                 }
                             }
                         }
                         FaultDecision::Stop => {
-                            return Ok(Ok(crate::CustomLeafResult::new(TaskletOutcome::Stopped)));
-                        }
-                        FaultDecision::Unknown => {
-                            return Ok(Ok(crate::CustomLeafResult::new(
-                                TaskletOutcome::CommitOutcomeUnknown,
+                            return Ok(CustomLeafInvocation::Handler(Ok(
+                                crate::CustomLeafResult::new(TaskletOutcome::Stopped),
                             )));
                         }
-                        FaultDecision::FailAndRollback | FaultDecision::Skip { .. } => {
-                            return Ok(Err(failure));
+                        FaultDecision::Unknown => {
+                            return Ok(CustomLeafInvocation::Handler(Ok(
+                                crate::CustomLeafResult::new(TaskletOutcome::CommitOutcomeUnknown),
+                            )));
                         }
-                        _ => return Ok(Err(failure)),
+                        _ => {
+                            return Ok(CustomLeafInvocation::ClassifiedFailure {
+                                failure,
+                                summary,
+                                retry_rejection: None,
+                            });
+                        }
                     }
                 }
             }
@@ -4656,11 +5743,10 @@ impl<'a> FlowLauncher<'a> {
             Err(RepositoryError::CommitOutcomeUnknown) => {
                 let durable = self
                     .latest_step(instance_id, node_id)
-                    .await?
+                    .await
+                    .map_err(FlowRuntimeError::reconciliation)?
                     .filter(|durable| {
-                        durable.execution().id() == proposed.id()
-                            && durable.execution().version() == proposed.version()
-                            && durable.context() == Some(state)
+                        durable.execution() == &proposed && durable.context() == Some(state)
                     })
                     .ok_or(RepositoryError::CommitOutcomeUnknown)?;
                 Ok(durable.execution().clone())
@@ -4682,6 +5768,7 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation: &ExecutionCorrelation,
+        retry_boundary_id: Option<crate::FailureId>,
     ) -> Result<StepRun, FlowRuntimeError> {
         let context = ListenerContext::new(correlation, parameters, stop_token);
         for (index, (_, listener)) in registration.listeners().iter().enumerate() {
@@ -4771,7 +5858,7 @@ impl<'a> FlowLauncher<'a> {
             job_scope,
             step_scope.as_ref(),
         );
-        let invoked = match self
+        let (invoked, classified_summary, retry_rejection) = match self
             .invoke_custom_leaf_with_fault(
                 fingerprint,
                 compiled,
@@ -4782,7 +5869,12 @@ impl<'a> FlowLauncher<'a> {
             )
             .await
         {
-            Ok(invoked) => invoked,
+            Ok(CustomLeafInvocation::Handler(invoked)) => (invoked, None, None),
+            Ok(CustomLeafInvocation::ClassifiedFailure {
+                failure,
+                summary,
+                retry_rejection,
+            }) => (Err(failure), Some(summary), retry_rejection),
             Err(error) => {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
@@ -4803,7 +5895,8 @@ impl<'a> FlowLauncher<'a> {
                         state_failure = true;
                     }
                 }
-                if state_failure {
+                if state_failure && !matches!(tasklet_outcome, TaskletOutcome::CommitOutcomeUnknown)
+                {
                     (
                         TaskletExecutionOutcome::Failed(TaskletFailure::Error),
                         ExitStatus::failed(),
@@ -4846,8 +5939,11 @@ impl<'a> FlowLauncher<'a> {
             ),
         };
 
-        let tasklet_summary = match tasklet_failure
-            .map(|_| self.next_failure_summary(FailureCategory::UserComponent))
+        let tasklet_summary = match classified_summary
+            .map(Ok)
+            .or_else(|| {
+                tasklet_failure.map(|_| self.next_failure_summary(FailureCategory::UserComponent))
+            })
             .transpose()
         {
             Ok(summary) => summary,
@@ -4858,6 +5954,83 @@ impl<'a> FlowLauncher<'a> {
                 return Err(error);
             }
         };
+        let unknown_diagnostic = |outcome| {
+            (outcome == TaskletExecutionOutcome::Unknown && state_failure).then(|| {
+                FlowFailure::CustomLeafState {
+                    node: compiled.id().clone(),
+                }
+            })
+        };
+        // Retain the old key before a changed context can become durable.
+        // Do not stage retirement at all for an uncertain handler outcome.
+        let advanced = candidate_state
+            .as_ref()
+            .is_some_and(|state| Some(state) != previous_state);
+        let mut prepared = None;
+        if advanced
+            && outcome != TaskletExecutionOutcome::Unknown
+            && let Some(fault) = registration.fault_runtime()
+        {
+            let (scope, key, _) = match custom_leaf_retry_keys(
+                fingerprint,
+                correlation.job_instance_id(),
+                compiled,
+                previous_state,
+            ) {
+                Ok(keys) => keys,
+                Err(error) => {
+                    if let Some(scope) = step_scope.as_mut() {
+                        let _ = scope.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+            let Ok(identity) = fault
+                .state()
+                .custom_leaf_reservation_identity(scope, key)
+                .await
+            else {
+                if let Some(scope) = step_scope.as_mut() {
+                    let _ = scope.close().await;
+                }
+                return Err(RepositoryError::Unavailable.into());
+            };
+            if let Some(reservation_identity) = identity {
+                let (scope, proof) = match custom_leaf_retirement_proof(
+                    fingerprint,
+                    correlation.job_instance_id(),
+                    compiled,
+                    previous_state,
+                    candidate_state.as_ref(),
+                    &started,
+                    true,
+                    reservation_identity,
+                    None,
+                ) {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        if let Some(scope) = step_scope.as_mut() {
+                            let _ = scope.close().await;
+                        }
+                        return Err(error);
+                    }
+                };
+                match fault
+                    .state()
+                    .prepare_custom_leaf_retirement(scope, proof)
+                    .await
+                {
+                    Ok(true) => prepared = Some((scope, proof)),
+                    Ok(false) => {}
+                    Err(_) => {
+                        if let Some(scope) = step_scope.as_mut() {
+                            let _ = scope.close().await;
+                        }
+                        return Err(RepositoryError::Unavailable.into());
+                    }
+                }
+            }
+        }
         let mut durable = started;
         if let Some(state) = candidate_state.as_ref() {
             durable = match self
@@ -4874,16 +6047,31 @@ impl<'a> FlowLauncher<'a> {
                     if let Some(scope) = step_scope.as_mut() {
                         let _ = scope.close().await;
                     }
-                    return Err(error);
+                    return Err(error.step_persistence(
+                        durable.id(),
+                        outcome,
+                        unknown_diagnostic(outcome),
+                    ));
                 }
             };
         }
 
         let mut failures = Vec::new();
+        let mut missing_listener_diagnostic = false;
         for (index, (_, listener)) in registration.listeners().iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
+                    // Preserve UNKNOWN or an existing step/listener failure
+                    // when a secondary diagnostic cannot be allocated.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || tasklet_summary.is_some()
+                            || !failures.is_empty() =>
+                    {
+                        missing_listener_diagnostic = true;
+                        continue;
+                    }
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -4899,7 +6087,9 @@ impl<'a> FlowLauncher<'a> {
                 ));
             }
         }
-        if let Some(first) = failures.first() {
+        if outcome != TaskletExecutionOutcome::Unknown
+            && let Some(first) = failures.first()
+        {
             outcome = if first.kind() == ListenerFailureKind::Panic {
                 TaskletExecutionOutcome::Failed(TaskletFailure::ListenerPanic)
             } else {
@@ -4925,6 +6115,63 @@ impl<'a> FlowLauncher<'a> {
             .map(|failure| failure.summary())
             .or(tasklet_summary)
             .or(cleanup_summary);
+        // Seal the intent with the actual post-listener terminal outcome,
+        // before its lifecycle transaction. A failed seal cannot authorize
+        // either the terminal transition or a reservation deletion.
+        let mut sealed = None;
+        if outcome != TaskletExecutionOutcome::Unknown
+            && (advanced || outcome == TaskletExecutionOutcome::Completed)
+            && let Some(fault) = registration.fault_runtime()
+        {
+            let reservation_identity = if let Some((_, prior)) = prepared {
+                Some(prior.reservation_identity)
+            } else {
+                let (scope, key, _) = custom_leaf_retry_keys(
+                    fingerprint,
+                    correlation.job_instance_id(),
+                    compiled,
+                    previous_state,
+                )?;
+                fault
+                    .state()
+                    .custom_leaf_reservation_identity(scope, key)
+                    .await
+                    .map_err(|_| RepositoryError::Unavailable)?
+            };
+            if let Some(reservation_identity) = reservation_identity {
+                let (scope, proof) = custom_leaf_retirement_proof(
+                    fingerprint,
+                    correlation.job_instance_id(),
+                    compiled,
+                    previous_state,
+                    candidate_state.as_ref().or(previous_state),
+                    &durable,
+                    false,
+                    reservation_identity,
+                    Some(status_for_tasklet(outcome)),
+                )?;
+                if let Some((owner, prior)) = prepared
+                    && (owner != scope
+                        || crate::CustomLeafRetirement {
+                            terminal_status: None,
+                            ..proof
+                        } != prior)
+                {
+                    return Err(RepositoryError::FlowStateCorrupt.into());
+                }
+                let retained = fault
+                    .state()
+                    .prepare_custom_leaf_retirement(scope, proof)
+                    .await
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                if prepared.is_some() && !retained {
+                    return Err(RepositoryError::FlowStateCorrupt.into());
+                }
+                if retained {
+                    sealed = Some((scope, proof));
+                }
+            }
+        }
         let execution = self
             .finish_step(
                 &durable,
@@ -4933,7 +6180,10 @@ impl<'a> FlowLauncher<'a> {
                 failure,
                 terminal_rollback.load(Ordering::Acquire),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                error.step_persistence(durable.id(), outcome, unknown_diagnostic(outcome))
+            })?;
         self.emit_flow_event(&FlowEvent::new(
             FlowEventKind::StepResultCommitted,
             correlation.job_name().clone(),
@@ -4945,7 +6195,75 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
-        let flow_failure = if let Some(first) = failures.first() {
+        if missing_listener_diagnostic {
+            self.emit_flow_event(&FlowEvent::new(
+                FlowEventKind::StepAfterListenerFailed,
+                correlation.job_name().clone(),
+                correlation.job_instance_id(),
+                correlation.job_execution_id(),
+                correlation.job_attempt(),
+                compiled.id().clone(),
+                Some(execution.id()),
+                None,
+                self.clock.now(),
+            ));
+        }
+        if let Some((scope, proof)) = sealed
+            && let Some(fault) = registration.fault_runtime()
+        {
+            // Re-read the durable context as well as the terminal version.
+            // An inherited checkpoint need not be rewritten by the handler.
+            let result = match self
+                .latest_step(correlation.job_instance_id(), compiled.id())
+                .await
+            {
+                Ok(Some(state)) => match custom_leaf_retry_keys(
+                    fingerprint,
+                    correlation.job_instance_id(),
+                    compiled,
+                    state.context(),
+                ) {
+                    Ok((_, checkpoint_key, _))
+                        if checkpoint_key == proof.checkpoint_key
+                            && retirement_execution_matches(state.execution(), proof)
+                            && state.execution() == &execution =>
+                    {
+                        fault.state().retire_custom_leaf(scope, proof).await
+                    }
+                    _ => Err(crate::FaultStateError::StaleReservation),
+                },
+                Ok(None) => Err(crate::FaultStateError::StaleReservation),
+                Err(_) => Err(crate::FaultStateError::Unavailable),
+            };
+            if let Err(error) = result {
+                // The step is already committed. Fail the parent without a
+                // flow transition; admission can recover the exact intent
+                // before reusing this step or running a new handler.
+                let summary = retry_boundary_summary(error, retry_boundary_id)?;
+                return Ok(StepRun {
+                    execution,
+                    outcome,
+                    exit_status: exit,
+                    failure: Some(summary),
+                    flow_failure: Some(FlowFailure::CustomLeafRetryRetirement {
+                        node: compiled.id().clone(),
+                        error,
+                    }),
+                    listener_failures: failures,
+                });
+            }
+        }
+
+        let flow_failure = if let Some(error) = retry_rejection {
+            Some(FlowFailure::CustomLeafRetryAdmission {
+                node: compiled.id().clone(),
+                error,
+            })
+        } else if state_failure && outcome == TaskletExecutionOutcome::Unknown {
+            Some(FlowFailure::CustomLeafState {
+                node: compiled.id().clone(),
+            })
+        } else if let Some(first) = failures.first() {
             Some(FlowFailure::Listener(
                 if first.kind() == ListenerFailureKind::Panic {
                     TaskletFailure::ListenerPanic
@@ -4967,6 +6285,10 @@ impl<'a> FlowLauncher<'a> {
                 TaskletExecutionOutcome::Failed(value) => Some(FlowFailure::Tasklet(value)),
                 _ => None,
             }
+        };
+        let failure = match retry_rejection {
+            Some(error) => Some(retry_boundary_summary(error, retry_boundary_id)?),
+            None => failure,
         };
         Ok(StepRun {
             execution,
@@ -5169,10 +6491,21 @@ impl<'a> FlowLauncher<'a> {
             }
         };
         let mut failures = Vec::new();
+        let mut missing_listener_diagnostic = false;
         for (index, listener) in step.listeners().iter().enumerate().rev() {
             if let Err(kind) = invoke_after_step(listener.as_ref(), context, outcome).await {
                 let summary = match self.next_failure_summary(FailureCategory::UserComponent) {
                     Ok(summary) => summary,
+                    // Preserve UNKNOWN or an existing step/listener failure
+                    // when a secondary diagnostic cannot be allocated.
+                    Err(_)
+                        if outcome == TaskletExecutionOutcome::Unknown
+                            || tasklet_summary.is_some()
+                            || !failures.is_empty() =>
+                    {
+                        missing_listener_diagnostic = true;
+                        continue;
+                    }
                     Err(error) => {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
@@ -5188,7 +6521,9 @@ impl<'a> FlowLauncher<'a> {
                 ));
             }
         }
-        if let Some(first) = failures.first() {
+        if outcome != TaskletExecutionOutcome::Unknown
+            && let Some(first) = failures.first()
+        {
             outcome = if first.kind() == ListenerFailureKind::Panic {
                 TaskletExecutionOutcome::Failed(TaskletFailure::ListenerPanic)
             } else {
@@ -5214,7 +6549,20 @@ impl<'a> FlowLauncher<'a> {
             .map(|failure| failure.summary())
             .or(tasklet_summary)
             .or(cleanup_summary);
-        let durable = self.reload_step(started.id()).await?;
+        let unknown_diagnostic = || {
+            (outcome == TaskletExecutionOutcome::Unknown)
+                .then(|| {
+                    repeat_failure.clone().map(|failure| FlowFailure::Repeat {
+                        node: node_id.clone(),
+                        failure,
+                    })
+                })
+                .flatten()
+        };
+        let durable = self
+            .reload_step(started.id())
+            .await
+            .map_err(|error| error.step_persistence(started.id(), outcome, unknown_diagnostic()))?;
         let execution = self
             .finish_step(
                 &durable,
@@ -5223,7 +6571,8 @@ impl<'a> FlowLauncher<'a> {
                 failure,
                 terminal_rollback.load(Ordering::Acquire),
             )
-            .await?;
+            .await
+            .map_err(|error| error.step_persistence(durable.id(), outcome, unknown_diagnostic()))?;
         self.emit_flow_event(&FlowEvent::new(
             FlowEventKind::StepResultCommitted,
             correlation.job_name().clone(),
@@ -5235,12 +6584,30 @@ impl<'a> FlowLauncher<'a> {
             None,
             self.clock.now(),
         ));
+        if missing_listener_diagnostic {
+            self.emit_flow_event(&FlowEvent::new(
+                FlowEventKind::StepAfterListenerFailed,
+                correlation.job_name().clone(),
+                correlation.job_instance_id(),
+                correlation.job_execution_id(),
+                correlation.job_attempt(),
+                node_id.clone(),
+                Some(execution.id()),
+                None,
+                self.clock.now(),
+            ));
+        }
         Ok(StepRun {
             execution,
             outcome,
             exit_status: exit,
             failure,
-            flow_failure: if cleanup_is_primary {
+            flow_failure: if outcome == TaskletExecutionOutcome::Unknown {
+                repeat_failure.map(|failure| FlowFailure::Repeat {
+                    node: node_id.clone(),
+                    failure,
+                })
+            } else if cleanup_is_primary {
                 Some(FlowFailure::ScopedCleanup {
                     scope: ScopeKind::Step,
                     failures: cleanup.failures().len(),
@@ -5424,14 +6791,21 @@ impl<'a> FlowLauncher<'a> {
                             aggregate.push_secondary(failure);
                             invocation.failure = Some(aggregate);
                         } else {
-                            invocation.result = Err(repeat_callback_tasklet_failure(kind));
+                            if !matches!(
+                                &invocation.result,
+                                Ok(TaskletOutcome::CommitOutcomeUnknown)
+                            ) {
+                                invocation.result = Err(repeat_callback_tasklet_failure(kind));
+                            }
                             invocation.failure = Some(crate::RepeatFailure::callback(failure));
                         }
                     }
                 }
 
                 if let Some(failure) = invocation.failure.as_ref() {
-                    if invocation.result.is_ok() {
+                    if invocation.result.is_ok()
+                        && !matches!(&invocation.result, Ok(TaskletOutcome::CommitOutcomeUnknown))
+                    {
                         invocation.result = Err(repeat_primary_tasklet_failure(failure));
                     }
                     return Ok(invocation);
@@ -5600,7 +6974,10 @@ impl<'a> FlowLauncher<'a> {
         match unit.commit().await {
             Ok(()) => Ok(finished),
             Err(RepositoryError::CommitOutcomeUnknown) => {
-                let durable = self.reload_step(finished.id()).await?;
+                let durable = self
+                    .reload_step(finished.id())
+                    .await
+                    .map_err(FlowRuntimeError::reconciliation)?;
                 if durable == finished {
                     Ok(durable)
                 } else {
@@ -5608,6 +6985,17 @@ impl<'a> FlowLauncher<'a> {
                 }
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn job_failure_summary(
+        &self,
+        category: FailureCategory,
+        reserved: Option<crate::FailureId>,
+    ) -> Result<FailureSummary, FlowRuntimeError> {
+        match reserved {
+            Some(id) => Ok(FailureSummary::new(category, id)),
+            None => self.next_failure_summary(category),
         }
     }
 
@@ -5649,27 +7037,267 @@ fn custom_leaf_state_matches(
         .is_some()
 }
 
-fn custom_leaf_retry_key(
+fn custom_leaf_retry_keys(
     fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
     compiled: &crate::CustomLeafNode,
     previous_state: Option<&crate::ExecutionContext>,
-) -> Result<crate::RetryKey, FlowRuntimeError> {
-    let state_digest = match previous_state {
-        Some(state) => {
-            let bytes = state
-                .to_json()
-                .map_err(|_| RepositoryError::FlowStateCorrupt)?;
-            Sha256::digest(bytes).into()
-        }
-        None => [0_u8; 32],
-    };
-    Ok(crate::RetryKey::derive(
+) -> Result<(crate::RetryKey, crate::RetryKey, crate::RetryKey), FlowRuntimeError> {
+    let state_digest = custom_leaf_retry_state_digest(previous_state)?;
+    let scope_digest = custom_leaf_retry_scope_digest(fingerprint, instance_id, compiled.id());
+    let key = crate::RetryKey::derive(
+        &scope_digest,
+        compiled.step_name(),
+        FaultPhase::Process,
+        &state_digest,
+        0,
+    );
+    let legacy_key = crate::RetryKey::derive(
         fingerprint,
         compiled.step_name(),
         FaultPhase::Process,
         &state_digest,
         0,
+    );
+    Ok((crate::RetryKey::from_bytes(scope_digest), key, legacy_key))
+}
+
+// Scope identity is independent of checkpoint schema, step display name,
+// and execution attempt. Use the same derivation for upgrade admission.
+fn custom_leaf_retry_scope_digest(
+    fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
+    node_id: &NodeId,
+) -> [u8; 32] {
+    let mut scope = Sha256::new();
+    scope.update(b"oxide-batch.custom-leaf-retry-scope.v1\0");
+    hash_field(&mut scope, fingerprint);
+    scope.update(instance_id.get().to_be_bytes());
+    hash_field(&mut scope, node_id.as_str().as_bytes());
+    scope.finalize().into()
+}
+
+fn custom_leaf_retry_state_digest(
+    state: Option<&crate::ExecutionContext>,
+) -> Result<[u8; 32], RepositoryError> {
+    match state {
+        Some(state) => {
+            let bytes = state
+                .to_json()
+                .map_err(|_| RepositoryError::FlowStateCorrupt)?;
+            Ok(Sha256::digest(bytes).into())
+        }
+        None => Ok([0_u8; 32]),
+    }
+}
+
+struct UpgradeRetryKeys {
+    node: NodeId,
+    scope: crate::RetryKey,
+    key: crate::RetryKey,
+    legacy_key: crate::RetryKey,
+}
+
+async fn collect_upgrade_retry_keys(
+    unit: &mut dyn crate::RepositoryUnitOfWork,
+    instance_id: JobInstanceId,
+    has_prior_attempt: bool,
+    upgrade: &crate::DefinitionUpgradeExecution,
+) -> Result<Vec<UpgradeRetryKeys>, FlowRuntimeError> {
+    let edge = upgrade.upgrade();
+    let source = edge.from();
+    // Only format 4 can declare custom leaves; its canonical node array
+    // contains all logical graph nodes, including nested-flow members.
+    if source.manifest_format() != oxide_batch_core::MANIFEST_FORMAT_ADVANCED_FLOW {
+        return Ok(Vec::new());
+    }
+    let manifest: Value = serde_json::from_slice(source.canonical_manifest())
+        .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+    let nodes = manifest
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or(RepositoryError::DefinitionUpgradeFailed)?;
+    let mut keys = Vec::new();
+    for declaration in nodes {
+        if declaration.get("kind").and_then(Value::as_str) != Some("custom_leaf") {
+            continue;
+        }
+        let policy = declaration
+            .get("policy")
+            .ok_or(RepositoryError::DefinitionUpgradeFailed)?;
+        if policy.is_null() {
+            continue;
+        }
+        let source_node = NodeId::new(
+            declaration
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+        )
+        .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+        let step_name = StepName::new(
+            declaration
+                .get("step_name")
+                .and_then(Value::as_str)
+                .ok_or(RepositoryError::DefinitionUpgradeFailed)?,
+        )
+        .map_err(|_| RepositoryError::DefinitionUpgradeFailed)?;
+        let historical = if has_prior_attempt {
+            unit.latest_flow_step(instance_id, &source_node).await?
+        } else {
+            None
+        };
+        let state_digest =
+            custom_leaf_retry_state_digest(historical.as_ref().and_then(FlowStepState::context))?;
+        let scope_digest =
+            custom_leaf_retry_scope_digest(source.manifest_digest(), instance_id, &source_node);
+        let key = crate::RetryKey::derive(
+            &scope_digest,
+            &step_name,
+            FaultPhase::Process,
+            &state_digest,
+            0,
+        );
+        let legacy_key = crate::RetryKey::derive(
+            source.manifest_digest(),
+            &step_name,
+            FaultPhase::Process,
+            &state_digest,
+            0,
+        );
+        keys.push(UpgradeRetryKeys {
+            node: source_node,
+            scope: crate::RetryKey::from_bytes(scope_digest),
+            key,
+            legacy_key,
+        });
+    }
+    Ok(keys)
+}
+
+async fn ensure_upgrade_retry_scopes_clear(
+    job: &FlowJob,
+    upgrade: &crate::DefinitionUpgradeExecution,
+    keys: &[UpgradeRetryKeys],
+) -> Result<(), FlowRuntimeError> {
+    let edge = upgrade.upgrade();
+    for source in keys {
+        let blocked = |error| FlowRuntimeError::DefinitionUpgradeRetirementBlocked {
+            node: source.node.clone(),
+            error,
+        };
+        // The application must bind the same authoritative fault store
+        // across the edge. No store/removed policy cannot prove absence.
+        let store = edge
+            .node_mapping()
+            .get(&source.node)
+            .and_then(|target| job.custom_leaves.get(target))
+            .and_then(|registration| registration.fault_runtime())
+            .ok_or_else(|| blocked(crate::FaultStateError::Unavailable))?
+            .state();
+        // Inspect all source-owned reservations and the legacy key derived
+        // from source history. Legacy key presence never establishes ownership.
+        if store
+            .has_custom_leaf_reservations(source.scope)
+            .await
+            .map_err(&blocked)?
+            || store
+                .custom_leaf_ordinal(source.scope, source.key, source.legacy_key)
+                .await
+                .map_err(&blocked)?
+                .is_some()
+        {
+            return Err(blocked(crate::FaultStateError::StaleReservation));
+        }
+    }
+    Ok(())
+}
+
+fn retry_boundary_summary(
+    error: crate::FaultStateError,
+    reserved: Option<crate::FailureId>,
+) -> Result<FailureSummary, FlowRuntimeError> {
+    Ok(FailureSummary::new(
+        fault_state_category(error),
+        reserved.ok_or(RepositoryError::FlowStateCorrupt)?,
     ))
+}
+
+fn fault_state_category(error: crate::FaultStateError) -> FailureCategory {
+    match error {
+        crate::FaultStateError::Corrupt(_) => FailureCategory::Serialization,
+        crate::FaultStateError::StaleReservation => FailureCategory::OptimisticConflict,
+        crate::FaultStateError::Unbound => FailureCategory::Invariant,
+        crate::FaultStateError::ReservationCommitUnknown => FailureCategory::UnknownCommit,
+        crate::FaultStateError::Unavailable | crate::FaultStateError::CapacityExhausted { .. } => {
+            FailureCategory::TransientInfrastructure
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn custom_leaf_retirement_proof(
+    fingerprint: &[u8; 32],
+    instance_id: JobInstanceId,
+    compiled: &crate::CustomLeafNode,
+    previous_state: Option<&crate::ExecutionContext>,
+    candidate_state: Option<&crate::ExecutionContext>,
+    step: &StepExecution,
+    context_pending: bool,
+    reservation_identity: crate::CustomLeafReservationIdentity,
+    terminal_status: Option<BatchStatus>,
+) -> Result<(crate::RetryKey, crate::CustomLeafRetirement), FlowRuntimeError> {
+    let (scope, key, _) =
+        custom_leaf_retry_keys(fingerprint, instance_id, compiled, previous_state)?;
+    let (_, checkpoint_key, _) =
+        custom_leaf_retry_keys(fingerprint, instance_id, compiled, candidate_state)?;
+    let mut version = step.version();
+    if context_pending {
+        version = version.next().map_err(RepositoryError::Lifecycle)?;
+    }
+    let terminal_version = version
+        .next()
+        .and_then(crate::ExecutionVersion::next)
+        .map_err(RepositoryError::Lifecycle)?;
+    Ok((
+        scope,
+        crate::CustomLeafRetirement {
+            key,
+            reservation_identity,
+            job_execution_id: step.job_execution_id(),
+            step_execution_id: step.id(),
+            terminal_version,
+            checkpoint_key,
+            terminal_status,
+        },
+    ))
+}
+
+fn retirement_execution_matches(step: &StepExecution, proof: crate::CustomLeafRetirement) -> bool {
+    matches!(
+        proof.terminal_status,
+        Some(BatchStatus::Completed | BatchStatus::Failed | BatchStatus::Stopped)
+    ) && proof.terminal_status == Some(step.metadata().status())
+        && proof.job_execution_id == step.job_execution_id()
+        && proof.step_execution_id == step.id()
+        && proof.terminal_version == step.version()
+}
+
+async fn recover_custom_leaf_retirement(
+    store: &dyn crate::FaultStateStore,
+    scope: crate::RetryKey,
+    checkpoint_key: crate::RetryKey,
+    historical: Option<&FlowStepState>,
+) -> Result<(), crate::FaultStateError> {
+    let Some(proof) = store.pending_custom_leaf_retirement(scope).await? else {
+        return Ok(());
+    };
+    if proof.checkpoint_key != checkpoint_key
+        || !historical.is_some_and(|state| retirement_execution_matches(state.execution(), proof))
+    {
+        return Err(crate::FaultStateError::Unavailable);
+    }
+    store.retire_custom_leaf(scope, proof).await
 }
 
 fn partition_worker_identity(
@@ -5734,6 +7362,15 @@ fn repeat_primary_tasklet_failure(failure: &crate::RepeatFailure) -> TaskletFail
     }
 }
 
+enum CustomLeafInvocation {
+    Handler(Result<crate::CustomLeafResult, TaskletFailure>),
+    ClassifiedFailure {
+        failure: TaskletFailure,
+        summary: FailureSummary,
+        retry_rejection: Option<crate::FaultStateError>,
+    },
+}
+
 struct StepRun {
     execution: StepExecution,
     outcome: TaskletExecutionOutcome,
@@ -5743,10 +7380,19 @@ struct StepRun {
     listener_failures: Vec<ListenerFailure>,
 }
 
+/// Candidate job diagnostics are allocated only for the selected terminal
+/// result. Already allocated step or retry-boundary evidence keeps its ID.
+#[derive(Clone, Copy)]
+enum ScopeFailure {
+    Deferred(FailureCategory),
+    Allocated(FailureSummary),
+}
+
 struct ScopeRun {
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
-    failure: Option<FailureSummary>,
+    failure: Option<ScopeFailure>,
     flow_failure: Option<FlowFailure>,
     step_executions: Vec<StepExecution>,
     decisions: Vec<FlowDecision>,
@@ -5759,7 +7405,7 @@ impl ScopeRun {
     fn terminal(
         status: BatchStatus,
         exit_status: ExitStatus,
-        failure: Option<FailureSummary>,
+        failure: Option<ScopeFailure>,
         flow_failure: Option<FlowFailure>,
         step_executions: Vec<StepExecution>,
         decisions: Vec<FlowDecision>,
@@ -5767,6 +7413,9 @@ impl ScopeRun {
         listener_failures: Vec<ListenerFailure>,
     ) -> Self {
         Self {
+            confirmed_unknown: step_executions
+                .iter()
+                .any(|step| step.metadata().status() == BatchStatus::Unknown),
             status,
             exit_status,
             failure,
@@ -5777,13 +7426,19 @@ impl ScopeRun {
             listener_failures,
         }
     }
+
+    fn with_confirmed_unknown(mut self, confirmed: bool) -> Self {
+        self.confirmed_unknown |= confirmed;
+        self
+    }
 }
 
 struct SplitBranchRun {
     index: usize,
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
-    failure: Option<FailureSummary>,
+    failure: Option<ScopeFailure>,
     flow_failure: Option<FlowFailure>,
     states: Vec<FlowStepState>,
     step_executions: Vec<StepExecution>,
@@ -5792,9 +7447,10 @@ struct SplitBranchRun {
 }
 
 struct SplitRun {
+    confirmed_unknown: bool,
     status: BatchStatus,
     exit_status: ExitStatus,
-    failure: Option<FailureSummary>,
+    failure: Option<ScopeFailure>,
     flow_failure: Option<FlowFailure>,
     input_digest: [u8; 32],
     step_executions: Vec<StepExecution>,
@@ -5817,6 +7473,32 @@ struct PartitionRun {
     flow_failure: Option<FlowFailure>,
     worker_executions: Vec<StepExecution>,
     listener_failures: Vec<ListenerFailure>,
+}
+
+// Branches are supplied in canonical index order. Retain UNKNOWN evidence
+// when available; transition-blocking FAILED branches still outrank ordinary
+// FAILED branches.
+fn select_split_branch(joined: &[SplitBranchRun], status: BatchStatus) -> Option<&SplitBranchRun> {
+    let matching = || joined.iter().filter(|branch| branch.status == status);
+    if status == BatchStatus::Unknown {
+        matching()
+            .find(|branch| branch.flow_failure.is_some())
+            .or_else(|| matching().next())
+    } else {
+        matching()
+            .find(|branch| blocks_flow_transition(branch.flow_failure.as_ref()))
+            .or_else(|| matching().next())
+    }
+}
+
+fn blocks_flow_transition(failure: Option<&FlowFailure>) -> bool {
+    matches!(
+        failure,
+        Some(
+            FlowFailure::CustomLeafRetryAdmission { .. }
+                | FlowFailure::CustomLeafRetryRetirement { .. }
+        )
+    )
 }
 
 const fn split_status_severity(status: BatchStatus) -> u8 {
@@ -5855,6 +7537,14 @@ fn nested_launch_error(error: crate::LaunchError) -> FlowRuntimeError {
     match error {
         crate::LaunchError::Repository(error) => FlowRuntimeError::Repository(error),
         crate::LaunchError::ShuttingDown => FlowRuntimeError::ShuttingDown,
+        cause @ (crate::LaunchError::UnknownStepPersistence { .. }
+        | crate::LaunchError::UnknownStepJobFinalization { .. }
+        | crate::LaunchError::UnknownJobFinalization { .. }
+        | crate::LaunchError::CommitReconciliation { .. }) => {
+            FlowRuntimeError::NestedLaunchUncertainty {
+                cause: Box::new(cause),
+            }
+        }
         _ => FlowRuntimeError::Repository(RepositoryError::FlowStateCorrupt),
     }
 }
