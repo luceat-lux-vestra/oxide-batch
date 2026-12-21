@@ -1363,104 +1363,18 @@ impl Tasklet for OrderedUnknownPartitionWorker {
 #[tokio::test(flavor = "current_thread")]
 async fn partition_unresolved_outcome_preserves_unknown_worker_repeat_diagnostic_in_canonical_order()
 -> Result<(), Box<dyn Error>> {
-    use oxide_batch::{
-        PartitionedStepNode, RepeatCallbackFailureKind, RepeatDefinition, RepeatFailureCause,
-        RepeatId, RepeatInterceptorDefinition, RepeatInterceptorId, RepeatInterceptorKind,
-        RepeatInterceptorRegistration, RepeatPolicyConfiguration, RepeatPolicyDefinition,
-        RepeatPolicyKind, RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema,
-        StateSchemaId, StateSchemaVersion,
-    };
+    use oxide_batch::{RepeatCallbackFailureKind, RepeatFailureCause};
 
-    let name = JobName::new("partition-unknown-worker-repeat-diagnostic")?;
-    let partitioned = NodeId::new("partitioned")?;
-    let worker_node = NodeId::new("worker")?;
-    let alpha_step_id = Arc::new(std::sync::Mutex::new(None));
-    let beta_unwound = Arc::new(Notify::new());
-    let repeat_def = RepeatDefinition::new(
-        RepeatId::new("partition-repeat")?,
-        RepeatPolicyDefinition::new(
-            RepeatPolicyKind::new("test-complete")?,
-            ComponentRevision::new("repeat-policy-v1")?,
-            RepeatPolicyConfiguration::new("complete")?,
-        ),
-        vec![RepeatInterceptorDefinition::new(
-            RepeatInterceptorId::new("entry")?,
-            RepeatInterceptorKind::new("test-unwind")?,
-            ComponentRevision::new("repeat-interceptor-v1")?,
-        )],
-        RepeatStateSchema::new(
-            StateSchemaId::new("test.repeat")?,
-            StateSchemaVersion::new(1)?,
-        ),
+    let UnknownRepeatWorkerFixture {
+        worker_node,
+        job,
+        calls,
+    } = unknown_repeat_worker_fixture(
+        "partition-unknown-worker-repeat-diagnostic",
+        &["alpha", "beta"],
+        2,
+        UnknownWorkerInterleaving::Canonical,
     )?;
-    let repeat_reg = RepeatRuntimeRegistration::new(
-        RepeatId::new("partition-repeat")?,
-        RepeatPolicyRegistration::new(
-            RepeatPolicyKind::new("test-complete")?,
-            ComponentRevision::new("repeat-policy-v1")?,
-            RepeatPolicyConfiguration::new("complete")?,
-            Arc::new(PartitionCompleteRepeatPolicy),
-        ),
-        vec![RepeatInterceptorRegistration::new(
-            RepeatInterceptorId::new("entry")?,
-            RepeatInterceptorKind::new("test-unwind")?,
-            ComponentRevision::new("repeat-interceptor-v1")?,
-            Arc::new(PartitionUnwindRepeatInterceptor {
-                alpha_step_id: Arc::clone(&alpha_step_id),
-                beta_unwound: Arc::clone(&beta_unwound),
-            }),
-        )],
-    );
-    let compiled_worker = StepNode::new(
-        worker_node.clone(),
-        StepName::new("worker")?,
-        StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
-    )
-    .with_repeat_definition(repeat_def);
-    let compiled = FlowGraph::new(partitioned.clone())
-        .with_node(FlowNode::partitioned_step(
-            PartitionedStepNode::new(
-                partitioned.clone(),
-                StepName::new("partitioned")?,
-                compiled_worker,
-                ComponentRevision::new("partitioner-v1")?,
-                ComponentRevision::new("canonical-v1")?,
-                PartitionCount::new(2)?,
-                PartitionBudget::new(2, 3)?,
-            )
-            .with_failure_policy(oxide_batch::LocalFailurePolicy::DrainSiblings),
-        ))
-        .with_sequence(
-            partitioned.clone(),
-            FlowTarget::Terminal(TerminalKind::Complete),
-        )?
-        .compile(&name, DefinitionRevision::new("v1")?)?;
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let worker_step_name = StepName::new("worker")?;
-    let factory_step_name = worker_step_name.clone();
-    let factory_calls = Arc::clone(&calls);
-    let factory_alpha_step_id = Arc::clone(&alpha_step_id);
-    let factory_beta_unwound = Arc::clone(&beta_unwound);
-    let worker_factory = PartitionTaskletFactory::new(worker_step_name, move |input| {
-        let is_alpha = input.key().as_str() == "alpha";
-        TaskletStep::new(
-            factory_step_name.clone(),
-            Arc::new(OrderedUnknownPartitionWorker {
-                calls: Arc::clone(&factory_calls),
-                is_alpha,
-                alpha_step_id: Arc::clone(&factory_alpha_step_id),
-                beta_unwound: Arc::clone(&factory_beta_unwound),
-            }),
-        )
-    });
-    let job = FlowJob::new(name.clone(), compiled)?
-        .with_partitioned_tasklet(
-            partitioned.clone(),
-            partition_plan_factory(&["alpha", "beta"])?,
-            worker_factory,
-        )?
-        .with_repeat_registration(worker_node.clone(), repeat_reg)?;
 
     let (clock, ids, repository) = infrastructure();
     let (_, stop) = StopSource::new();
@@ -1522,11 +1436,40 @@ impl oxide_batch::FlowEventSink for InjectSecondWorkerStartLimit<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnknownWorkerInterleaving {
+    Canonical,
+    Independent,
+}
+
 fn unknown_repeat_worker_job(
     job_name: &str,
     keys: &[&str],
     concurrency: u8,
 ) -> Result<(NodeId, FlowJob), Box<dyn Error>> {
+    let UnknownRepeatWorkerFixture {
+        worker_node, job, ..
+    } = unknown_repeat_worker_fixture(
+        job_name,
+        keys,
+        concurrency,
+        UnknownWorkerInterleaving::Independent,
+    )?;
+    Ok((worker_node, job))
+}
+
+struct UnknownRepeatWorkerFixture {
+    worker_node: NodeId,
+    job: FlowJob,
+    calls: Arc<AtomicUsize>,
+}
+
+fn unknown_repeat_worker_fixture(
+    job_name: &str,
+    keys: &[&str],
+    concurrency: u8,
+    interleaving: UnknownWorkerInterleaving,
+) -> Result<UnknownRepeatWorkerFixture, Box<dyn Error>> {
     use oxide_batch::{
         PartitionedStepNode, RepeatDefinition, RepeatId, RepeatInterceptorDefinition,
         RepeatInterceptorId, RepeatInterceptorKind, RepeatInterceptorRegistration,
@@ -1603,25 +1546,33 @@ fn unknown_repeat_worker_job(
     let worker_step_name = StepName::new("worker")?;
     let factory_step_name = worker_step_name.clone();
     let calls = Arc::new(AtomicUsize::new(0));
-    let worker_factory = PartitionTaskletFactory::new(worker_step_name, move |_input| {
-        let step_id_slot = Arc::clone(&alpha_step_id);
-        let beta_unwound = Arc::clone(&beta_unwound);
-        let calls = Arc::clone(&calls);
-        beta_unwound.notify_one();
+    let factory_calls = Arc::clone(&calls);
+    let worker_factory = PartitionTaskletFactory::new(worker_step_name, move |input| {
+        let is_alpha = match interleaving {
+            UnknownWorkerInterleaving::Canonical => input.key().as_str() == "alpha",
+            UnknownWorkerInterleaving::Independent => {
+                beta_unwound.notify_one();
+                true
+            }
+        };
         TaskletStep::new(
             factory_step_name.clone(),
             Arc::new(OrderedUnknownPartitionWorker {
-                calls,
-                is_alpha: true,
-                alpha_step_id: step_id_slot,
-                beta_unwound,
+                calls: Arc::clone(&factory_calls),
+                is_alpha,
+                alpha_step_id: Arc::clone(&alpha_step_id),
+                beta_unwound: Arc::clone(&beta_unwound),
             }),
         )
     });
     let job = FlowJob::new(name, compiled)?
         .with_partitioned_tasklet(partitioned, partition_plan_factory(keys)?, worker_factory)?
         .with_repeat_registration(worker_node.clone(), repeat_reg)?;
-    Ok((worker_node, job))
+    Ok(UnknownRepeatWorkerFixture {
+        worker_node,
+        job,
+        calls,
+    })
 }
 
 #[tokio::test(flavor = "current_thread")]

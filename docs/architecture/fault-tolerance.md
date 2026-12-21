@@ -137,20 +137,11 @@ reservation identity) before committing the context. The runtime seals it with
 the exact reservation identity, job/step execution, expected terminal version,
 checkpoint key and known terminal status before committing the terminal step.
 No capacity is released by preparation or sealing. After the terminal commit,
-retirement uses compare-and-swap on that exact sealed intent. A failure blocks
-transition selection and, when no split sibling has unresolved work or
-authoritative UNKNOWN, finalizes the parent as FAILED without rewriting the
-committed step. If a split sibling's terminal write fails, the parent can
-remain STARTED; if a sibling reported or confirmed UNKNOWN, the launcher
-instead attempts to finalize the parent as UNKNOWN so later launches require
-explicit reconciliation before proceeding. Before creating an attempt
-with a fault-enabled custom leaf, the launcher reserves one genuine job-level
-failure identifier. The selected terminal job summary (including ordinary fail transitions,
-scope construction and cleanup failure) uses that identifier rather than a
-new allocation after work has started. Step and listener diagnostics retain their independent IDs.
-An unavailable identifier source at this admission boundary rejects the
-launch before creating an attempt. On a later admissible launch,
-recovery must verify the latest logical-step snapshot and matching checkpoint
+retirement uses compare-and-swap on that exact sealed intent. For the resulting
+flow, split and launcher behavior, see
+[M7 deterministic aggregation and failure](m7-advanced-flow-scope-repeat-and-evolution.md#deterministic-aggregation-and-failure).
+
+On a later admissible launch, recovery must verify the latest logical-step snapshot and matching checkpoint
 before completed-step reuse or a new invocation. A missing, unsealed,
 mismatched or UNKNOWN terminal proof never authorizes deletion. If the
 terminal commit did not complete or its evidence has changed, explicit

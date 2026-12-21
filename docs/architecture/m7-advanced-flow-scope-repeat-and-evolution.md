@@ -122,6 +122,15 @@ but never normalized outcome. Framework-owned children are cooperatively
 cancelled/drained and joined; an incomplete drain cannot fabricate terminal
 completion.
 
+A custom-leaf retirement failure after terminal commit blocks transition
+selection. If every split sibling has confirmed work and no sibling reports
+authoritative `UNKNOWN`, the parent finalizes as `FAILED` without rewriting
+the committed step. A failed sibling terminal write can leave the parent
+`STARTED`; a reported or confirmed `UNKNOWN` instead requires attempting to
+finalize as `UNKNOWN` and explicit reconciliation before another launch.
+The [M3 fault-tolerance contract](fault-tolerance.md) owns the reservation
+and retirement protocol itself.
+
 When a flow step is `UNKNOWN` and a secondary after-listener failure cannot
 obtain a diagnostic identifier, the framework emits one bounded
 `step.after_listener.failed` observation after the terminal step commit. The
@@ -134,8 +143,10 @@ selected failure consumes only one (or uses the existing reserved ID). When
 the compiled plan contains a fault-enabled custom leaf, however, the launcher
 reserves one job-level failure identifier before creating the attempt even if
 traversal never reaches that leaf, so an exhausted identifier provider can
-still reject the launch at admission before the split runs. Already allocated
-step and listener evidence remains independent. If a terminal failure actually
+still reject the launch at admission before the split runs. The selected
+terminal job summary can represent an ordinary failure transition, a scope
+construction failure or a cleanup failure. Already allocated step and
+listener evidence remains independent. If a terminal failure actually
 requires a new identifier and the provider is exhausted, the identifier error
 remains explicit; this does not fabricate a failure ID or relax the repository
 lifecycle contract.
