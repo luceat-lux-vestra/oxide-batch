@@ -1975,7 +1975,10 @@ impl FlowRuntimeError {
         }
     }
 
-    fn attach_unknown_diagnostic(&mut self, selected: Box<FlowFailure>) {
+    fn try_attach_unknown_diagnostic(
+        &mut self,
+        selected: Box<FlowFailure>,
+    ) -> Result<(), Box<FlowFailure>> {
         match self {
             Self::ParallelChildUnknown {
                 diagnostic: slot @ None,
@@ -1999,8 +2002,25 @@ impl FlowRuntimeError {
                     diagnostic: selected,
                 };
             }
-            _ => {}
+            _ => return Err(selected),
         }
+        Ok(())
+    }
+
+    fn with_partition_unknown_diagnostic(mut self, diagnostic: Option<Box<FlowFailure>>) -> Self {
+        if self.unknown_diagnostic().is_none()
+            && let Some(selected) = diagnostic
+            && let Err(selected) = self.try_attach_unknown_diagnostic(selected)
+        {
+            // The joined diagnostic is not necessarily from either of the
+            // workers that produced this error. Preserve it beside the
+            // original arbitration result rather than decorating an arbitrary leaf.
+            return Self::ParallelChildUnknown {
+                diagnostic: Some(selected),
+                cause: Box::new(self),
+            };
+        }
+        self
     }
 
     fn step_persistence(
@@ -2154,6 +2174,61 @@ impl FlowRuntimeError {
 #[allow(clippy::expect_used)]
 mod uncertainty_priority_tests {
     use super::*;
+
+    #[test]
+    fn joined_partition_diagnostic_survives_existing_parallel_uncertainty() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let primary = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        let secondary = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        let diagnostic = FlowFailure::CustomLeafState {
+            node: NodeId::new("joined-worker").expect("fixture node"),
+        };
+        let combined = FlowRuntimeError::merge_parallel_error(Some(secondary), primary);
+        assert!(combined.carries_confirmed_unknown());
+        assert!(combined.unknown_diagnostic().is_none());
+
+        let with_joined_diagnostic = combined
+            .clone()
+            .with_partition_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
+
+        assert!(with_joined_diagnostic.carries_confirmed_unknown());
+        assert_eq!(
+            with_joined_diagnostic.unknown_diagnostic(),
+            Some(&diagnostic)
+        );
+        assert!(matches!(
+            with_joined_diagnostic,
+            FlowRuntimeError::ParallelChildUnknown { cause, .. } if *cause == combined
+        ));
+    }
+
+    #[test]
+    fn joined_partition_diagnostic_does_not_replace_already_preserved_evidence() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let diagnostic = |name| FlowFailure::CustomLeafState {
+            node: NodeId::new(name).expect("fixture node"),
+        };
+        let plain = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        assert_eq!(plain.clone().with_partition_unknown_diagnostic(None), plain);
+
+        let enriched = plain.with_partition_unknown_diagnostic(Some(Box::new(diagnostic("first"))));
+        assert!(matches!(
+            enriched,
+            FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic { step_execution_id, .. }
+                if step_execution_id == id
+        ));
+        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic("first")));
+        assert_eq!(
+            enriched
+                .clone()
+                .with_partition_unknown_diagnostic(Some(Box::new(diagnostic("later")))),
+            enriched
+        );
+    }
 
     #[test]
     fn raw_commit_uncertainty_outranks_ordinary_error_in_either_order() {
@@ -4661,14 +4736,9 @@ impl<'a> FlowLauncher<'a> {
                 });
             }
 
-            if let Some(mut cause) = first_error {
+            if let Some(cause) = first_error {
                 if cause.carries_confirmed_unknown() {
-                    if cause.unknown_diagnostic().is_none()
-                        && let Some(selected) = diagnostic
-                    {
-                        cause.attach_unknown_diagnostic(selected);
-                    }
-                    return Err(cause);
+                    return Err(cause.with_partition_unknown_diagnostic(diagnostic));
                 }
                 return Err(FlowRuntimeError::ParallelChildUnknown {
                     diagnostic,
