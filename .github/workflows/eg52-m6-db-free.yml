@@ -1,0 +1,55 @@
+name: EG52 isolated DB-free M6 compile screen
+on:
+  push:
+    branches:
+      - exp/eg52-m6-db-free-20261221
+concurrency:
+  group: eg52-m6-db-free-20261221
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  db-free-compile:
+    if: >-
+      ${{ github.repository == 'luceat-lux-vestra/oxide-batch' &&
+          github.repository_id == '1315088383' &&
+          github.ref == 'refs/heads/exp/eg52-m6-db-free-20261221' &&
+          github.event_name == 'push' &&
+          github.event.created == true &&
+          github.event.before == '0000000000000000000000000000000000000000' &&
+          github.event.deleted == false &&
+          github.event.forced == false &&
+          github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out experiment harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: harness
+          persist-credentials: false
+      - name: Check out unchanged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: luceat-lux-vestra/oxide-batch
+          ref: c0c8c819a214d6e4a2bf7149ce77c7d7502de22c
+          path: tested-source
+          persist-credentials: false
+      - name: Install producer compiler
+        shell: bash
+        working-directory: tested-source
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          printf 'RUSTUP_TOOLCHAIN=1.100.1\n' >> "$GITHUB_ENV"
+      - name: Compile and verify local-only bundle
+        shell: bash
+        working-directory: tested-source
+        env:
+          EG52_SOURCE_TREE: 130140ebc62bbc4178245a840ce8892f91f33037
+          EG52_SOURCE_SHA: c0c8c819a214d6e4a2bf7149ce77c7d7502de22c
+          EG52_UBUNTU_VERSION: "26.04"
+          EG52_RUSTC_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+        run: |
+          set -euo pipefail
+          LC_ALL=C timeout --signal=TERM --kill-after=15s 650s python3 ../harness/eg52/producer.py
