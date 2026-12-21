@@ -343,6 +343,8 @@ struct JsonLinesReaderPosition {
     // Before the paired stream is opened, retain ordinary same-attempt
     // reads: no runtime has registered a durable checkpoint boundary.
     checkpointing: bool,
+    // Only a successful stream open requests a fresh physical seek.
+    seek_on_read: bool,
     checkpoint: u64,
     tentative: Option<(u64, crate::chunk::ReadLookahead)>,
 }
@@ -472,7 +474,7 @@ where
 {
     async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
         std::future::ready(()).await;
-        let (before, lookahead) = {
+        let (before, lookahead, seek_on_read) = {
             let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
             let lookahead = match (position.checkpointing, context.lookahead()) {
                 (true, Some(crate::chunk::ReadLookaheadMode::Direct(ticket))) => Some(ticket),
@@ -481,8 +483,13 @@ where
                 }
                 _ => None,
             };
-            (position.begin_read()?, lookahead)
+            (
+                position.begin_read()?,
+                lookahead,
+                std::mem::take(&mut position.seek_on_read),
+            )
         };
+        self.needs_seek |= seek_on_read;
         self.seek_if_needed(before)?;
         let Ok(outcome) = read_bounded_line(&mut self.source, self.max_record_bytes) else {
             // The line may be partially consumed into the buffered reader
@@ -541,6 +548,7 @@ impl crate::ItemStream for JsonLinesReaderStream {
             *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
                 JsonLinesReaderPosition {
                     checkpointing: true,
+                    seek_on_read: true,
                     checkpoint: restored,
                     tentative: None,
                 };
@@ -549,6 +557,7 @@ impl crate::ItemStream for JsonLinesReaderStream {
             *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
                 JsonLinesReaderPosition {
                     checkpointing: true,
+                    seek_on_read: true,
                     ..JsonLinesReaderPosition::default()
                 };
             Ok(StreamOpenOutcome::Initial)

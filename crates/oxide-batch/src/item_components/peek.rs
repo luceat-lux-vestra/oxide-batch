@@ -41,6 +41,8 @@ pub enum PeekOutcome<'a, I> {
 ///   handing its outstanding item off to another lookahead or using a
 ///   single speculative call to advance through several records. An
 ///   unopened JSONL stream leaves ordinary same-attempt delegation unchanged.
+///   Drain any buffered outcome or construct a fresh decorator before opening
+///   the stream for another attempt; stream open does not reset this decorator.
 /// - **Ordering**: preserves the delegate's order within an attempt; the
 ///   restart limitation above applies across attempts.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.

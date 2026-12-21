@@ -203,6 +203,52 @@ async fn unopened_jsonl_preserves_aggregate_same_attempt_lookahead() -> Result<(
     Ok(())
 }
 
+#[tokio::test]
+async fn opening_a_previously_read_jsonl_reader_reseeks_to_initial_or_inherited_byte()
+-> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let namespace = ComponentStreamIdentity::new("test.lookahead.reopen")?;
+    let bytes = b"1\n22\n333\n";
+
+    let (mut donor, donor_stream, _) = jsonl_reader::<Value, _>(
+        Cursor::new(bytes),
+        JsonLinesFormat::new(),
+        namespace.clone(),
+    );
+    donor_stream
+        .open(StreamOpenContext::new(None, &stop))
+        .await?;
+    assert_eq!(donor.read(context).await?, ReadOutcome::Item(json!(1)));
+    let committed = donor_stream.update(update).await?;
+    assert_eq!(checkpoint_byte(&committed)?, 2);
+
+    let mut observed = Vec::new();
+    for inherit in [None, Some(&committed)] {
+        let (mut reader, stream, _) = jsonl_reader::<Value, _>(
+            Cursor::new(bytes),
+            JsonLinesFormat::new(),
+            namespace.clone(),
+        );
+        assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+        assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+        stream.open(StreamOpenContext::new(inherit, &stop)).await?;
+        observed.push((
+            reader.read(context).await?,
+            checkpoint_byte(&stream.update(update).await?)?,
+        ));
+    }
+    assert_eq!(
+        observed,
+        [
+            (ReadOutcome::Item(json!(1)), 2),
+            (ReadOutcome::Item(json!(22)), 5)
+        ]
+    );
+    Ok(())
+}
+
 struct PeekBeforeReturning<R>(PeekReader<Value, R>);
 
 impl<R: ItemReader<Value>> ItemReader<Value> for PeekBeforeReturning<R> {
