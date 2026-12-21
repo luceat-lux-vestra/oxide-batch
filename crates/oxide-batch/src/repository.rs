@@ -88,6 +88,25 @@ fn millisecond_metadata(
     feature = "sqlite",
     feature = "sqlserver"
 ))]
+fn millisecond_starting_metadata(
+    created_at: std::time::SystemTime,
+) -> Result<crate::ExecutionMetadata, crate::RepositoryError> {
+    millisecond_metadata(&crate::ExecutionMetadata::new(
+        crate::BatchStatus::Starting,
+        crate::ExitStatus::unknown(),
+        crate::ExecutionTimestamps::new(created_at, None, None)?,
+        crate::ExecutionCounts::default(),
+        None,
+    )?)
+}
+
+#[cfg(any(
+    feature = "mongodb",
+    feature = "mysql",
+    feature = "postgres",
+    feature = "sqlite",
+    feature = "sqlserver"
+))]
 fn millisecond_job_execution(
     execution: &crate::JobExecution,
 ) -> Result<crate::JobExecution, crate::RepositoryError> {

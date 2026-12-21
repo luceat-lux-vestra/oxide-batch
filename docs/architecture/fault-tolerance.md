@@ -89,6 +89,10 @@ step logical ID, failure phase, committed checkpoint identity, and stable
 reader/output ordinal supplied by the component contract. It contains no item
 value. `RetryStateLimit` bounds unresolved keys to `1..=256` per step; the
 definition must choose a value and compilation rejects a larger or zero bound.
+Keys sort by digest in durable state. Exhausting this capacity fails before
+reserving another retry. A new key starts a new budget; an identical key
+resumes the persisted ordinal.
+
 Custom-leaf retry state requires an explicitly scoped store.
 `InMemoryFaultState::new_custom_leaf` bounds reservations independently
 per logical job instance and leaf, with a separate finite total bound.
@@ -186,22 +190,10 @@ at the reconciled checkpoint. Known outcomes do not block reuse. This
 process-local guard is not durable recovery; repository-backed launches
 continue to use repository lifecycle admission.
 
-When a flow step is UNKNOWN and a secondary after-listener failure cannot
-obtain a diagnostic identifier, the framework emits one bounded
-`step.after_listener.failed` observation after the terminal step commit.
-The remaining listeners still unwind, and UNKNOWN remains authoritative.
-
-A nested child's durably observed UNKNOWN is distinct from an unresolved
-active child (STARTED or STOPPING). Both block ordinary flow continuation,
-but only the former is confirmed UNKNOWN evidence. Scope and split results
-retain that evidence independently of local step snapshots. If the parent
-terminal commit fails, its finalization error preserves the confirmed
-child observation; active-child uncertainty is not promoted to confirmed
-UNKNOWN by sibling error arbitration.
-
-Keys sort by digest in durable state. Exhausting this capacity fails before
-reserving another retry. A new key starts a new budget; an identical key
-resumes the persisted ordinal.
+Flow-level UNKNOWN after-listener observation, nested-child UNKNOWN vs
+unresolved-active arbitration, and flow/split failure-identifier selection are
+specified in
+[M7 advanced flow, scope, repeat, and evolution](m7-advanced-flow-scope-repeat-and-evolution.md).
 
 Successful calls leave their durable keys available until the chunk commits,
 because the uncommitted work may replay. A successful or skipped chunk clears
@@ -404,15 +396,16 @@ release satisfies the compatibility contract's full evidence profile.
 Retry completion reports `Cancelled` when a reserved component re-invocation
 was not performed or stopped before completion. The ordinal stays consumed.
 Cleanup after the transaction boundary observes the live stop token; callbacks
-inside an open transaction retain the configured in-flight mask. A cleanup
-failure cannot replace an authoritative UNKNOWN, and a stopped attempt retains
-its original disposition for chunk observers even if a listener failure becomes
-the report's primary failure.
+inside an open transaction retain the configured in-flight mask, with one
+explicit pre-commit exception: when replay filters all writer output, the
+runtime closes the pending retry with `after_retry(Cancelled)` before
+committing, passing the live `scope.retry_stop` even under `FinishChunk`, and
+a callback error rolls back before the commit check. The subsequent commit
+decision still checks the masked `scope.stop`, so successful cleanup allows
+`FinishChunk` to commit. A cleanup failure cannot replace an authoritative
+UNKNOWN, and a stopped attempt retains its original disposition for chunk
+observers even if a listener failure becomes the report's primary failure.
 
-Ordinary flow/split failure candidates carry their diagnostic category until
-the root selects a terminal job failure. A join that routes a rejected start
-to completion consumes no job failure ID, and a selected failure consumes only
-one (or uses the existing reserved ID). Already allocated step and listener
-evidence remains independent. If a terminal failure actually requires a new
-identifier and the provider is exhausted, the identifier error remains explicit;
-this does not fabricate a failure ID or relax the repository lifecycle contract.
+For flow/split/launcher failure-identifier selection and pre-attempt custom-leaf
+failure-ID reservation, see
+[M7 advanced flow, scope, repeat, and evolution](m7-advanced-flow-scope-repeat-and-evolution.md).

@@ -1613,6 +1613,8 @@ pub enum FlowRuntimeError {
         step_execution_id: StepExecutionId,
         /// Original worker error, when present.
         prior: Option<Box<FlowRuntimeError>>,
+        /// Original value-redacted diagnostic from the selected UNKNOWN worker, when available.
+        diagnostic: Option<Box<FlowFailure>>,
         /// Error preventing parent finalization.
         cause: Box<FlowRuntimeError>,
     },
@@ -1658,6 +1660,8 @@ pub enum FlowRuntimeError {
     /// A durable UNKNOWN child was observed before a secondary
     /// parallel execution or state-reload error.
     ParallelChildUnknown {
+        /// Original value-redacted diagnostic from the selected UNKNOWN child, when available.
+        diagnostic: Option<Box<FlowFailure>>,
         /// The secondary error, without a fabricated aggregate result.
         cause: Box<FlowRuntimeError>,
     },
@@ -1774,6 +1778,7 @@ impl fmt::Display for FlowRuntimeError {
                 step_execution_id,
                 prior,
                 cause,
+                ..
             } => {
                 write!(
                     formatter,
@@ -1823,7 +1828,7 @@ impl fmt::Display for FlowRuntimeError {
                     node.as_str()
                 )
             }
-            Self::ParallelChildUnknown { cause } => {
+            Self::ParallelChildUnknown { cause, .. } => {
                 write!(formatter, "parallel child is UNKNOWN: {cause}")
             }
             Self::DecisionSequenceExhausted => {
@@ -1916,7 +1921,7 @@ impl Error for FlowRuntimeError {
             | Self::UnknownStepPersistence { cause, .. }
             | Self::UnknownPartitionFinalization { cause, .. }
             | Self::UnknownJobFinalization { cause, .. }
-            | Self::ParallelChildUnknown { cause } => Some(cause.as_ref()),
+            | Self::ParallelChildUnknown { cause, .. } => Some(cause.as_ref()),
             Self::NestedLaunchUncertainty { cause } => Some(cause.as_ref()),
             Self::ParallelUncertainty { primary, .. } => Some(primary.as_ref()),
             Self::SplitSiblingUnknown { sibling, .. }
@@ -1939,6 +1944,65 @@ impl Error for FlowRuntimeError {
 }
 
 impl FlowRuntimeError {
+    /// Returns the value-redacted diagnostic captured alongside an UNKNOWN
+    /// outcome when one was preserved across terminalization or parallel error
+    /// arbitration.
+    #[must_use]
+    pub fn unknown_diagnostic(&self) -> Option<&FlowFailure> {
+        match self {
+            Self::UnknownStepPersistence { diagnostic, .. }
+            | Self::SplitSiblingUnknown { diagnostic, .. } => diagnostic.as_deref(),
+            Self::UnknownPartitionFinalization {
+                diagnostic, prior, ..
+            }
+            | Self::UnknownJobFinalization {
+                diagnostic, prior, ..
+            } => diagnostic
+                .as_deref()
+                .or_else(|| prior.as_deref().and_then(Self::unknown_diagnostic)),
+            Self::ParallelChildUnknown { diagnostic, cause } => {
+                diagnostic.as_deref().or_else(|| cause.unknown_diagnostic())
+            }
+            Self::UnresolvedPartitionOutcomeWithDiagnostic { diagnostic, .. } => {
+                Some(diagnostic.as_ref())
+            }
+            Self::ParallelUncertainty { primary, secondary } => primary
+                .unknown_diagnostic()
+                .or_else(|| secondary.unknown_diagnostic()),
+            Self::SplitSiblingRetirementFailure { sibling, .. }
+            | Self::SplitSiblingUnresolved { sibling } => sibling.unknown_diagnostic(),
+            _ => None,
+        }
+    }
+
+    fn attach_unknown_diagnostic(&mut self, selected: Box<FlowFailure>) {
+        match self {
+            Self::ParallelChildUnknown {
+                diagnostic: slot @ None,
+                ..
+            }
+            | Self::UnknownPartitionFinalization {
+                diagnostic: slot @ None,
+                ..
+            }
+            | Self::UnknownJobFinalization {
+                diagnostic: slot @ None,
+                ..
+            }
+            | Self::SplitSiblingUnknown {
+                diagnostic: slot @ None,
+                ..
+            } => *slot = Some(selected),
+            Self::UnresolvedPartitionOutcome { step_execution_id } => {
+                *self = Self::UnresolvedPartitionOutcomeWithDiagnostic {
+                    step_execution_id: *step_execution_id,
+                    diagnostic: selected,
+                };
+            }
+            _ => {}
+        }
+    }
+
     fn step_persistence(
         self,
         step_execution_id: StepExecutionId,
@@ -4324,6 +4388,7 @@ impl<'a> FlowLauncher<'a> {
                 Err(cause) if status == BatchStatus::Unknown => {
                     return Err(ScopeError::unconfirmed(
                         FlowRuntimeError::ParallelChildUnknown {
+                            diagnostic: flow_failure.map(Box::new),
                             cause: Box::new(cause),
                         },
                     ));
@@ -4453,6 +4518,7 @@ impl<'a> FlowLauncher<'a> {
                 execution_id,
                 attempt,
                 &parent,
+                None,
             )
             .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
@@ -4548,7 +4614,14 @@ impl<'a> FlowLauncher<'a> {
                 .iter()
                 .filter(|worker| worker.partition.status() == BatchStatus::Unknown)
                 .find_map(|worker| worker.flow_failure.clone())
-                .map(Box::new);
+                .map(Box::new)
+                .or_else(|| {
+                    first_error
+                        .as_ref()
+                        .and_then(FlowRuntimeError::unknown_diagnostic)
+                        .cloned()
+                        .map(Box::new)
+                });
             if first_error.is_none()
                 && let Some((node_id, _)) = start_limit_failure.as_ref()
             {
@@ -4572,6 +4645,7 @@ impl<'a> FlowLauncher<'a> {
                     execution_id,
                     attempt,
                     &parent,
+                    diagnostic.clone(),
                 )
                 .await
             {
@@ -4580,23 +4654,31 @@ impl<'a> FlowLauncher<'a> {
                     Some(prior) => FlowRuntimeError::UnknownPartitionFinalization {
                         step_execution_id: parent.id(),
                         prior: Some(Box::new(prior)),
+                        diagnostic,
                         cause: Box::new(cause),
                     },
                     None => cause,
                 });
             }
 
-            if let Some(cause) = first_error {
+            if let Some(mut cause) = first_error {
                 if cause.carries_confirmed_unknown() {
+                    if cause.unknown_diagnostic().is_none()
+                        && let Some(selected) = diagnostic
+                    {
+                        cause.attach_unknown_diagnostic(selected);
+                    }
                     return Err(cause);
                 }
                 return Err(FlowRuntimeError::ParallelChildUnknown {
+                    diagnostic,
                     cause: Box::new(cause),
                 });
             }
 
             if let Some((node_id, limit)) = start_limit_failure {
                 return Err(FlowRuntimeError::ParallelChildUnknown {
+                    diagnostic,
                     cause: Box::new(FlowRuntimeError::Repository(
                         RepositoryError::StartLimitExceeded {
                             instance_id,
@@ -4683,6 +4765,7 @@ impl<'a> FlowLauncher<'a> {
                 execution_id,
                 attempt,
                 &parent,
+                None,
             )
             .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
@@ -4725,6 +4808,7 @@ impl<'a> FlowLauncher<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_unknown_partition_parent(
         &self,
         job: &FlowJob,
@@ -4733,6 +4817,7 @@ impl<'a> FlowLauncher<'a> {
         execution_id: JobExecutionId,
         attempt: ExecutionAttempt,
         parent: &StepExecution,
+        diagnostic: Option<Box<FlowFailure>>,
     ) -> Result<(), FlowRuntimeError> {
         let committed = self
             .finish_step(
@@ -4744,6 +4829,7 @@ impl<'a> FlowLauncher<'a> {
             )
             .await
             .map_err(|cause| FlowRuntimeError::ParallelChildUnknown {
+                diagnostic,
                 cause: Box::new(cause),
             })?;
         self.emit_flow_event(&FlowEvent::new(
@@ -4899,6 +4985,7 @@ impl<'a> FlowLauncher<'a> {
             Ok(completed) => completed,
             Err(cause) if run.outcome == TaskletExecutionOutcome::Unknown => {
                 return Err(FlowRuntimeError::ParallelChildUnknown {
+                    diagnostic: run.flow_failure.map(Box::new),
                     cause: Box::new(cause),
                 });
             }

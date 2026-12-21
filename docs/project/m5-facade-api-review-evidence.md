@@ -528,7 +528,7 @@ promote MongoDB support, approve operator/retention/definition-registry
 capabilities, claim backup/restore or crash evidence, or change the repository
 SPI.
 
-## M8 #752 custom-leaf retirement facade review
+## M8 #752 custom-leaf retirement facade review (2026-12-19)
 
 `CustomLeafRetirement` and `CustomLeafReservationIdentity` add two
 always-available fault-state protocol values: `CustomLeafRetirement` carries
@@ -554,10 +554,12 @@ The staged remediation additionally introduces:
   accessor returning the redacted diagnostic retained for an `UNKNOWN` outcome
   without altering the authoritative `Unknown` outcome or adding a new
   top-level facade export;
-- `FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic` reports the
-  selected worker's redacted diagnostic alongside confirmed partition
-  uncertainty. The existing `UnresolvedPartitionOutcome { step_execution_id }`
-  variant retains its field list and remains the error when no diagnostic is
+- `FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic` and
+  `FlowRuntimeError::unknown_diagnostic()` report the selected worker's
+  redacted diagnostic alongside confirmed partition uncertainty (including when
+  preserved across publication, sibling, or parent/job finalization errors).
+  The existing `UnresolvedPartitionOutcome { step_execution_id }` variant
+  retains its `main` field list and remains the error when no diagnostic is
   available;
 - `FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
   inspection with a fail-closed default that neither mutates reservation state

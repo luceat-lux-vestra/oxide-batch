@@ -754,13 +754,64 @@ impl oxide_batch::IdGenerator for OneFailureId<'_> {
 async fn direct_listener_id_exhaustion_preserves_allocated_failure() -> Result<(), Box<dyn Error>> {
     use oxide_batch::JobRepository as _;
 
+    struct IdExhaustionCase {
+        tasklet_fails: bool,
+        before_fails: bool,
+        step_after: usize,
+        job_after: usize,
+        missing_step: usize,
+        missing_job: usize,
+    }
+
     // Prior tasklet, before-step, after-step or after-job failure evidence.
-    for (tasklet_fails, before_fails, step_after, job_after, missing_step, missing_job) in [
-        (true, false, 1, 1, 1, 1),
-        (false, true, 0, 1, 0, 1),
-        (false, false, 2, 1, 1, 1),
-        (false, false, 0, 2, 0, 1),
-        (false, false, 0, 1, 0, 0),
+    for IdExhaustionCase {
+        tasklet_fails,
+        before_fails,
+        step_after,
+        job_after,
+        missing_step,
+        missing_job,
+    } in [
+        IdExhaustionCase {
+            tasklet_fails: true,
+            before_fails: false,
+            step_after: 1,
+            job_after: 1,
+            missing_step: 1,
+            missing_job: 1,
+        },
+        IdExhaustionCase {
+            tasklet_fails: false,
+            before_fails: true,
+            step_after: 0,
+            job_after: 1,
+            missing_step: 0,
+            missing_job: 1,
+        },
+        IdExhaustionCase {
+            tasklet_fails: false,
+            before_fails: false,
+            step_after: 2,
+            job_after: 1,
+            missing_step: 1,
+            missing_job: 1,
+        },
+        IdExhaustionCase {
+            tasklet_fails: false,
+            before_fails: false,
+            step_after: 0,
+            job_after: 2,
+            missing_step: 0,
+            missing_job: 1,
+        },
+        IdExhaustionCase {
+            tasklet_fails: false,
+            before_fails: false,
+            step_after: 0,
+            job_after: 1,
+            missing_step: 0,
+            missing_job: 0,
+        },
     ] {
         let fixture = Fixture::new()?;
         let sink = CapturingSink::default();

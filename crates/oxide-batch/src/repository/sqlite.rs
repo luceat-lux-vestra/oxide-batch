@@ -600,7 +600,7 @@ impl RepositoryUnitOfWork for SqliteUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -732,7 +732,7 @@ impl RepositoryUnitOfWork for SqliteUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -832,7 +832,7 @@ impl RepositoryUnitOfWork for SqliteUnitOfWork<'_> {
                 id,
                 job_execution_id,
                 step_name.clone(),
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1880,16 +1880,6 @@ fn is_duplicate_key(error: &sqlx::Error) -> bool {
         .and_then(sqlx::error::DatabaseError::code)
         .as_deref()
         .is_some_and(|code| code == "19" || code == "1555" || code == "2067")
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {

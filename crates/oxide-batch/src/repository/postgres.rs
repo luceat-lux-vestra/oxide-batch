@@ -3476,7 +3476,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id_value,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -7405,16 +7405,6 @@ fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {
 fn millis_system_time(value: i64) -> Result<SystemTime, RepositoryError> {
     let value = u64::try_from(value).map_err(|_| RepositoryError::Unavailable)?;
     Ok(UNIX_EPOCH + Duration::from_millis(value))
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn encode_identifying_parameters(key: &JobInstanceKey) -> Result<Value, RepositoryError> {

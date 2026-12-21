@@ -90,6 +90,14 @@ the node; `STOPPED` stops it; `COMPLETED` exposes the child's stable exit status
 to outer transition matching. Parent stop/cancellation propagates through the
 owned child and never abandons it as detached work.
 
+A nested child's durably observed `UNKNOWN` is distinct from an unresolved
+active child (`STARTED` or `STOPPING`). Both block ordinary flow continuation,
+but only the former is confirmed `UNKNOWN` evidence. Scope and split results
+retain that evidence independently of local step snapshots. If the parent
+terminal commit fails, its finalization error preserves the confirmed child
+observation; active-child uncertainty is not promoted to confirmed `UNKNOWN`
+by sibling error arbitration.
+
 ### Durable authority and restart
 
 Before dependent work begins, the repository commits the selected transition or
@@ -113,6 +121,24 @@ The accepted local failure policy controls sibling cancellation/drain behavior
 but never normalized outcome. Framework-owned children are cooperatively
 cancelled/drained and joined; an incomplete drain cannot fabricate terminal
 completion.
+
+When a flow step is `UNKNOWN` and a secondary after-listener failure cannot
+obtain a diagnostic identifier, the framework emits one bounded
+`step.after_listener.failed` observation after the terminal step commit. The
+remaining listeners still unwind, and `UNKNOWN` remains authoritative.
+
+Ordinary flow/split failure candidates carry their diagnostic category until
+the root selects a terminal job failure. A join that routes a rejected start
+to `Complete` does not allocate a new job failure ID at the join, and a
+selected failure consumes only one (or uses the existing reserved ID). When
+the compiled plan contains a fault-enabled custom leaf, however, the launcher
+reserves one job-level failure identifier before creating the attempt even if
+traversal never reaches that leaf, so an exhausted identifier provider can
+still reject the launch at admission before the split runs. Already allocated
+step and listener evidence remains independent. If a terminal failure actually
+requires a new identifier and the provider is exhausted, the identifier error
+remains explicit; this does not fabricate a failure ID or relax the repository
+lifecycle contract.
 
 ## Gate B — job/step scope and late binding
 

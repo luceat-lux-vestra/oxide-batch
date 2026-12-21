@@ -1350,7 +1350,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
             Ok(JobExecution::new(
                 JobExecutionId::new(id)?,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1429,7 +1429,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
             Ok(JobExecution::new(
                 JobExecutionId::new(id)?,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -2690,16 +2690,6 @@ fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {
 
 fn millis_system_time(value: i64) -> Result<SystemTime, RepositoryError> {
     Ok(UNIX_EPOCH + Duration::from_millis(i64_to_u64(value)?))
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn decode_status(value: &str) -> Result<BatchStatus, RepositoryError> {
