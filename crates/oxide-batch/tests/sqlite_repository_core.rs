@@ -291,7 +291,7 @@ fn submillisecond_creation_timestamps_match_durable_sqlite_readback() -> Result<
         let job_name = JobName::new("sqlite-submillisecond-created-at")?;
         let step_name = StepName::new("step-a")?;
         let parameters = JobParameters::new();
-        let key = JobInstanceKey::new(job_name.clone(), &parameters);
+        let key = JobInstanceKey::new(job_name, &parameters);
 
         let mut unit = repository.begin().await?;
         let instance = unit.select_or_create_job_instance(&key).await?;

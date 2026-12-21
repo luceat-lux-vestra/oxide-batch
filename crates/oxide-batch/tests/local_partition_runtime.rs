@@ -1507,18 +1507,32 @@ async fn partition_unresolved_outcome_preserves_unknown_worker_repeat_diagnostic
     Ok(())
 }
 
+struct InjectSecondWorkerStartLimit<'a> {
+    repository: &'a InMemoryJobRepository,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl oxide_batch::FlowEventSink for InjectSecondWorkerStartLimit<'_> {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
+            && !self.armed.swap(true, Ordering::SeqCst)
+        {
+            self.repository.inject_next_flow_step_start_limit();
+        }
+    }
+}
+
 fn unknown_repeat_worker_job(
     job_name: &str,
     keys: &[&str],
-    concurrency: u16,
-    start_limit: Option<u32>,
-) -> Result<(JobName, NodeId, FlowJob), Box<dyn Error>> {
+    concurrency: u8,
+) -> Result<(NodeId, FlowJob), Box<dyn Error>> {
     use oxide_batch::{
         PartitionedStepNode, RepeatDefinition, RepeatId, RepeatInterceptorDefinition,
         RepeatInterceptorId, RepeatInterceptorKind, RepeatInterceptorRegistration,
         RepeatPolicyConfiguration, RepeatPolicyDefinition, RepeatPolicyKind,
-        RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema, StartControls,
-        StartLimit, StateSchemaId, StateSchemaVersion,
+        RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema, StateSchemaId,
+        StateSchemaVersion,
     };
 
     let name = JobName::new(job_name)?;
@@ -1561,17 +1575,12 @@ fn unknown_repeat_worker_job(
             }),
         )],
     );
-    let mut compiled_worker = StepNode::new(
+    let compiled_worker = StepNode::new(
         worker_node.clone(),
         StepName::new("worker")?,
         StepComponents::Tasklet(ComponentRevision::new("worker-v1")?),
     )
     .with_repeat_definition(repeat_def);
-    if let Some(limit) = start_limit {
-        compiled_worker = compiled_worker.with_start_controls(
-            StartControls::default().with_start_limit(StartLimit::new(limit)?),
-        );
-    }
     let compiled = FlowGraph::new(partitioned.clone())
         .with_node(FlowNode::partitioned_step(
             PartitionedStepNode::new(
@@ -1580,7 +1589,7 @@ fn unknown_repeat_worker_job(
                 compiled_worker,
                 ComponentRevision::new("partitioner-v1")?,
                 ComponentRevision::new("canonical-v1")?,
-                PartitionCount::new(u32::try_from(keys.len())?)?,
+                PartitionCount::new(u16::try_from(keys.len())?)?,
                 PartitionBudget::new(concurrency, u32::from(concurrency) + 1)?,
             )
             .with_failure_policy(oxide_batch::LocalFailurePolicy::DrainSiblings),
@@ -1609,10 +1618,10 @@ fn unknown_repeat_worker_job(
             }),
         )
     });
-    let job = FlowJob::new(name.clone(), compiled)?
+    let job = FlowJob::new(name, compiled)?
         .with_partitioned_tasklet(partitioned, partition_plan_factory(keys)?, worker_factory)?
         .with_repeat_registration(worker_node.clone(), repeat_reg)?;
-    Ok((name, worker_node, job))
+    Ok((worker_node, job))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1620,12 +1629,8 @@ async fn partition_unknown_worker_repeat_diagnostic_preserved_across_publication
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::{RepeatCallbackFailureKind, RepeatFailureCause};
 
-    let (_, worker_node, job) = unknown_repeat_worker_job(
-        "partition-unknown-repeat-publication-fail",
-        &["alpha"],
-        1,
-        None,
-    )?;
+    let (worker_node, job) =
+        unknown_repeat_worker_job("partition-unknown-repeat-publication-fail", &["alpha"], 1)?;
     let (clock, ids, repository) = infrastructure();
     repository.inject_next_partition_publication_failure();
     let (_, stop) = StopSource::new();
@@ -1662,11 +1667,10 @@ async fn partition_unknown_worker_repeat_diagnostic_preserved_across_parent_and_
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::{RepeatCallbackFailureKind, RepeatFailureCause};
 
-    let (_, worker_node, job) = unknown_repeat_worker_job(
+    let (worker_node, job) = unknown_repeat_worker_job(
         "partition-unknown-repeat-parent-job-commit-fail",
         &["alpha"],
         1,
-        None,
     )?;
     let (clock, ids, repository) = infrastructure();
     repository.inject_next_job_terminal_commit_failure();
@@ -1713,30 +1717,14 @@ async fn partition_unknown_worker_repeat_diagnostic_preserved_alongside_sibling_
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::{RepeatCallbackFailureKind, RepeatFailureCause};
 
-    let (_, worker_node, job) = unknown_repeat_worker_job(
+    let (worker_node, job) = unknown_repeat_worker_job(
         "partition-unknown-repeat-sibling-start-limit",
         &["alpha", "beta"],
         1,
-        Some(1),
     )?;
     let (clock, ids, repository) = infrastructure();
     let (_, stop) = StopSource::new();
     let parameters = JobParameters::new();
-
-    struct InjectSecondWorkerStartLimit<'a> {
-        repository: &'a InMemoryJobRepository,
-        armed: std::sync::atomic::AtomicBool,
-    }
-    impl oxide_batch::FlowEventSink for InjectSecondWorkerStartLimit<'_> {
-        fn on_event(&self, event: &oxide_batch::FlowEvent) {
-            if event.kind() == oxide_batch::FlowEventKind::StepResultCommitted
-                && !self.armed.swap(true, Ordering::SeqCst)
-            {
-                self.repository.inject_next_flow_step_start_limit();
-            }
-        }
-    }
-
     let sink = InjectSecondWorkerStartLimit {
         repository: &repository,
         armed: std::sync::atomic::AtomicBool::new(false),
