@@ -1,0 +1,161 @@
+{
+  "artifact_count": 1,
+  "build_only_argv": [
+    "cargo",
+    "test",
+    "--locked",
+    "--all-features",
+    "-p",
+    "oxide-batch-test",
+    "--test",
+    "eg52_shard1_link_probe",
+    "--no-run",
+    "--message-format=json-render-diagnostics"
+  ],
+  "candidate_rows": [
+    {
+      "cases": [
+        {
+          "original": "failure_panic_and_stop_injection_are_available_to_application_tests",
+          "qualified": "gate_g_scenarios::failure_panic_and_stop_injection_are_available_to_application_tests"
+        },
+        {
+          "original": "full_job_harness_launches_with_deterministic_clock_and_id",
+          "qualified": "gate_g_scenarios::full_job_harness_launches_with_deterministic_clock_and_id"
+        },
+        {
+          "original": "single_step_and_scoped_component_harness_construct_fixture_context",
+          "qualified": "gate_g_scenarios::single_step_and_scoped_component_harness_construct_fixture_context"
+        }
+      ],
+      "original_target": "gate_g_scenarios",
+      "package": "oxide-batch-test",
+      "sha256": "7c2c2eadb394664807bd5545f19d5d7868173593c610100c1c00f7c4ec0137e2",
+      "shard_slot_zero_based": 12
+    },
+    {
+      "cases": [
+        {
+          "original": "aggregate_emits_a_partial_final_group_then_stable_end_of_input",
+          "qualified": "item_components_decorators::aggregate_emits_a_partial_final_group_then_stable_end_of_input"
+        },
+        {
+          "original": "aggregate_emits_exactly_at_the_bound",
+          "qualified": "item_components_decorators::aggregate_emits_exactly_at_the_bound"
+        },
+        {
+          "original": "aggregate_empty_input_is_end_of_input_not_an_empty_group",
+          "qualified": "item_components_decorators::aggregate_empty_input_is_end_of_input_not_an_empty_group"
+        },
+        {
+          "original": "aggregate_failure_does_not_emit_a_truncated_aggregate",
+          "qualified": "item_components_decorators::aggregate_failure_does_not_emit_a_truncated_aggregate"
+        },
+        {
+          "original": "aggregate_never_buffers_beyond_its_bound",
+          "qualified": "item_components_decorators::aggregate_never_buffers_beyond_its_bound"
+        },
+        {
+          "original": "aggregate_retry_after_failure_resumes_the_preserved_buffer",
+          "qualified": "item_components_decorators::aggregate_retry_after_failure_resumes_the_preserved_buffer"
+        },
+        {
+          "original": "aggregate_stop_discards_the_partial_group",
+          "qualified": "item_components_decorators::aggregate_stop_discards_the_partial_group"
+        },
+        {
+          "original": "peek_end_of_input_is_stable",
+          "qualified": "item_components_decorators::peek_end_of_input_is_stable"
+        },
+        {
+          "original": "peek_failure_is_not_cached_and_retries_the_delegate",
+          "qualified": "item_components_decorators::peek_failure_is_not_cached_and_retries_the_delegate"
+        },
+        {
+          "original": "peek_preserves_stop",
+          "qualified": "item_components_decorators::peek_preserves_stop"
+        },
+        {
+          "original": "peek_returns_next_item_without_consuming_it",
+          "qualified": "item_components_decorators::peek_returns_next_item_without_consuming_it"
+        },
+        {
+          "original": "read_after_peek_consumes_the_buffered_item_exactly_once",
+          "qualified": "item_components_decorators::read_after_peek_consumes_the_buffered_item_exactly_once"
+        },
+        {
+          "original": "repeated_peek_is_stable_and_calls_the_delegate_once",
+          "qualified": "item_components_decorators::repeated_peek_is_stable_and_calls_the_delegate_once"
+        },
+        {
+          "original": "synchronized_processor_allows_at_most_one_delegate_call_in_flight",
+          "qualified": "item_components_decorators::synchronized_processor_allows_at_most_one_delegate_call_in_flight"
+        },
+        {
+          "original": "synchronized_processor_still_delegates_every_call_correctly",
+          "qualified": "item_components_decorators::synchronized_processor_still_delegates_every_call_correctly"
+        },
+        {
+          "original": "synchronized_writer_allows_at_most_one_delegate_call_in_flight",
+          "qualified": "item_components_decorators::synchronized_writer_allows_at_most_one_delegate_call_in_flight"
+        },
+        {
+          "original": "synchronized_writer_delegates_and_preserves_the_write_context",
+          "qualified": "item_components_decorators::synchronized_writer_delegates_and_preserves_the_write_context"
+        },
+        {
+          "original": "unsynchronized_delegate_allows_concurrent_calls_control",
+          "qualified": "item_components_decorators::unsynchronized_delegate_allows_concurrent_calls_control"
+        },
+        {
+          "original": "unsynchronized_writer_allows_concurrent_calls_control",
+          "qualified": "item_components_decorators::unsynchronized_writer_allows_concurrent_calls_control"
+        }
+      ],
+      "original_target": "item_components_decorators",
+      "package": "oxide-batch-test",
+      "sha256": "fedc9280104f76c3492bf2e6a32a98c1526a717e3f001e8e168bdce8497d1f9b",
+      "shard_slot_zero_based": 14
+    }
+  ],
+  "fallback": "Combined compile failure remains a failure. Run each original target in its original position for diagnostics only; never retry or turn candidate runtime failure into a pass.",
+  "native_consumer_argv_by_slot": {
+    "12": [
+      "cargo",
+      "test",
+      "--locked",
+      "--all-features",
+      "-p",
+      "oxide-batch-test",
+      "--test",
+      "eg52_shard1_link_probe",
+      "--",
+      "gate_g_scenarios::",
+      "--test-threads",
+      "1"
+    ],
+    "14": [
+      "cargo",
+      "test",
+      "--locked",
+      "--all-features",
+      "-p",
+      "oxide-batch-test",
+      "--test",
+      "eg52_shard1_link_probe",
+      "--",
+      "item_components_decorators::",
+      "--test-threads",
+      "1"
+    ]
+  },
+  "original_shard_targets": 22,
+  "runtime_contract": "Verify exact per-slot listed qualified set, invert to original target and case names; preserve unit tests, untouched slots, native Cargo env, failure attribution, serial libtest and original order. Build candidate once; both isolated processes use same digest.",
+  "runtime_processes": 2,
+  "source_denominator": 45,
+  "test_head": "c0c8c819a214d6e4a2bf7149ce77c7d7502de22c",
+  "unchanged_intervening_slot": [
+    13,
+    "item_components_classify"
+  ]
+}
