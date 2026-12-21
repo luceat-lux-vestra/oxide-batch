@@ -24,15 +24,16 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use oxide_batch::item_components::{
-    IterReader, JsonArrayFormat, JsonLinesFormat, json_array_file_reader, json_array_writer,
-    jsonl_file_reader, jsonl_writer,
+    IterReader, JsonArrayFormat, JsonLinesFormat, PeekReader, json_array_file_reader,
+    json_array_writer, jsonl_file_reader, jsonl_writer,
 };
 use oxide_batch::{
-    BatchStatus, Checkpoint, ChunkCommitReceipt, ChunkCounts, ChunkDeliveryMode, ChunkJob,
-    ChunkSize, ChunkStep, ChunkTransactionManager, ComponentRevision, ComponentStreamIdentity,
-    DefinitionRevision, ExecutionContext, ExecutionCounts, ItemProcessor, ItemWriter, JobName,
-    JobParameters, PostgresChunkStateError, PostgresChunkStateProvider, ProcessContext,
-    ProcessOutcome, ProcessorError, StateLimits, WriteContext, WriteOutcome, WriterError,
+    BatchStatus, BusinessStatement, BusinessValue, Checkpoint, ChunkCommitReceipt, ChunkCounts,
+    ChunkDeliveryMode, ChunkJob, ChunkSize, ChunkStep, ChunkTransactionManager, ComponentRevision,
+    ComponentStreamIdentity, DefinitionRevision, ExecutionContext, ExecutionCounts, ItemProcessor,
+    ItemReader, ItemWriter, JobName, JobParameters, PostgresChunkStateError,
+    PostgresChunkStateProvider, ProcessContext, ProcessOutcome, ProcessorError, ReadContext,
+    ReadOutcome, ReaderError, StateLimits, WriteContext, WriteOutcome, WriterError,
 };
 use oxide_batch_test::inject::{
     ComponentAction, InjectedReader, InjectedTransactions, InjectionId, InjectionLog,
@@ -262,6 +263,157 @@ async fn jsonl_reader_restarts_after_the_last_committed_line() -> Result<(), Box
 
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// Exercise the same-resource commit boundary with an outstanding lookahead.
+/// The second chunk reaches pre-commit, then the real PostgreSQL transaction
+/// rolls back. A fresh reader must resume from physically committed bytes.
+#[tokio::test]
+async fn jsonl_peek_checkpoint_and_business_rows_roll_back_together() -> Result<(), Box<dyn Error>>
+{
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    PostgresFixture::migrate(url.clone()).await?;
+    let fixture = PostgresFixture::connect(url.clone()).await?;
+    let inspector = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS oxide_batch_business")
+        .execute(&inspector)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS oxide_batch_business.jsonl_peek_output (\
+         job_name text NOT NULL, item bigint NOT NULL, PRIMARY KEY (job_name, item))",
+    )
+    .execute(&inspector)
+    .await?;
+
+    let input = temp_path("jsonl-peek-checkpoint", "jsonl");
+    let _input_guard = RemoveFileOnDrop(&input);
+    std::fs::write(&input, b"1\n22\n333\n")?;
+    let job_name = JobName::new(format!("oxide_batch_753_jsonl_peek_{}", nonce()))?;
+    let namespace = ComponentStreamIdentity::new("oxide-batch-test.jsonl-peek-checkpoint")?;
+    let revisions =
+        chunk_component_revisions_with_delivery_mode(ChunkDeliveryMode::AtomicSameResource)
+            .with_stream_revision(namespace.clone(), ComponentRevision::new("jsonl-peek-v1")?);
+    let log = InjectionLog::new();
+    let parameters = JobParameters::new();
+
+    for fail_second_chunk in [true, false] {
+        let (reader, stream, contract) =
+            jsonl_file_reader::<Value>(&input, JsonLinesFormat::new(), namespace.clone())?;
+        let postgres = fixture.transaction_manager(state_provider());
+        let transactions: Arc<dyn ChunkTransactionManager> = if fail_second_chunk {
+            Arc::new(InjectedTransactions::new(
+                postgres,
+                2,
+                PreCommitAction::Fail,
+                InjectionId::new(1),
+                log.clone(),
+            ))
+        } else {
+            Arc::new(postgres)
+        };
+        let step = ChunkStep::new(
+            oxide_batch::StepName::new("jsonl_peek")?,
+            ChunkSize::new(1)?,
+            PeekBeforeReturning(PeekReader::new(reader)),
+            Identity,
+            EnlistedPeekWriter(job_name.as_str().to_owned()),
+            transactions,
+            Arc::new(NoCompletion),
+        )
+        .with_item_stream(namespace.clone(), stream, contract);
+        let definition = ChunkJob::new(
+            job_name.clone(),
+            step,
+            DefinitionRevision::new("jsonl-peek-v1")?,
+            &revisions,
+        )?;
+        let mut job = TestJob::new(
+            definition,
+            fixture.repository().clone(),
+            fixture.clock().clone(),
+            fixture.ids().clone(),
+        );
+        let report = job.launch(&parameters).await?;
+
+        let status = report.launch().job_execution().metadata().status();
+        let output: Vec<i64> = sqlx::query_scalar(
+            "SELECT item FROM oxide_batch_business.jsonl_peek_output WHERE job_name = $1 ORDER BY item",
+        ).bind(job_name.as_str()).fetch_all(&inspector).await?;
+        let offsets: Vec<i64> = sqlx::query_scalar(
+            "SELECT (convert_from(c.payload, 'UTF8')::jsonb ->> 'byte')::bigint \
+             FROM oxide_batch.ob_component_state c \
+             JOIN oxide_batch.ob_step_execution s ON s.id = c.step_execution_id \
+             JOIN oxide_batch.ob_job_execution j ON j.id = s.job_execution_id \
+             JOIN oxide_batch.ob_job_instance i ON i.id = j.job_instance_id \
+             WHERE i.job_name = $1 AND c.namespace = $2 ORDER BY s.id",
+        )
+        .bind(job_name.as_str())
+        .bind(namespace.as_str())
+        .fetch_all(&inspector)
+        .await?;
+
+        if fail_second_chunk {
+            assert!(log.fired(InjectionId::new(1)));
+            assert_eq!(status, BatchStatus::Failed);
+            assert_eq!(output, vec![1]);
+            assert_eq!(offsets, vec![2]);
+        } else {
+            assert_eq!(status, BatchStatus::Completed);
+            assert_eq!(output, vec![1, 22, 333]);
+            assert_eq!(offsets, vec![2, 9]);
+        }
+    }
+    inspector.close().await;
+    Ok(())
+}
+
+struct PeekBeforeReturning<R>(PeekReader<Value, R>);
+
+impl<R: ItemReader<Value>> ItemReader<Value> for PeekBeforeReturning<R> {
+    async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<Value>, ReaderError> {
+        let read = self.0.read(context).await?;
+        if matches!(read, ReadOutcome::Item(_)) {
+            self.0.peek(context).await?;
+        }
+        Ok(read)
+    }
+}
+
+struct EnlistedPeekWriter(String);
+
+impl ItemWriter<Value> for EnlistedPeekWriter {
+    async fn write(
+        &self,
+        items: &[Value],
+        mut context: WriteContext<'_>,
+    ) -> Result<WriteOutcome, WriterError> {
+        let transaction = context.transaction().ok_or_else(WriterError::new)?;
+        for item in items {
+            let bindings = [
+                BusinessValue::text(&self.0),
+                BusinessValue::i64(item.as_i64().ok_or_else(WriterError::new)?),
+            ];
+            transaction.execute(BusinessStatement::new(
+                "INSERT INTO oxide_batch_business.jsonl_peek_output (job_name, item) VALUES ($1, $2)",
+                &bindings,
+            )).await.map_err(WriterError::from_business_transaction)?;
+        }
+        Ok(WriteOutcome::Written)
+    }
+}
+
+struct RemoveFileOnDrop<'a>(&'a std::path::Path);
+
+impl Drop for RemoveFileOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
 }
 
 /// Proves the JSONL writer truncates a physically-present but
