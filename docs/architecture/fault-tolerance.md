@@ -397,10 +397,11 @@ Retry completion reports `Cancelled` when a reserved component re-invocation
 was not performed or stopped before completion. The ordinal stays consumed.
 Cleanup after the transaction boundary observes the live stop token; callbacks
 inside an open transaction retain the configured in-flight mask, with one
-explicit pre-commit exception: when replay filters all writer output, the
-runtime closes the pending retry with `after_retry(Cancelled)` before
-committing, passing the live `scope.retry_stop` even under `FinishChunk`, and
-a callback error rolls back before the commit check. The subsequent commit
+explicit pre-commit exception: the runtime closes any still-pending retry
+before committing, reporting `Cancelled` if replay did not re-invoke the
+reserved component. It passes the live `scope.retry_stop` to `after_retry`
+even under `FinishChunk`; a callback error rolls back before the commit check.
+The subsequent commit
 decision still checks the masked `scope.stop`, so successful cleanup allows
 `FinishChunk` to commit. A cleanup failure cannot replace an authoritative
 UNKNOWN, and a stopped attempt retains its original disposition for chunk
