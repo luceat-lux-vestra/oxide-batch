@@ -563,10 +563,16 @@ async fn unknown_partition_blocks_parent_aggregation() -> Result<(), Box<dyn Err
     let Err(error) = result else {
         return Err("UNKNOWN produced a final report".into());
     };
-    assert!(matches!(
-        error,
-        FlowRuntimeError::UnresolvedPartitionOutcome { .. }
-    ));
+    let FlowRuntimeError::UnresolvedPartitionOutcome { step_execution_id } = error else {
+        return Err(format!("expected UnresolvedPartitionOutcome, got {error:?}").into());
+    };
+    let mut unit = repository.begin().await?;
+    let parent = unit
+        .get_step_execution(step_execution_id)
+        .await?
+        .ok_or("parent missing")?;
+    assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
+    unit.rollback().await?;
     Ok(())
 }
 
@@ -1462,17 +1468,19 @@ async fn partition_unresolved_outcome_preserves_unknown_worker_repeat_diagnostic
     let result = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref())
         .launch(&job, &parameters, &stop)
         .await;
-    let Err(FlowRuntimeError::UnresolvedPartitionOutcome {
+    let Err(FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic {
         step_execution_id,
         diagnostic,
     }) = result
     else {
-        return Err(format!("expected UnresolvedPartitionOutcome, got {result:?}").into());
+        return Err(
+            format!("expected UnresolvedPartitionOutcomeWithDiagnostic, got {result:?}").into(),
+        );
     };
     assert!(
         matches!(
-            diagnostic.as_deref(),
-            Some(FlowFailure::Repeat { node, failure })
+            diagnostic.as_ref(),
+            FlowFailure::Repeat { node, failure }
                 if node == &worker_node
                     && matches!(
                         failure.primary(),

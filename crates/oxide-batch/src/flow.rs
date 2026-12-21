@@ -1697,8 +1697,13 @@ pub enum FlowRuntimeError {
     UnresolvedPartitionOutcome {
         /// Parent partitioned step execution blocked by uncertainty.
         step_execution_id: StepExecutionId,
-        /// Original value-redacted diagnostic from the selected UNKNOWN worker, when available.
-        diagnostic: Option<Box<FlowFailure>>,
+    },
+    /// A durable ambiguous child blocks assignment and parent aggregation, with a diagnostic.
+    UnresolvedPartitionOutcomeWithDiagnostic {
+        /// Parent partitioned step execution blocked by uncertainty.
+        step_execution_id: StepExecutionId,
+        /// Original value-redacted diagnostic from the selected UNKNOWN worker.
+        diagnostic: Box<FlowFailure>,
     },
     /// The application partitioner failed before a complete plan committed.
     PartitionerRejected {
@@ -1849,7 +1854,8 @@ impl fmt::Display for FlowRuntimeError {
                 formatter,
                 "flow requires {required} repository connections but only {configured} are configured"
             ),
-            Self::UnresolvedPartitionOutcome {
+            Self::UnresolvedPartitionOutcome { step_execution_id }
+            | Self::UnresolvedPartitionOutcomeWithDiagnostic {
                 step_execution_id, ..
             } => write!(
                 formatter,
@@ -1924,6 +1930,7 @@ impl Error for FlowRuntimeError {
             | Self::UndeclaredCapability { .. }
             | Self::InsufficientPoolCapacity { .. }
             | Self::UnresolvedPartitionOutcome { .. }
+            | Self::UnresolvedPartitionOutcomeWithDiagnostic { .. }
             | Self::PartitionerRejected { .. }
             | Self::ScopeResolution { .. }
             | Self::ScopeConstruction { .. } => None,
@@ -2070,6 +2077,7 @@ impl FlowRuntimeError {
                     ..
                 }
                 | Self::UnresolvedPartitionOutcome { .. }
+                | Self::UnresolvedPartitionOutcomeWithDiagnostic { .. }
                 | Self::Repository(RepositoryError::NestedJobChildUnresolved {
                     status: BatchStatus::Unknown,
                     ..
@@ -2192,7 +2200,6 @@ mod uncertainty_priority_tests {
         };
         let confirmed = FlowRuntimeError::UnresolvedPartitionOutcome {
             step_execution_id: id,
-            diagnostic: None,
         };
         for (first, second) in [
             (reported.clone(), confirmed.clone()),
@@ -2269,6 +2276,22 @@ impl From<crate::IncrementerError> for FlowRuntimeError {
 enum NestedJobDisposition {
     Terminal(Box<crate::NestedJobLink>),
     Unresolved(BatchStatus),
+}
+
+// Within step execution an error is unconfirmed by default. A failed scope
+// assembly can report confirmation only after the terminal step write succeeds.
+struct StepRunError(ScopeError);
+
+impl From<FlowRuntimeError> for StepRunError {
+    fn from(error: FlowRuntimeError) -> Self {
+        Self(ScopeError::unconfirmed(error))
+    }
+}
+
+impl From<RepositoryError> for StepRunError {
+    fn from(error: RepositoryError) -> Self {
+        FlowRuntimeError::from(error).into()
+    }
 }
 
 struct ScopeError {
@@ -2652,7 +2675,10 @@ impl<'a> FlowLauncher<'a> {
                     }),
                 };
             }
-            Err(scope_error) if is_scope_assembly_failure(&scope_error.error) => {
+            Err(scope_error)
+                if scope_error.terminal_confirmed
+                    && is_scope_assembly_failure(&scope_error.error) =>
+            {
                 let summary =
                     self.job_failure_summary(FailureCategory::UserComponent, retry_boundary_id)?;
                 self.finish_job(&execution, BatchStatus::Failed, Some(summary))
@@ -2892,7 +2918,7 @@ impl<'a> FlowLauncher<'a> {
                                     &correlation,
                                 )
                                 .await
-                                .map_err(ScopeError::unconfirmed)?;
+                                .map_err(|step_error| step_error.0)?;
                             listener_failures.extend(run.listener_failures);
                             steps.push(run.execution.clone());
                             if run.outcome == TaskletExecutionOutcome::Unknown {
@@ -3119,7 +3145,7 @@ impl<'a> FlowLauncher<'a> {
                                     retry_boundary_id,
                                 )
                                 .await
-                                .map_err(ScopeError::unconfirmed)?;
+                                .map_err(|step_error| step_error.0)?;
                             listener_failures.extend(run.listener_failures);
                             steps.push(run.execution.clone());
                             if run.outcome == TaskletExecutionOutcome::Unknown {
@@ -4279,7 +4305,7 @@ impl<'a> FlowLauncher<'a> {
                     &correlation,
                 )
                 .await
-                .map_err(ScopeError::unconfirmed)?;
+                .map_err(|step_error| step_error.0)?;
             status = status_for_tasklet(run.outcome);
             exit_status = run.exit_status;
             failure = run.failure.map(ScopeFailure::Allocated);
@@ -4431,7 +4457,6 @@ impl<'a> FlowLauncher<'a> {
             .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
-                diagnostic: None,
             });
         }
 
@@ -4582,9 +4607,14 @@ impl<'a> FlowLauncher<'a> {
                 });
             }
 
-            return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
-                step_execution_id: parent.id(),
-                diagnostic,
+            return Err(match diagnostic {
+                Some(diagnostic) => FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic {
+                    step_execution_id: parent.id(),
+                    diagnostic,
+                },
+                None => FlowRuntimeError::UnresolvedPartitionOutcome {
+                    step_execution_id: parent.id(),
+                },
             });
         }
 
@@ -4657,7 +4687,6 @@ impl<'a> FlowLauncher<'a> {
             .await?;
             return Err(FlowRuntimeError::UnresolvedPartitionOutcome {
                 step_execution_id: parent.id(),
-                diagnostic: None,
             });
         }
         let parent = self
@@ -4832,6 +4861,8 @@ impl<'a> FlowLauncher<'a> {
             let input = PartitionWorkerInput::from_partition(&assigned);
             match catch_unwind(AssertUnwindSafe(|| binding.worker.create(input))) {
                 Ok(tasklet_step) if tasklet_step.name() == binding.worker.step_name() => {
+                    // A terminal worker step alone does not confirm the
+                    // partition result or terminalize the partition parent.
                     self.run_step(
                         job,
                         compiled.worker().id(),
@@ -4843,7 +4874,8 @@ impl<'a> FlowLauncher<'a> {
                         job_scope,
                         &correlation,
                     )
-                    .await?
+                    .await
+                    .map_err(|step_error| step_error.0.error)?
                 }
                 Ok(_) | Err(_) => {
                     let failure = self.next_failure_summary(FailureCategory::UserComponent)?;
@@ -5769,7 +5801,7 @@ impl<'a> FlowLauncher<'a> {
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation: &ExecutionCorrelation,
         retry_boundary_id: Option<crate::FailureId>,
-    ) -> Result<StepRun, FlowRuntimeError> {
+    ) -> Result<StepRun, StepRunError> {
         let context = ListenerContext::new(correlation, parameters, stop_token);
         for (index, (_, listener)) in registration.listeners().iter().enumerate() {
             if let Err(kind) = invoke_before_step(listener.as_ref(), context).await {
@@ -5834,9 +5866,9 @@ impl<'a> FlowLauncher<'a> {
             Err(error) if is_scope_assembly_failure(&error) => {
                 self.fail_unstarted_scope_step(&created, correlation, compiled.id())
                     .await?;
-                return Err(error);
+                return Err(StepRunError(ScopeError::confirmed(error)));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let started = match self.start_step(&created).await {
             Ok(started) => started,
@@ -5844,7 +5876,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let terminal_rollback = AtomicBool::new(false);
@@ -5879,7 +5911,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
 
@@ -5951,7 +5983,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let unknown_diagnostic = |outcome| {
@@ -5982,7 +6014,7 @@ impl<'a> FlowLauncher<'a> {
                     if let Some(scope) = step_scope.as_mut() {
                         let _ = scope.close().await;
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             let Ok(identity) = fault
@@ -6012,7 +6044,7 @@ impl<'a> FlowLauncher<'a> {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 match fault
@@ -6047,11 +6079,9 @@ impl<'a> FlowLauncher<'a> {
                     if let Some(scope) = step_scope.as_mut() {
                         let _ = scope.close().await;
                     }
-                    return Err(error.step_persistence(
-                        durable.id(),
-                        outcome,
-                        unknown_diagnostic(outcome),
-                    ));
+                    return Err(error
+                        .step_persistence(durable.id(), outcome, unknown_diagnostic(outcome))
+                        .into());
                 }
             };
         }
@@ -6076,7 +6106,7 @@ impl<'a> FlowLauncher<'a> {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 failures.push(ListenerFailure::new(
@@ -6312,7 +6342,7 @@ impl<'a> FlowLauncher<'a> {
         stop_token: &StopToken,
         job_scope: Option<&crate::scope_live::LiveScope>,
         correlation: &ExecutionCorrelation,
-    ) -> Result<StepRun, FlowRuntimeError> {
+    ) -> Result<StepRun, StepRunError> {
         let context = ListenerContext::new(correlation, parameters, stop_token);
         for (index, listener) in step.listeners().iter().enumerate() {
             if let Err(kind) = invoke_before_step(listener.as_ref(), context).await {
@@ -6377,9 +6407,9 @@ impl<'a> FlowLauncher<'a> {
             Err(error) if is_scope_assembly_failure(&error) => {
                 self.fail_unstarted_scope_step(&created, correlation, node_id)
                     .await?;
-                return Err(error);
+                return Err(StepRunError(ScopeError::confirmed(error)));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let started = match self.start_step(&created).await {
             Ok(started) => started,
@@ -6387,7 +6417,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let terminal_rollback = AtomicBool::new(false);
@@ -6439,7 +6469,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let repeat_failure = repeat_invocation.failure;
@@ -6487,7 +6517,7 @@ impl<'a> FlowLauncher<'a> {
                 if let Some(scope) = step_scope.as_mut() {
                     let _ = scope.close().await;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let mut failures = Vec::new();
@@ -6510,7 +6540,7 @@ impl<'a> FlowLauncher<'a> {
                         if let Some(scope) = step_scope.as_mut() {
                             let _ = scope.close().await;
                         }
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
                 failures.push(ListenerFailure::new(

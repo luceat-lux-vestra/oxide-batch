@@ -3627,12 +3627,45 @@ impl oxide_batch::FlowEventSink for RecordCommittedDecisions {
     }
 }
 
+struct RejectSplitSiblingScope {
+    armed: Arc<AtomicBool>,
+    terminal_write_failure: Option<InMemoryJobRepository>,
+}
+
+impl oxide_batch::ScopedComponentFactory for RejectSplitSiblingScope {
+    fn create<'a>(
+        &'a self,
+        _context: oxide_batch::ScopedFactoryContext<'a>,
+    ) -> BoxFuture<'a, Result<oxide_batch::ScopedComponentHandle, oxide_batch::ScopedFactoryError>>
+    {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(repository) = self.terminal_write_failure.as_ref() {
+                    repository.inject_next_step_terminal_commit_failure();
+                }
+                return Err(oxide_batch::ScopedFactoryError);
+            }
+            Ok(oxide_batch::ScopedComponentHandle::new(()))
+        })
+    }
+
+    fn cleanup(
+        &self,
+        _component: oxide_batch::ScopedComponentHandle,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::ScopedCleanupError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[tokio::test]
 async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_error()
 -> Result<(), Box<dyn Error>> {
     use oxide_batch::{
         ExitPattern, FaultStateError, FlowRuntimeError, FlowTransition, JobInstanceKey, JoinNode,
-        LocalFailurePolicy, NodeId, RepositoryError, SplitBranch, SplitBudget, SplitNode,
+        LocalFailurePolicy, NodeId, RepositoryError, ScopeBuildFailureKind, ScopeFactoryKind,
+        ScopeKind, ScopeResolverKind, ScopedComponentDefinition, ScopedComponentId,
+        ScopedComponentRegistration, SplitBranch, SplitBudget, SplitNode, StepComponents, StepNode,
+        TaskletStep,
     };
 
     #[derive(Clone, Copy)]
@@ -3640,12 +3673,32 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
         BeforeWork,
         InFlightTerminal,
         InFlightUnknownTerminal,
+        RejectScope {
+            tasklet: bool,
+            fail_terminal_write: bool,
+        },
     }
 
     for mode in [
         SiblingMode::BeforeWork,
         SiblingMode::InFlightTerminal,
         SiblingMode::InFlightUnknownTerminal,
+        SiblingMode::RejectScope {
+            tasklet: false,
+            fail_terminal_write: false,
+        },
+        SiblingMode::RejectScope {
+            tasklet: false,
+            fail_terminal_write: true,
+        },
+        SiblingMode::RejectScope {
+            tasklet: true,
+            fail_terminal_write: false,
+        },
+        SiblingMode::RejectScope {
+            tasklet: true,
+            fail_terminal_write: true,
+        },
     ] {
         let policy = retry_policy()?;
         let name = JobName::new("split-retirement-sibling-error")?;
@@ -3667,19 +3720,33 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                 .with_fault_policy(policy.clone()),
             ))
             .with_sequence(leaf.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
-        let sibling_branch = FlowGraph::new(sibling.clone())
-            .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
+        let sibling_is_tasklet = matches!(mode, SiblingMode::RejectScope { tasklet: true, .. });
+        let sibling_step_name = StepName::new("sibling-step")?;
+        let sibling_node = if sibling_is_tasklet {
+            FlowNode::step(StepNode::new(
                 sibling.clone(),
-                StepName::new("sibling-step")?,
+                sibling_step_name.clone(),
+                StepComponents::Tasklet(ComponentRevision::new("tasklet-v1")?),
+            ))
+        } else {
+            FlowNode::custom_leaf(CustomLeafNode::new(
+                sibling.clone(),
+                sibling_step_name.clone(),
                 CustomLeafKind::new("example.handler")?,
                 ComponentRevision::new("handler-v1")?,
                 StateSchemaId::new("example.state")?,
                 StateSchemaVersion::new(1)?,
-            )))
+            ))
+        };
+        let sibling_branch = FlowGraph::new(sibling.clone())
+            .with_node(sibling_node)
             .with_sequence(
                 sibling.clone(),
                 FlowTarget::Terminal(TerminalKind::Complete),
             )?;
+        let scoped_component = ScopedComponentId::new("sibling-scope")?;
+        let scoped_factory_kind = ScopeFactoryKind::new("test-factory")?;
+        let scoped_factory_revision = ComponentRevision::new("factory-v1")?;
         let plan = FlowGraph::new(prepare.clone())
             .with_node(FlowNode::custom_leaf(CustomLeafNode::new(
                 prepare.clone(),
@@ -3708,10 +3775,20 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                 ExitPattern::new("*")?,
                 FlowTarget::Terminal(TerminalKind::Complete),
             ))
+            .with_scoped_component(ScopedComponentDefinition::new(
+                ScopeKind::Step,
+                scoped_component.clone(),
+                scoped_factory_kind.clone(),
+                scoped_factory_revision.clone(),
+                ScopeResolverKind::new("structured-selector")?,
+                ComponentRevision::new("resolver-v1")?,
+                Vec::new(),
+            )?)
             .compile(&name, DefinitionRevision::new("v1")?)?;
 
         let (clock, ids, inner_repo) = infrastructure();
         let fail_next_begin = Arc::new(AtomicBool::new(false));
+        let reject_scope = Arc::new(AtomicBool::new(false));
         let store = Arc::new(ArmBeginFailureOnRetirement {
             inner: RetirementFailureStore::new(
                 InMemoryFaultState::new_custom_leaf(
@@ -3721,10 +3798,10 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                 true,
                 false,
             ),
-            fail_next_begin: if matches!(mode, SiblingMode::BeforeWork) {
-                Arc::clone(&fail_next_begin)
-            } else {
-                Arc::new(AtomicBool::new(false))
+            fail_next_begin: match mode {
+                SiblingMode::BeforeWork => Arc::clone(&fail_next_begin),
+                SiblingMode::RejectScope { .. } => Arc::clone(&reject_scope),
+                _ => Arc::new(AtomicBool::new(false)),
             },
         });
         let runtime = FaultRuntime::new(
@@ -3734,7 +3811,9 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
             ChunkDeliveryMode::AtLeastOnce,
         )?;
         let sibling_handler: Arc<dyn CustomLeafHandler> = match mode {
-            SiblingMode::BeforeWork => Arc::new(SucceedCustomLeafHandler),
+            SiblingMode::BeforeWork | SiblingMode::RejectScope { .. } => {
+                Arc::new(SucceedCustomLeafHandler)
+            }
             SiblingMode::InFlightTerminal => Arc::new(InjectStepTerminalFailureHandler {
                 repository: inner_repo.clone(),
                 outcome: TaskletOutcome::Completed,
@@ -3765,8 +3844,14 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                     Arc::new(RetryThenCheckpointLeaf(AtomicUsize::new(0))),
                 )
                 .with_fault_runtime(runtime),
+            )?;
+        let job = if sibling_is_tasklet {
+            job.with_tasklet_step(
+                sibling.clone(),
+                TaskletStep::new(sibling_step_name, Arc::new(CompleteTasklet)),
             )?
-            .with_custom_leaf_registration(
+        } else {
+            job.with_custom_leaf_registration(
                 sibling.clone(),
                 CustomLeafRegistration::new(
                     CustomLeafKind::new("example.handler")?,
@@ -3775,7 +3860,26 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                     StateSchemaVersion::new(1)?,
                     sibling_handler,
                 ),
-            )?;
+            )?
+        };
+        let job = job.with_scoped_component_registration(ScopedComponentRegistration::new(
+            ScopeKind::Step,
+            scoped_component,
+            scoped_factory_kind,
+            scoped_factory_revision,
+            Vec::new(),
+            Arc::new(RejectSplitSiblingScope {
+                armed: reject_scope,
+                terminal_write_failure: matches!(
+                    mode,
+                    SiblingMode::RejectScope {
+                        fail_terminal_write: true,
+                        ..
+                    }
+                )
+                .then(|| inner_repo.clone()),
+            }),
+        )?)?;
         let wrapped = ArmedBeginFailureRepository {
             inner: inner_repo.clone(),
             fail_next_begin,
@@ -3832,6 +3936,35 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
                     "unexpected error for InFlightUnknownTerminal: {error:?}"
                 );
             }
+            SiblingMode::RejectScope {
+                fail_terminal_write,
+                ..
+            } => {
+                let FlowRuntimeError::SplitSiblingRetirementFailure {
+                    node,
+                    error: FaultStateError::Unavailable,
+                    sibling,
+                } = &error
+                else {
+                    return Err(format!("expected both split errors, got {error:?}").into());
+                };
+                assert_eq!(node, &leaf);
+                if fail_terminal_write {
+                    assert!(matches!(
+                        sibling.as_ref(),
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    ));
+                } else {
+                    assert!(matches!(
+                        sibling.as_ref(),
+                        FlowRuntimeError::ScopeConstruction {
+                            scope: ScopeKind::Step,
+                            failure: ScopeBuildFailureKind::FactoryRejected,
+                            ..
+                        }
+                    ));
+                }
+            }
         }
 
         let mut unit = inner_repo.begin().await?;
@@ -3861,6 +3994,27 @@ async fn split_drain_siblings_preserves_retirement_failure_alongside_sibling_err
             }
             SiblingMode::InFlightUnknownTerminal => {
                 assert_eq!(job_exec.metadata().status(), BatchStatus::Unknown);
+            }
+            SiblingMode::RejectScope {
+                fail_terminal_write,
+                ..
+            } => {
+                let expected = if fail_terminal_write {
+                    BatchStatus::Started
+                } else {
+                    BatchStatus::Failed
+                };
+                assert_eq!(job_exec.metadata().status(), expected);
+                let durable = unit
+                    .latest_flow_step(instance.id(), &sibling)
+                    .await?
+                    .ok_or("sibling step missing")?;
+                let step_status = durable.execution().metadata().status();
+                if fail_terminal_write {
+                    assert_ne!(step_status, BatchStatus::Failed);
+                } else {
+                    assert_eq!(step_status, BatchStatus::Failed);
+                }
             }
         }
         unit.rollback().await?;
