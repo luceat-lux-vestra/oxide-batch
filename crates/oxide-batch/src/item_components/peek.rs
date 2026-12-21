@@ -2,10 +2,10 @@
 //!
 //! [`PeekReader`] buffers at most one delegate outcome. Repeated peeks do not
 //! call the delegate again, and the following [`crate::ItemReader::read`] call
-//! consumes the buffered outcome. Peeking can advance a paired stream's
-//! physical position before logical consumption; see the restart limitation
-//! on [`PeekReader`].
+//! consumes the buffered outcome. Physical lookahead and committed logical
+//! position are distinct; see the supported restart boundary on [`PeekReader`].
 
+use crate::chunk::ReadLookahead;
 use crate::{ItemReader, ReadContext, ReadOutcome, ReaderError};
 
 enum Peeked<I> {
@@ -32,15 +32,14 @@ pub enum PeekOutcome<'a, I> {
 /// # Contract
 ///
 /// - **Input/output**: `I`, same as the delegate `R`.
-/// - **State/checkpoint**: the buffer is in-memory only. A peek calls the
-///   delegate's [`crate::ItemReader::read`] and can advance the position saved
-///   by a paired [`crate::ItemStream`] before the item is logically consumed.
-/// - **Restartability**: conditional on the delegate and the checkpoint
-///   boundary. Consume buffered lookahead before allowing a stream update
-///   that records the delegate's advanced position. Otherwise a fresh reader
-///   can skip the unconsumed item on restart. Do not use this composition
-///   when outstanding lookahead can cross that checkpoint boundary; the
-///   wrapper does not persist its buffer or rewind the delegate.
+/// - **State/checkpoint**: the buffer is in-memory only. The direct JSONL
+///   reader and paired stream retain the last logically consumed byte
+///   boundary until [`crate::ItemReader::read`] releases a peeked item.
+/// - **Restartability**: other streams do not inherit this behavior.
+///   Consume buffered lookahead before their checkpoint update, or a fresh
+///   reader may skip an unconsumed item. Checkpointed JSONL does not support
+///   handing its outstanding item off to another lookahead or using a
+///   single speculative call to advance through several records.
 /// - **Ordering**: preserves the delegate's order within an attempt; the
 ///   restart limitation above applies across attempts.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.
@@ -49,14 +48,15 @@ pub enum PeekOutcome<'a, I> {
 ///   observed while peeking is cached and returned by the next `read` too,
 ///   consistent with the delegate's own stable stop behavior.
 /// - **Close**: nothing to close.
-/// - **Malformed input**: propagates the delegate's [`ReaderError`]
-///   unchanged; an error is never cached, so the next `peek`/`read` retries
-///   the delegate.
+/// - **Malformed input**: errors are never cached. When JSONL rejects a
+///   speculative record, it retains the prior boundary; an ordinary read
+///   can still report checkpoint advancement for an actual read skip.
 /// - **Support tier**: first-party.
 /// - **Evidence**: `crates/oxide-batch-test/tests/item_components_decorators.rs`.
 pub struct PeekReader<I, R> {
     inner: R,
     buffered: Option<Peeked<I>>,
+    lookahead: Option<ReadLookahead>,
 }
 
 impl<I, R> PeekReader<I, R>
@@ -69,6 +69,7 @@ where
         Self {
             inner,
             buffered: None,
+            lookahead: None,
         }
     }
 
@@ -82,14 +83,38 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the delegate's [`ReaderError`] unchanged; a failed lookahead
-    /// is never cached, so the next call retries the delegate.
+    /// Returns the delegate's [`ReaderError`], or a user component error
+    /// when checkpointed lookahead cannot safely complete. Errors are not
+    /// cached.
     pub async fn peek(
         &mut self,
         context: ReadContext<'_>,
     ) -> Result<PeekOutcome<'_, I>, ReaderError> {
         if self.buffered.is_none() {
-            let outcome = self.inner.read(context).await?;
+            if self
+                .lookahead
+                .as_ref()
+                .is_some_and(ReadLookahead::is_pending)
+            {
+                // An adapter did not return the checkpointed item it read.
+                // Retain the safe position and require a fresh reader.
+                return Err(ReaderError::new());
+            }
+            let outcome = if context.is_lookahead() {
+                self.inner.read(context.with_nested_lookahead()).await?
+            } else {
+                let lookahead = self.lookahead.get_or_insert_with(ReadLookahead::new);
+                lookahead.prepare()?;
+                self.inner.read(context.with_lookahead(lookahead)).await?
+            };
+            if !matches!(outcome, ReadOutcome::Item(_))
+                && self
+                    .lookahead
+                    .as_ref()
+                    .is_some_and(ReadLookahead::is_pending)
+            {
+                return Err(ReaderError::new());
+            }
             self.buffered = Some(match outcome {
                 ReadOutcome::Item(item) => Peeked::Item(item),
                 ReadOutcome::EndOfInput => Peeked::EndOfInput,
@@ -110,7 +135,20 @@ where
     R: ItemReader<I>,
 {
     async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
+        if self
+            .lookahead
+            .as_ref()
+            .is_some_and(ReadLookahead::is_pending)
+            && (self.buffered.is_none() || context.is_lookahead())
+        {
+            // Neither an undisclosed outcome nor handing a buffered item to
+            // another lookahead acknowledges logical consumption.
+            return Err(ReaderError::new());
+        }
         if let Some(buffered) = self.buffered.take() {
+            if let Some(lookahead) = self.lookahead.as_ref() {
+                lookahead.consume();
+            }
             return Ok(match buffered {
                 Peeked::Item(item) => ReadOutcome::Item(item),
                 Peeked::EndOfInput => ReadOutcome::EndOfInput,

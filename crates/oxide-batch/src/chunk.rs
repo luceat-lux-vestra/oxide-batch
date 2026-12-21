@@ -3,6 +3,8 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     BoxFuture, Checkpoint, ChunkCounts, ComponentStateEnvelope, EffectId, ExecutionContext,
@@ -13,19 +15,105 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct ReadContext<'a> {
     stop: &'a StopToken,
+    lookahead: Option<ReadLookaheadMode<'a>>,
 }
 
 impl<'a> ReadContext<'a> {
     /// Constructs a reader call scope.
     #[must_use]
     pub const fn new(stop: &'a StopToken) -> Self {
-        Self { stop }
+        Self {
+            stop,
+            lookahead: None,
+        }
     }
 
     /// Borrows the cooperative stop token.
     #[must_use]
     pub const fn stop_token(self) -> &'a StopToken {
         self.stop
+    }
+
+    pub(crate) const fn with_lookahead(self, marker: &'a ReadLookahead) -> Self {
+        Self {
+            stop: self.stop,
+            lookahead: Some(ReadLookaheadMode::Direct(marker)),
+        }
+    }
+
+    pub(crate) const fn with_nested_lookahead(self) -> Self {
+        Self {
+            stop: self.stop,
+            lookahead: Some(ReadLookaheadMode::Nested),
+        }
+    }
+
+    pub(crate) const fn is_lookahead(self) -> bool {
+        self.lookahead.is_some()
+    }
+
+    pub(crate) const fn lookahead(self) -> Option<ReadLookaheadMode<'a>> {
+        self.lookahead
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadLookaheadMode<'a> {
+    Direct(&'a ReadLookahead),
+    Nested,
+}
+
+#[derive(Debug, Default)]
+struct LookaheadProgress {
+    observed: AtomicU64,
+    consumed: AtomicU64,
+}
+
+// One shared progress allocation per decorator, with monotonically identified
+// speculative calls. Both the reader and its paired stream can observe
+// acknowledgement without persisting the buffered application value.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadLookahead {
+    progress: Arc<LookaheadProgress>,
+    generation: u64,
+}
+
+impl ReadLookahead {
+    pub(crate) fn new() -> Self {
+        Self {
+            progress: Arc::new(LookaheadProgress::default()),
+            generation: 1,
+        }
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<(), ReaderError> {
+        if self.is_consumed() {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(ReaderError::new)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(&self) {
+        self.progress
+            .observed
+            .store(self.generation, Ordering::Release);
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.progress.observed.load(Ordering::Acquire) == self.generation && !self.is_consumed()
+    }
+
+    pub(crate) fn consume(&self) {
+        self.progress
+            .consumed
+            .store(self.generation, Ordering::Release);
+    }
+
+    pub(crate) fn is_consumed(&self) -> bool {
+        self.progress.consumed.load(Ordering::Acquire) >= self.generation
     }
 }
 

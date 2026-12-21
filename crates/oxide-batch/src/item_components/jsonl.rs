@@ -338,6 +338,46 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 }
 
+#[derive(Default)]
+struct JsonLinesReaderPosition {
+    checkpoint: u64,
+    tentative: Option<(u64, crate::chunk::ReadLookahead)>,
+}
+
+impl JsonLinesReaderPosition {
+    fn checkpoint(&self) -> u64 {
+        self.tentative
+            .as_ref()
+            .filter(|(_, ticket)| ticket.is_consumed())
+            .map_or(self.checkpoint, |(after, _)| *after)
+    }
+
+    fn begin_read(&mut self) -> Result<u64, ReaderError> {
+        if self
+            .tentative
+            .as_ref()
+            .is_some_and(|(_, ticket)| !ticket.is_consumed())
+        {
+            // A checkpointed JSONL reader can have at most one outstanding
+            // item. In particular, a speculative aggregate cannot silently
+            // advance past further records using one item ticket.
+            return Err(ReaderError::new());
+        }
+        self.checkpoint = self.checkpoint();
+        self.tentative = None;
+        Ok(self.checkpoint)
+    }
+
+    fn record_item(&mut self, after: u64, lookahead: Option<&crate::chunk::ReadLookahead>) {
+        if let Some(ticket) = lookahead {
+            ticket.observe();
+            self.tentative = Some((after, ticket.clone()));
+        } else {
+            self.checkpoint = after;
+        }
+    }
+}
+
 /// A restartable [`crate::ItemReader`] over any `Read + Seek` JSON Lines
 /// source.
 ///
@@ -353,7 +393,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 ///   this position, and forces the *next* call to re-seek to it (even when
 ///   it is byte 0) before reading anything -- a retry never continues from
 ///   an unconfirmed mid-line source position, so it can neither duplicate a
-///   committed line nor resume inside one.
+///   committed line nor resume inside one. When explicitly looked ahead by
+///   [`crate::item_components::PeekReader`], the physical cursor can move
+///   without updating the saved position. A fresh reader still sees an
+///   outstanding item first; the durable state remains only a byte offset.
 /// - **Ordering**: preserves file order.
 /// - **Thread safety**: `Send`; used exclusively (`&mut self`).
 /// - **Reentrancy**: not reentrant.
@@ -376,15 +419,17 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 ///   content, and is declared [`crate::StateSensitivity::NonSensitive`].
 /// - **Malformed input**: a line whose content does not parse as one JSON
 ///   value (including an empty line, and a line whose raw byte length
-///   exceeds the configured bound) is a [`ReaderError`] in
-///   [`crate::FailureCategory::UserComponent`] with
+///   exceeds the configured bound) on an ordinary read is a [`ReaderError`]
+///   in [`crate::FailureCategory::UserComponent`] with
 ///   [`ReaderError::has_checkpoint_advanced`] `true`: the line's bytes
 ///   (through the next line terminator, or end of input) are always consumed
 ///   before the parse is attempted, so the next record's boundary is
 ///   independently knowable regardless of whether this line parses --
 ///   configure skip or fail for this failure class, not retry (a retry
 ///   re-invokes the reader against the *next* line, not the same one). A
-///   file's final line is a record whether or not it carries a trailing
+///   failed speculative read instead retains the last logical position
+///   and cannot supply checkpoint advancement for a read skip. A file's
+///   final line is a record whether or not it carries a trailing
 ///   terminator; a file that ends exactly after a terminator produces no
 ///   phantom trailing empty record.
 /// - **Support tier**: first-party.
@@ -393,7 +438,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 pub struct JsonLinesReader<Src> {
     source: BufReader<Src>,
     max_record_bytes: usize,
-    position: Arc<Mutex<u64>>,
+    position: Arc<Mutex<JsonLinesReaderPosition>>,
     /// `true` until the source's physical position is *confirmed* to match
     /// the authoritative `position`: armed initially, and re-armed by any
     /// operation that leaves that match unproven (a failed seek, or a read
@@ -405,11 +450,10 @@ pub struct JsonLinesReader<Src> {
 }
 
 impl<Src: Read + Seek> JsonLinesReader<Src> {
-    fn seek_if_needed(&mut self) -> Result<(), ReaderError> {
+    fn seek_if_needed(&mut self, target: u64) -> Result<(), ReaderError> {
         if !self.needs_seek {
             return Ok(());
         }
-        let target = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
         self.source
             .seek(SeekFrom::Start(target))
             .map_err(|_| ReaderError::with_category(FailureCategory::TransientInfrastructure))?;
@@ -423,10 +467,19 @@ where
     I: From<Value> + 'static,
     Src: Read + Seek + Send,
 {
-    async fn read(&mut self, _context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
+    async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
         std::future::ready(()).await;
-        self.seek_if_needed()?;
-        let before = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let lookahead = match context.lookahead() {
+            Some(crate::chunk::ReadLookaheadMode::Direct(ticket)) => Some(ticket),
+            Some(crate::chunk::ReadLookaheadMode::Nested) => return Err(ReaderError::new()),
+            None => None,
+        };
+        let before = self
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_read()?;
+        self.seek_if_needed(before)?;
         let Ok(outcome) = read_bounded_line(&mut self.source, self.max_record_bytes) else {
             // The line may be partially consumed into the buffered reader
             // at an arbitrary mid-record position with no matching
@@ -439,25 +492,34 @@ where
                 FailureCategory::TransientInfrastructure,
             ));
         };
-        match outcome {
-            BoundedLine::Eof => Ok(ReadOutcome::EndOfInput),
-            BoundedLine::TooLong { consumed } => {
-                *self.position.lock().unwrap_or_else(PoisonError::into_inner) = before + consumed;
-                Err(ReaderError::new().with_checkpoint_advanced(true))
-            }
+        let (item, consumed) = match outcome {
+            BoundedLine::Eof => return Ok(ReadOutcome::EndOfInput),
+            BoundedLine::TooLong { consumed } => (None, consumed),
             BoundedLine::Line { bytes, consumed } => {
-                *self.position.lock().unwrap_or_else(PoisonError::into_inner) = before + consumed;
-                let value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| ReaderError::new().with_checkpoint_advanced(true))?;
-                Ok(ReadOutcome::Item(value.into()))
+                (serde_json::from_slice::<Value>(&bytes).ok(), consumed)
             }
+        };
+        if item.is_none() && lookahead.is_some() {
+            // A failed peek did not consume an item or produce checkpoint
+            // advancement proof. Re-seek to the previous logical byte on
+            // retry; an ordinary read can still consume a known bad line.
+            self.needs_seek = true;
+            return Err(ReaderError::new());
         }
+        self.position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_item(before + consumed, lookahead);
+        item.map_or_else(
+            || Err(ReaderError::new().with_checkpoint_advanced(true)),
+            |value| Ok(ReadOutcome::Item(value.into())),
+        )
     }
 }
 
 /// The [`crate::ItemStream`] half of a [`JsonLinesReader`].
 pub struct JsonLinesReaderStream {
-    position: Arc<Mutex<u64>>,
+    position: Arc<Mutex<JsonLinesReaderPosition>>,
     namespace: ComponentStreamIdentity,
 }
 
@@ -472,10 +534,15 @@ impl crate::ItemStream for JsonLinesReaderStream {
             let restored = envelope
                 .decode::<u64>(&codec)
                 .map_err(|_| StreamOpenError::new())?;
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) = restored;
+            *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
+                JsonLinesReaderPosition {
+                    checkpoint: restored,
+                    tentative: None,
+                };
             Ok(StreamOpenOutcome::Restored)
         } else {
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+            *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
+                JsonLinesReaderPosition::default();
             Ok(StreamOpenOutcome::Initial)
         }
     }
@@ -486,7 +553,11 @@ impl crate::ItemStream for JsonLinesReaderStream {
     ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
         std::future::ready(()).await;
         let codec = reader_position_codec();
-        let current = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkpoint();
         ComponentStateEnvelope::encode(
             self.namespace.clone(),
             &current,
@@ -520,7 +591,7 @@ where
     I: From<Value> + 'static,
     Src: Read + Seek + Send,
 {
-    let position = Arc::new(Mutex::new(0));
+    let position = Arc::new(Mutex::new(JsonLinesReaderPosition::default()));
     let reader = JsonLinesReader {
         source: BufReader::new(source),
         max_record_bytes: format.max_record_bytes,
