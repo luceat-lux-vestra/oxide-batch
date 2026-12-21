@@ -39,7 +39,8 @@ pub enum PeekOutcome<'a, I> {
 ///   Consume buffered lookahead before their checkpoint update, or a fresh
 ///   reader may skip an unconsumed item. Checkpointed JSONL does not support
 ///   handing its outstanding item off to another lookahead or using a
-///   single speculative call to advance through several records.
+///   single speculative call to advance through several records. An
+///   unopened JSONL stream leaves ordinary same-attempt delegation unchanged.
 /// - **Ordering**: preserves the delegate's order within an attempt; the
 ///   restart limitation above applies across attempts.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.

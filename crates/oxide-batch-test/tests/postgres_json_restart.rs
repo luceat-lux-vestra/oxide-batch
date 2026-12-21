@@ -266,11 +266,13 @@ async fn jsonl_reader_restarts_after_the_last_committed_line() -> Result<(), Box
 }
 
 /// Exercise the same-resource commit boundary with an outstanding lookahead.
-/// The second chunk reaches pre-commit, then the real PostgreSQL transaction
-/// rolls back. A fresh reader must resume from physically committed bytes.
+/// The second chunk has written its output in the real PostgreSQL transaction
+/// when injection rejects the candidate before issuing checkpoint SQL. The
+/// rollback removes that output, and a fresh reader resumes from the prior
+/// durable byte offset.
 #[tokio::test]
-async fn jsonl_peek_checkpoint_and_business_rows_roll_back_together() -> Result<(), Box<dyn Error>>
-{
+async fn jsonl_peek_preserves_prior_checkpoint_after_enlisted_write_rollback()
+-> Result<(), Box<dyn Error>> {
     let Some(url) = runtime_url() else {
         eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
         return Ok(());

@@ -340,6 +340,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 
 #[derive(Default)]
 struct JsonLinesReaderPosition {
+    // Before the paired stream is opened, retain ordinary same-attempt
+    // reads: no runtime has registered a durable checkpoint boundary.
+    checkpointing: bool,
     checkpoint: u64,
     tentative: Option<(u64, crate::chunk::ReadLookahead)>,
 }
@@ -469,16 +472,17 @@ where
 {
     async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
         std::future::ready(()).await;
-        let lookahead = match context.lookahead() {
-            Some(crate::chunk::ReadLookaheadMode::Direct(ticket)) => Some(ticket),
-            Some(crate::chunk::ReadLookaheadMode::Nested) => return Err(ReaderError::new()),
-            None => None,
+        let (before, lookahead) = {
+            let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+            let lookahead = match (position.checkpointing, context.lookahead()) {
+                (true, Some(crate::chunk::ReadLookaheadMode::Direct(ticket))) => Some(ticket),
+                (true, Some(crate::chunk::ReadLookaheadMode::Nested)) => {
+                    return Err(ReaderError::new());
+                }
+                _ => None,
+            };
+            (position.begin_read()?, lookahead)
         };
-        let before = self
-            .position
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_read()?;
         self.seek_if_needed(before)?;
         let Ok(outcome) = read_bounded_line(&mut self.source, self.max_record_bytes) else {
             // The line may be partially consumed into the buffered reader
@@ -536,13 +540,17 @@ impl crate::ItemStream for JsonLinesReaderStream {
                 .map_err(|_| StreamOpenError::new())?;
             *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
                 JsonLinesReaderPosition {
+                    checkpointing: true,
                     checkpoint: restored,
                     tentative: None,
                 };
             Ok(StreamOpenOutcome::Restored)
         } else {
             *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
-                JsonLinesReaderPosition::default();
+                JsonLinesReaderPosition {
+                    checkpointing: true,
+                    ..JsonLinesReaderPosition::default()
+                };
             Ok(StreamOpenOutcome::Initial)
         }
     }

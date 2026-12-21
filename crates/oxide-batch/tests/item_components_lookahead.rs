@@ -159,6 +159,50 @@ async fn passing_a_pending_jsonl_item_between_lookaheads_does_not_acknowledge_it
     Ok(())
 }
 
+#[tokio::test]
+async fn unopened_jsonl_preserves_nested_same_attempt_lookahead() -> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let (delegate, _, _) = jsonl_reader::<Value, _>(
+        Cursor::new(b"1\n22\n"),
+        JsonLinesFormat::new(),
+        ComponentStreamIdentity::new("test.lookahead.unpaired.nested")?,
+    );
+    let mut inner = PeekReader::new(delegate);
+    assert_eq!(inner.peek(context).await?, PeekOutcome::Item(&json!(1)));
+    let mut outer = PeekReader::new(inner);
+    assert_eq!(outer.peek(context).await?, PeekOutcome::Item(&json!(1)));
+    assert_eq!(outer.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(outer.peek(context).await?, PeekOutcome::Item(&json!(22)));
+    assert_eq!(outer.read(context).await?, ReadOutcome::Item(json!(22)));
+    assert_eq!(outer.read(context).await?, ReadOutcome::EndOfInput);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unopened_jsonl_preserves_aggregate_same_attempt_lookahead() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::item_components::AggregatingReader;
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let (delegate, _, _) = jsonl_reader::<Value, _>(
+        Cursor::new(b"1\n22\n333\n"),
+        JsonLinesFormat::new(),
+        ComponentStreamIdentity::new("test.lookahead.unpaired.aggregate")?,
+    );
+    let aggregation =
+        AggregatingReader::new(delegate, ChunkSize::new(2)?, |items: Vec<Value>| items);
+    let mut reader = PeekReader::new(aggregation);
+    let first = vec![json!(1), json!(22)];
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&first));
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(first));
+    assert_eq!(
+        reader.read(context).await?,
+        ReadOutcome::Item(vec![json!(333)])
+    );
+    assert_eq!(reader.read(context).await?, ReadOutcome::EndOfInput);
+    Ok(())
+}
+
 struct PeekBeforeReturning<R>(PeekReader<Value, R>);
 
 impl<R: ItemReader<Value>> ItemReader<Value> for PeekBeforeReturning<R> {
