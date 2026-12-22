@@ -2,7 +2,7 @@
   "document": "The executable closure of the M5 conformance campaign",
   "note": "The single source of truth for what the conformance campaign is made of. The producer reads it to record the object identity of every path at the tree it actually ran on; the verifier reads it to require those identities to still hold. Neither restates the list, because a list kept in two places is a list that will disagree.",
   "rule": "A change to anything here changes what the evidence is evidence of, so retained reports produced before the change may not be promoted after it: the campaign has to be run again. A change to anything not here — documentation, the changelog, or unrelated jobs in `.github/workflows/ci.yml` — leaves retained evidence valid. The dedicated `.github/workflows/m5-conformance.yml` is bound as one object, so changes to the conformance provisioning or call layer invalidate conformance evidence without binding the rest of CI.",
-  "closure_scope_note": "Two things this campaign owes are not the same thing. The row-proof denominator is the 42 accepted M0-M4 rows and the 133 scenarios the accepted-scope document assigns to them; every assigned scenario must report `ok`, and every row must be proved by at least one. The execution envelope is the 30 unique `(package, target)` test binaries those 133 assignments touch; the producer derives this set from the scope document and selects exactly these targets, but each selected target is run in full — not filtered to only its assigned scenarios — so a test inside a selected target that the accepted scope never named still runs, and its exit status still gates the campaign through the failed-target check, the same as an assigned scenario's outcome does. What the envelope excludes is a workspace test target outside the 30: it used to run every workspace test target `cargo metadata` reported, which made a target the accepted scope never touched at all — including every other M5 campaign's own reconciliation test — able to fail this campaign. Two of those excluded targets read `docs/project/m5-campaign-evidence.md`, a document this campaign's own retention step rewrites with a report's provenance after the report is produced; a closure that included it would never converge. Narrowing the envelope to the 30 denominator-derived targets removes that dependency rather than papering over it: a workspace test target outside the envelope can change freely, and only ordinary Rust CI — not this campaign — runs and fails on it. Workspace documentation tests are a third, separate obligation the campaign has always run regardless of the accepted scope, because they execute committed rustdoc examples rather than reading anything dynamic; `workspace framework and adapter source` and `spike source` below stay whole-crate for that reason, not because every workspace test target runs.",
+  "closure_scope_note": "Two things this campaign owes are not the same thing. The row-proof denominator is the 42 accepted M0-M4 rows and the 133 scenarios the accepted-scope document assigns to them; every assigned scenario must report `ok`, and every row must be proved by at least one. The execution envelope is the 30 unique `(package, target)` test binaries those 133 assignments touch; the producer derives this set from the scope document and selects exactly these targets, but each selected target is run in full — not filtered to only its assigned scenarios — so a test inside a selected target that the accepted scope never named still runs, and its exit status still gates the campaign through the failed-target check, the same as an assigned scenario's outcome does. What the envelope excludes is a workspace test target outside the 30: it used to run every workspace test target `cargo metadata` reported, which made a target the accepted scope never touched at all — including every other M5 campaign's own reconciliation test — able to fail this campaign. Two of those excluded targets read `docs/project/m5-campaign-evidence.md`, a document this campaign's own retention step rewrites with a report's provenance after the report is produced; a closure that included it would never converge. Narrowing the envelope to the 30 denominator-derived targets removes that dependency rather than papering over it: a workspace test target outside the envelope can change freely, and only ordinary Rust CI — not this campaign — runs and fails on it. Workspace documentation tests are a third, separate obligation the campaign has always run regardless of the accepted scope, because they execute committed rustdoc examples rather than reading anything dynamic; `workspace framework and adapter source` below stays whole-crate for that reason, not because every workspace test target runs.",
   "categories": {
     "workspace framework and adapter source": {
       "why": "Every scenario the accepted scope assigns runs against this code, and the workspace documentation tests exercise the rustdoc examples committed in it.",
@@ -12,14 +12,6 @@
         "crates/oxide-batch-plan/src",
         "crates/oxide-batch-repository/src",
         "crates/oxide-batch-cli/src"
-      ],
-      "pr_proof": "stale-only"
-    },
-    "spike source": {
-      "why": "The M0 architecture and M6 item-hot-path spikes are workspace members `cargo test --workspace --all-features --doc` covers, so a failing rustdoc example there fails the campaign's documentation-test obligation even though the campaign does not run either spike's own test targets.",
-      "paths": [
-        "spikes/m0-architecture/src",
-        "spikes/m6-item-hot-path/src"
       ],
       "pr_proof": "stale-only"
     },
@@ -75,7 +67,7 @@
       "pr_proof": "direct"
     },
     "cargo manifests": {
-      "why": "Feature selection, dependency ranges, and which targets `cargo metadata` reports at all. A campaign built with different features, or resolving its required targets against a different metadata graph, is a different campaign. Every workspace member's manifest is listed, including the spikes and xtask: `cargo metadata` resolves the whole workspace at once, so a malformed manifest anywhere prevents the producer from resolving its target set.",
+      "why": "Feature selection, dependency ranges, and which targets `cargo metadata` reports at all. A campaign built with different features, or resolving its required targets against a different metadata graph, is a different campaign. Every workspace member's manifest is listed, including xtask: `cargo metadata` resolves the whole workspace at once, so a malformed manifest anywhere prevents the producer from resolving its target set.",
       "paths": [
         "Cargo.toml",
         "crates/oxide-batch/Cargo.toml",
@@ -83,8 +75,6 @@
         "crates/oxide-batch-plan/Cargo.toml",
         "crates/oxide-batch-repository/Cargo.toml",
         "crates/oxide-batch-cli/Cargo.toml",
-        "spikes/m0-architecture/Cargo.toml",
-        "spikes/m6-item-hot-path/Cargo.toml",
         "xtask/Cargo.toml"
       ],
       "pr_proof": "stale-only"
@@ -146,14 +136,6 @@
     },
     {
       "package": "oxide-batch-core",
-      "kind": "test"
-    },
-    {
-      "package": "oxide-batch-m0-spikes",
-      "kind": "test"
-    },
-    {
-      "package": "oxide-batch-m6-spikes",
       "kind": "test"
     },
     {

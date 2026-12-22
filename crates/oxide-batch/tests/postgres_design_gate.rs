@@ -1,5 +1,6 @@
 //! Executable evidence for the M2 `PostgreSQL` operational design gate.
 
+#![cfg(feature = "postgres")]
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::path::Path;

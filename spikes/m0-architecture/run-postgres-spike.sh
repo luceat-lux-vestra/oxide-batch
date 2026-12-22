@@ -20,7 +20,8 @@ docker run --detach --rm \
 for _ in $(seq 1 30); do
   if docker exec "${container_name}" pg_isready --username postgres --dbname oxide_batch_spike >/dev/null 2>&1; then
     OXIDEBATCH_SPIKE_DATABASE_URL="${database_url}" \
-      cargo test -p oxide-batch-m0-spikes --test postgres -- --nocapture --test-threads=1
+      CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}" \
+      cargo test --manifest-path spikes/m0-architecture/Cargo.toml --test postgres -- --nocapture --test-threads=1
     exit 0
   fi
   sleep 1

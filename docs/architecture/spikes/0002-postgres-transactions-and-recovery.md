@@ -56,7 +56,7 @@ database:
 
 ```console
 OXIDEBATCH_SPIKE_DATABASE_URL=postgres://user:password@host/database \
-  cargo test -p oxide-batch-m0-spikes --test postgres \
+  cargo test --manifest-path spikes/m0-architecture/Cargo.toml --test postgres \
   -- --nocapture --test-threads=1
 ```
 
