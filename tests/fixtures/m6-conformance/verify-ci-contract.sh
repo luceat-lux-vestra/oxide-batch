@@ -95,6 +95,14 @@ test "$profile_tail" = "$expected_profile_tail" ||
 test "$(awk '!/^[[:space:]]*#/ {count+=gsub(/CARGO_HOME/, "")} END {print count+0}' "$workflow_path")" = 1 ||
   fail "CARGO_HOME must be scoped only to the shard run step"
 
+# The approved config uses TOML, not concrete CARGO_PROFILE variables.
+# Permit the inherited-override preflight wildcard and full-line comments.
+test "$(awk '
+  !/^[[:space:]]*#/ && /(^|[^[:alnum:]_])CARGO_PROFILE_[[:alnum:]_]+/ {++overrides}
+  END {print overrides+0}
+' "$workflow_path")" = 0 ||
+  fail "concrete CARGO_PROFILE overrides are not allowed in the M6 workflow"
+
 require_literal "partial artifact" 'name: m6-conformance-shard-postgres-${{ matrix.postgres }}-${{ matrix.shard }}'
 require_literal "partial report path" 'path: target/m6-campaigns/m6-conformance-shard-${{ matrix.shard }}.json'
 require_literal "aggregate dependency" "needs: [m6-conformance-shard]"
