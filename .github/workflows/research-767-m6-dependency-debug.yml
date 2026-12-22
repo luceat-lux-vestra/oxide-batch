@@ -1,4 +1,4 @@
-name: Research - M6 isolated dependency opt-level screen (767)
+name: Research - M6 same-runner dependency opt-level confirmation (767)
 on:
   push:
     branches: ['exp/767-m6-x64-cache-screen']
@@ -6,21 +6,13 @@ on:
 permissions:
   contents: read
 jobs:
-  screen:
-    name: PG18 shard0 (${{ matrix.variant }})
+  pair:
+    name: PG18 shard0 (same-host opt0 then opt2)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres: ["18"]
-        variant: [baseline, dependency-opt-zero]
     services:
-      postgres:
-        # matrix.postgres is a checked-in 15/18 allowlist. The matching official
-        # multi-arch image digests are immutable; an unsupported value resolves
-        # to a deliberately invalid digest and fails before campaign execution.
-        image: postgres:${{ matrix.postgres }}@sha256:${{ matrix.postgres == '15' && '926f8799aef36e00001cfe15fba7abbd37d3c5224ea57e4c858e4bb670f10561' || matrix.postgres == '18' && '4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280' || 'unsupported' }} # zizmor: ignore[unpinned-images]
+      pg0:
+        image: postgres:18@sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: oxide_batch_m6_conformance
@@ -31,12 +23,18 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
-    env:
-      OXIDEBATCH_CAMPAIGN_DIR: target/m6-campaigns
-      OXIDEBATCH_CAMPAIGN_MATRIX: postgres-${{ matrix.postgres }}
-      OXIDEBATCH_POSTGRES_ADMIN_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
-      OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
-      OXIDEBATCH_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/oxide_batch_m6_conformance
+      pg2:
+        image: postgres:18@sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: oxide_batch_m6_conformance
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres --dbname oxide_batch_m6_conformance"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,13 +50,11 @@ jobs:
           test "$(uname -m)" = x86_64
           bash .github/scripts/ensure-stable-rust.sh
           ./tests/fixtures/m6-conformance/verify-ci-contract.sh .github/workflows/m6-conformance.yml
-          git status --porcelain
-          nproc
-          free -b
-      - name: Run guarded paired source with only dependency opt-level varied
+      - name: One same-host cold opt-level pair with independent PostgreSQL state
         shell: bash
         env:
-          VARIANT: ${{ matrix.variant }}
+          PG0_ID: ${{ job.services.pg0.id }}
+          PG2_ID: ${{ job.services.pg2.id }}
         run: |
           set -euo pipefail
           export SOURCE_SHA=f295409c61a1618081ef12eec571db7551a3f16a
@@ -66,8 +62,7 @@ jobs:
           test -z "$(git status --porcelain)"
           test "$RUNNER_ARCH" = X64
           test "$(uname -m)" = x86_64
-          test ! -e target
-          # Avoid inherited compiler/cache/profile settings; both jobs start clean.
+          # Fail closed on inherited compiler/cache/profile overrides.
           while IFS= read -r name; do
             case "$name" in
               RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_*|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_INCREMENTAL|CARGO_NET_OFFLINE|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
@@ -77,54 +72,61 @@ jobs:
                 fi ;;
             esac
           done < <(compgen -e)
-          # Do not rely on an inherited CARGO_HOME (old harness failed with nounset).
-          export RESEARCH_DIR="$(mktemp -d "$RUNNER_TEMP/ob767.XXXXXXXX")"
-          export CARGO_HOME="$RESEARCH_DIR/cargo-home"
-          mkdir -p "$CARGO_HOME" "$RESEARCH_DIR/rustc"
-          test ! -e "$CARGO_HOME/config"
-          test ! -e "$CARGO_HOME/config.toml"
-          case "$VARIANT" in
-            baseline) ;;
-            dependency-opt-zero)
-              cat > "$CARGO_HOME/config.toml" <<'TOML'
-          [profile.dev.package."*"]
-          opt-level = 0
-          [profile.test.package."*"]
-          opt-level = 0
-          TOML
-              ;;
-            *) exit 2 ;;
-          esac
-          # Measure dependency fetch separately so network variance is not compiler work.
-          rustc -Vv
-          cargo -V
-          printf 'RUNNER_IMAGE=%s VERSION=%s ARCH=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$RUNNER_ARCH"
-          nproc
-          lscpu | grep -E '^(Architecture|CPU\(s\)|Vendor ID|Model name):'
-          free -b
-          sha256sum Cargo.lock Cargo.toml rust-toolchain.toml
-          /usr/bin/time -f 'FETCH elapsed=%e user=%U sys=%S maxrss_kb=%M' cargo fetch --locked
-          test -z "$(git status --porcelain)"
-          test ! -e target
-          export CARGO_NET_OFFLINE=true
-          # Record actual rustc invocation fields robustly (no opaque .fingerprint glob);
-          # the pass-through wrapper applies identical instrumentation in both arms.
-          cat > "$RESEARCH_DIR/trace-rustc" <<'SH'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          set -C
-          printf '%s\0' "${CARGO_MANIFEST_DIR:-}" "$PWD" "$@" > "$RESEARCH_DIR/rustc/$$"
-          exec "$@"
-          SH
-          chmod 700 "$RESEARCH_DIR/trace-rustc"
-          export RUSTC_WRAPPER="$RESEARCH_DIR/trace-rustc"
-          export CARGO_TERM_COLOR=never
-          /usr/bin/time -f 'CAMPAIGN elapsed=%e user=%U sys=%S maxrss_kb=%M' \
-            ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2 2>&1 | tee "$RESEARCH_DIR/campaign.log"
-          test -z "$(git status --porcelain)"
-          du -sb target
-          du -s --block-size=1 target
-          python3 -I - <<'PY'
+          export PAIR_DIR="$(mktemp -d "$RUNNER_TEMP/ob767-pair.XXXXXXXX")"
+          PAIR_DIR="$(realpath -e "$PAIR_DIR")"
+          test -d "$PAIR_DIR"
+          printf 'PAIR_ORDER=opt0,opt2 SOURCE=%s\n' "$SOURCE_SHA"
+          # Distinct official PG18 containers/data directories. All fixture variables point
+          # to the selected cluster. No test run reuses the other cluster or database.
+          [[ "$PG0_ID" =~ ^[0-9a-f]{12,64}$ ]]
+          [[ "$PG2_ID" =~ ^[0-9a-f]{12,64}$ ]]
+          test "$PG0_ID" != "$PG2_ID"
+          image0="$(docker inspect --format '{{.Image}}' "$PG0_ID")"
+          image2="$(docker inspect --format '{{.Image}}' "$PG2_ID")"
+          test -n "$image0"
+          test "$image0" = "$image2"
+          printf 'PG_CONTAINER_PAIR %s %s IMAGE_ID=%s\n' "$PG0_ID" "$PG2_ID" "$image0"
+          docker inspect --format '{{json .Mounts}}' "$PG0_ID" > "$PAIR_DIR/mounts0.json"
+          docker inspect --format '{{json .Mounts}}' "$PG2_ID" > "$PAIR_DIR/mounts2.json"
+          python3 -I - "$PAIR_DIR" <<'PY'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          def data_mounts(name):
+              return {r["Source"] for r in json.loads((p/name).read_text()) if r["Destination"].startswith("/var/lib/postgresql")}
+          a,b=data_mounts("mounts0.json"),data_mounts("mounts2.json")
+          assert not a.intersection(b), "shared PG data mount"
+          print("PG_DATA_MOUNTS_INDEPENDENT distinct containers and no shared mounted data directory")
+          PY
+          port0="$(docker port "$PG0_ID" 5432/tcp)"
+          port2="$(docker port "$PG2_ID" 5432/tcp)"
+          [[ "$port0" =~ :5432($|$'\n') ]]
+          [[ "$port2" =~ :5433($|$'\n') ]]
+          probe_pg() {
+            docker exec "$1" psql -X -U postgres -d oxide_batch_m6_conformance -At -v ON_ERROR_STOP=1 -c \
+              "SELECT current_setting('server_version_num'), (SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','public')), (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'), (SELECT count(*) FROM pg_roles WHERE rolname <> 'postgres' AND rolname !~ '^pg_');"
+          }
+          pg0="$(probe_pg "$PG0_ID")"
+          pg2="$(probe_pg "$PG2_ID")"
+          [[ "$pg0" =~ ^18[0-9]{4}\|0\|0\|0$ ]]
+          test "$pg0" = "$pg2"
+          printf 'INITIAL_PG_FRESHNESS=%s,%s\n' "$pg0" "$pg2"
+          probe_host() {
+            printf 'HOST_ARM=%s TIME=%s IMAGE=%s VERSION=%s\n' "$1" "$(date -u +%FT%TZ)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            nproc
+            lscpu | grep -E '^(Architecture|CPU\(s\)|Vendor ID|Model name):'
+            free -b
+            cat /proc/loadavg
+            awk '/^cpu MHz/{s+=$NF;n++} END{if(n)printf "visible_cpu_mhz_mean=%.2f\n",s/n;else print "visible_cpu_mhz=unavailable"}' /proc/cpuinfo
+          }
+          disk_guard() {
+            local avail
+            avail="$(df --output=avail -B1 "$PAIR_DIR" | tail -n1 | tr -d '[:space:]')"
+            [[ "$avail" =~ ^[0-9]+$ ]]
+            printf 'PAIR_DISK_AVAILABLE_BYTES=%s\n' "$avail"
+            test "$avail" -ge 5368709120
+          }
+          cat > "$PAIR_DIR/validator.py" <<'PY'
           import hashlib
           import json
           import os
@@ -268,3 +270,135 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
+          cat > "$PAIR_DIR/compare.py" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          def parse(key):
+              folder=root/key/"evidence"
+              data={}
+              for line in (folder/"validated.log").read_text().splitlines():
+                  for marker in ("COMPILER_PROOF","CANONICAL_REPORT","SHARD_PROOF"):
+                      if line.startswith(marker+" "):
+                          assert marker not in data, ("duplicate evidence",marker)
+                          data[marker]=json.loads(line[len(marker)+1:])
+              assert set(data)=={"COMPILER_PROOF","CANONICAL_REPORT","SHARD_PROOF"}
+              matches=re.findall(r"^CAMPAIGN elapsed=([0-9.]+) user=([0-9.]+) sys=([0-9.]+) maxrss_kb=(\d+)$",(folder/"campaign.log").read_text(),re.M)
+              assert len(matches)==1
+              e,u,s,m=map(float,matches[0])
+              data["elapsed"]=e
+              data["cpu"]=u+s
+              data["maxrss_kb"]=int(m)
+              data["bytes"]=int((folder/"target.bytes").read_text())
+              assert e>0 and u+s>0 and data["bytes"]>0
+              return data
+          def compare(candidate,baseline):
+              assert candidate["CANONICAL_REPORT"]==baseline["CANONICAL_REPORT"], "different canonical report"
+              assert candidate["SHARD_PROOF"]["outcome_sha256"]==baseline["SHARD_PROOF"]["outcome_sha256"]=="a665389dd97911321003f317a31dcbb448c78162f9ce9e8ad48b1f3796d44048"
+              assert candidate["SHARD_PROOF"]["named_outcomes"]==baseline["SHARD_PROOF"]["named_outcomes"]==312
+              assert candidate["SHARD_PROOF"]["targets"]==baseline["SHARD_PROOF"]["targets"]==23
+              def profile_semantics(data):
+                  return {k:{(v["debug"],v["assertions"],v["overflow"],tuple(v["kind"]),v["test"]) for v in records}
+                      for k,records in data["COMPILER_PROOF"].items()}
+              assert profile_semantics(candidate)==profile_semantics(baseline),"unintended effective profile divergence"
+              return {key:{"campaign_wall_s":d["elapsed"],"campaign_cpu_s":round(d["cpu"],3),
+                          "native_libtest_s":d["SHARD_PROOF"]["native_reported_seconds"],"target_bytes":d["bytes"],"maxrss_kb":d["maxrss_kb"]}
+                  for key,d in [("opt0",candidate),("opt2",baseline)]}
+          def main():
+              c,b=parse("opt0"),parse("opt2")
+              print("CONTROLLED_PAIR",json.dumps(compare(c,b),sort_keys=True))
+          if __name__ == "__main__":
+              main()
+          PY
+          prepare_arm() (
+            local key="$1" variant="$2"
+            mkdir "$PAIR_DIR/$key"
+            export CARGO_HOME="$PAIR_DIR/$key/cargo-home"
+            export RESEARCH_DIR="$PAIR_DIR/$key/evidence"
+            mkdir -p "$CARGO_HOME" "$RESEARCH_DIR/rustc"
+            git worktree add --detach "$PAIR_DIR/$key/source" "$SOURCE_SHA"
+            cd "$PAIR_DIR/$key/source"
+            test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+            test -z "$(git status --porcelain)"
+            test ! -e target
+            test ! -e "$CARGO_HOME/config"
+            test ! -e "$CARGO_HOME/config.toml"
+            case "$variant" in
+              baseline) ;;
+              dependency-opt-zero)
+                cat > "$CARGO_HOME/config.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          [profile.test.package."*"]
+          opt-level = 0
+          TOML
+                ;;
+              *) exit 2 ;;
+            esac
+            # Prefetch independent registry trees; never restore/save a remote compiler or Cargo cache.
+            sha256sum Cargo.lock Cargo.toml rust-toolchain.toml
+            /usr/bin/time -f 'FETCH elapsed=%e user=%U sys=%S maxrss_kb=%M' cargo fetch --locked
+            test -z "$(git status --porcelain)"
+            test ! -e target
+            cat > "$RESEARCH_DIR/trace-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          set -C
+          printf '%s\0' "${CARGO_MANIFEST_DIR:-}" "$PWD" "$@" > "$RESEARCH_DIR/rustc/$$"
+          exec "$@"
+          SH
+            chmod 700 "$RESEARCH_DIR/trace-rustc"
+          )
+          measure_arm() (
+            local key="$1" port="$2" pgid="$3"
+            export VARIANT="$4"
+            export CARGO_HOME="$PAIR_DIR/$key/cargo-home"
+            export RESEARCH_DIR="$PAIR_DIR/$key/evidence"
+            cd "$PAIR_DIR/$key/source"
+            test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+            test -z "$(git status --porcelain)"
+            test ! -e target
+            test "$(probe_pg "$pgid")" = "$pg0"
+            disk_guard
+            export OXIDEBATCH_POSTGRES_ADMIN_TEST_URL="postgres://postgres:postgres@127.0.0.1:$port/oxide_batch_m6_conformance"
+            export OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL="$OXIDEBATCH_POSTGRES_ADMIN_TEST_URL"
+            export OXIDEBATCH_POSTGRES_TEST_URL="$OXIDEBATCH_POSTGRES_ADMIN_TEST_URL"
+            export OXIDEBATCH_CAMPAIGN_MATRIX=postgres-18
+            export CARGO_NET_OFFLINE=true
+            export RUSTC_WRAPPER="$RESEARCH_DIR/trace-rustc"
+            export CARGO_TERM_COLOR=never
+            rustc -Vv | tee "$RESEARCH_DIR/rustc-version"
+            cargo -V | tee "$RESEARCH_DIR/cargo-version"
+            probe_host "$key-start"
+            /usr/bin/time -f 'CAMPAIGN elapsed=%e user=%U sys=%S maxrss_kb=%M' \
+              ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2 2>&1 | tee "$RESEARCH_DIR/campaign.log"
+            probe_host "$key-end"
+            test -z "$(git status --porcelain)"
+            du -sb target | tee "$RESEARCH_DIR/target-size.log"
+            awk 'NR==1{print $1}' "$RESEARCH_DIR/target-size.log" > "$RESEARCH_DIR/target.bytes"
+            du -s --block-size=1 target
+            python3 -I "$PAIR_DIR/validator.py" | tee "$RESEARCH_DIR/validated.log"
+          )
+          # Both lockfile downloads precede measured phases. Source and cache dirs do not overlap.
+          prepare_arm opt0 dependency-opt-zero
+          prepare_arm opt2 baseline
+          disk_guard
+          # Candidate goes first to avoid a warm-toolchain/page-cache advantage for candidate.
+          # Separate same-host PG clusters eliminate application-state carryover.
+          measure_arm opt0 5432 "$PG0_ID" dependency-opt-zero
+          # Retain only proof/timings, remove first arm compiler output from fresh ephemeral runner.
+          # This is a new, experiment-owned target directory, not a repository/remote cache or user data.
+          first_target="$PAIR_DIR/opt0/source/target"
+          test -d "$first_target"
+          test ! -L "$first_target"
+          test "$(realpath -e "$first_target")" = "$first_target"
+          test -s "$PAIR_DIR/opt0/evidence/validated.log"
+          rm -rf -- "$first_target"
+          sleep 5
+          measure_arm opt2 5433 "$PG2_ID" baseline
+          cmp "$PAIR_DIR/opt0/evidence/rustc-version" "$PAIR_DIR/opt2/evidence/rustc-version"
+          cmp "$PAIR_DIR/opt0/evidence/cargo-version" "$PAIR_DIR/opt2/evidence/cargo-version"
+          python3 -I "$PAIR_DIR/compare.py" "$PAIR_DIR"
+          test -z "$(git status --porcelain)"
