@@ -562,3 +562,32 @@ async fn reopening_paired_jsonl_stream_invalidates_pending_peek_buffer()
     assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn opening_paired_jsonl_stream_invalidates_pre_open_peek_buffer() -> Result<(), Box<dyn Error>>
+{
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let (delegate, stream, _) = jsonl_reader::<Value, _>(
+        Cursor::new(b"1\n22\n"),
+        JsonLinesFormat::new(),
+        ComponentStreamIdentity::new("test.lookahead.preopen")?,
+    );
+    let mut reader = PeekReader::new(delegate);
+
+    // Peek before the first open, then open from byte 0: reads must yield 1, 22 (not 1, 1).
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(1)));
+    stream.open(StreamOpenContext::new(None, &stop)).await?;
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 5);
+
+    // Peek EOF, then reopen from byte 0: stale EOF must be discarded.
+    assert_eq!(reader.peek(context).await?, PeekOutcome::EndOfInput);
+    stream.open(StreamOpenContext::new(None, &stop)).await?;
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
+    Ok(())
+}

@@ -347,6 +347,9 @@ struct JsonLinesReaderPosition {
     seek_on_read: bool,
     checkpoint: u64,
     tentative: Option<(u64, crate::chunk::ReadLookahead)>,
+    // Most recent direct lookahead ticket (including pre-open and EOF peeks)
+    // so stream open can invalidate any stale buffered outcome before seeking.
+    last_lookahead: Option<crate::chunk::ReadLookahead>,
 }
 
 impl JsonLinesReaderPosition {
@@ -487,8 +490,12 @@ where
                 }
                 _ => None,
             };
+            let before = position.begin_read()?;
+            if let Some(crate::chunk::ReadLookaheadMode::Direct(ticket)) = context.lookahead() {
+                position.last_lookahead = Some(ticket.clone());
+            }
             (
-                position.begin_read()?,
+                before,
                 lookahead,
                 std::mem::take(&mut position.seek_on_read),
             )
@@ -559,11 +566,17 @@ impl crate::ItemStream for JsonLinesReaderStream {
         {
             ticket.invalidate();
         }
+        if let Some(ticket) = position.last_lookahead.take()
+            && !ticket.is_consumed()
+        {
+            ticket.invalidate();
+        }
         *position = JsonLinesReaderPosition {
             checkpointing: true,
             seek_on_read: true,
             checkpoint: restored,
             tentative: None,
+            last_lookahead: None,
         };
         Ok(outcome)
     }
