@@ -5,7 +5,7 @@
 //! consumes the buffered outcome. Physical lookahead and committed logical
 //! position are distinct; see the supported restart boundary on [`PeekReader`].
 
-use crate::chunk::{ReadLookahead, ReadLookaheadMode};
+use crate::chunk::ReadLookahead;
 use crate::{FailureCategory, ItemReader, ReadContext, ReadOutcome, ReaderError};
 
 enum Peeked<I> {
@@ -112,13 +112,14 @@ where
                 // Retain the safe position and require a fresh reader.
                 return Err(ReaderError::with_category(FailureCategory::Invariant));
             }
-            let outcome = if context.is_lookahead() {
-                self.inner.read(context.with_nested_lookahead()).await?
+            let lookahead = self.lookahead.get_or_insert_with(ReadLookahead::new);
+            lookahead.prepare()?;
+            let next_context = if context.is_lookahead() {
+                context.with_nested_lookahead(lookahead)
             } else {
-                let lookahead = self.lookahead.get_or_insert_with(ReadLookahead::new);
-                lookahead.prepare()?;
-                self.inner.read(context.with_lookahead(lookahead)).await?
+                context.with_lookahead(lookahead)
             };
+            let outcome = self.inner.read(next_context).await?;
             if !matches!(outcome, ReadOutcome::Item(_))
                 && self
                     .lookahead
@@ -173,8 +174,8 @@ where
         }
         if let Some(buffered) = self.buffered.take() {
             if let Some(lookahead) = self.lookahead.as_ref() {
-                if let Some(ReadLookaheadMode::Direct(downstream)) = context.lookahead() {
-                    lookahead.forward_invalidation(downstream);
+                if let Some(mode) = context.lookahead() {
+                    lookahead.forward_invalidation(mode.ticket());
                 }
                 lookahead.consume();
             }

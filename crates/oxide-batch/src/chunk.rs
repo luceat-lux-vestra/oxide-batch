@@ -41,10 +41,10 @@ impl<'a> ReadContext<'a> {
         }
     }
 
-    pub(crate) const fn with_nested_lookahead(self) -> Self {
+    pub(crate) const fn with_nested_lookahead(self, marker: &'a ReadLookahead) -> Self {
         Self {
             stop: self.stop,
-            lookahead: Some(ReadLookaheadMode::Nested),
+            lookahead: Some(ReadLookaheadMode::Nested(marker)),
         }
     }
 
@@ -60,7 +60,15 @@ impl<'a> ReadContext<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ReadLookaheadMode<'a> {
     Direct(&'a ReadLookahead),
-    Nested,
+    Nested(&'a ReadLookahead),
+}
+
+impl<'a> ReadLookaheadMode<'a> {
+    pub(crate) const fn ticket(self) -> &'a ReadLookahead {
+        match self {
+            Self::Direct(ticket) | Self::Nested(ticket) => ticket,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -147,6 +155,10 @@ impl ReadLookahead {
 
     pub(crate) fn is_invalidated(&self) -> bool {
         self.progress.invalidated.load(Ordering::Acquire) >= self.generation
+    }
+
+    pub(crate) fn same_decorator(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.progress, &other.progress)
     }
 }
 

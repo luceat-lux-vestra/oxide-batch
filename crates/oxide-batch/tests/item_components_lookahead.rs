@@ -616,3 +616,27 @@ async fn opening_paired_jsonl_stream_invalidates_nested_pre_open_peek_buffer()
     assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 5);
     Ok(())
 }
+
+#[tokio::test]
+async fn opening_paired_jsonl_stream_invalidates_nested_pre_open_adapter_eof()
+-> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let (delegate, stream, _) = jsonl_reader::<Value, _>(
+        Cursor::new(b"1\n"),
+        JsonLinesFormat::new(),
+        ComponentStreamIdentity::new("test.lookahead.preopen.nested.eof")?,
+    );
+    let mut outer = PeekReader::new(PeekBeforeReturning(PeekReader::new(delegate)));
+
+    // Outer peek reads record 1 while the inner adapter peek caches EOF pre-open.
+    assert_eq!(outer.peek(context).await?, PeekOutcome::Item(&json!(1)));
+
+    // Opening must invalidate both outer's buffered item and inner's cached EOF.
+    stream.open(StreamOpenContext::new(None, &stop)).await?;
+    assert_eq!(outer.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
+    assert_eq!(outer.read(context).await?, ReadOutcome::EndOfInput);
+    Ok(())
+}

@@ -347,9 +347,9 @@ struct JsonLinesReaderPosition {
     seek_on_read: bool,
     checkpoint: u64,
     tentative: Option<(u64, crate::chunk::ReadLookahead)>,
-    // Most recent direct lookahead ticket (including pre-open and EOF peeks)
-    // so stream open can invalidate any stale buffered outcome before seeking.
-    last_lookahead: Option<crate::chunk::ReadLookahead>,
+    // Most recent lookahead ticket per distinct decorator (including pre-open,
+    // nested pre-open, and EOF peeks) so stream open invalidates all stale buffers.
+    lookahead_tickets: Vec<crate::chunk::ReadLookahead>,
 }
 
 impl JsonLinesReaderPosition {
@@ -376,6 +376,18 @@ impl JsonLinesReaderPosition {
         self.checkpoint = self.checkpoint();
         self.tentative = None;
         Ok(self.checkpoint)
+    }
+
+    fn track_lookahead(&mut self, ticket: &crate::chunk::ReadLookahead) {
+        if let Some(slot) = self
+            .lookahead_tickets
+            .iter_mut()
+            .find(|existing| existing.same_decorator(ticket))
+        {
+            *slot = ticket.clone();
+        } else {
+            self.lookahead_tickets.push(ticket.clone());
+        }
     }
 
     fn record_item(&mut self, after: u64, lookahead: Option<&crate::chunk::ReadLookahead>) {
@@ -483,7 +495,7 @@ where
             let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
             let lookahead = match (position.checkpointing, context.lookahead()) {
                 (true, Some(crate::chunk::ReadLookaheadMode::Direct(ticket))) => Some(ticket),
-                (true, Some(crate::chunk::ReadLookaheadMode::Nested)) => {
+                (true, Some(crate::chunk::ReadLookaheadMode::Nested(_))) => {
                     return Err(ReaderError::with_category(
                         FailureCategory::UnsupportedCapability,
                     ));
@@ -491,8 +503,8 @@ where
                 _ => None,
             };
             let before = position.begin_read()?;
-            if let Some(crate::chunk::ReadLookaheadMode::Direct(ticket)) = context.lookahead() {
-                position.last_lookahead = Some(ticket.clone());
+            if let Some(mode) = context.lookahead() {
+                position.track_lookahead(mode.ticket());
             }
             (
                 before,
@@ -566,7 +578,7 @@ impl crate::ItemStream for JsonLinesReaderStream {
         {
             ticket.invalidate();
         }
-        if let Some(ticket) = position.last_lookahead.take() {
+        for ticket in position.lookahead_tickets.drain(..) {
             ticket.invalidate();
         }
         *position = JsonLinesReaderPosition {
@@ -574,7 +586,7 @@ impl crate::ItemStream for JsonLinesReaderStream {
             seek_on_read: true,
             checkpoint: restored,
             tentative: None,
-            last_lookahead: None,
+            lookahead_tickets: Vec::new(),
         };
         Ok(outcome)
     }
