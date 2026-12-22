@@ -426,7 +426,17 @@ mod jsonl_hard_stop {
         {
             return Ok(None);
         }
+        let requires_db = matches!(
+            std::env::var("GITHUB_JOB").as_deref(),
+            Ok("postgres-item-components" | "m6-conformance-shard")
+        );
         let Some(url) = runtime_url() else {
+            if requires_db {
+                return Err(
+                    "dedicated hosted PostgreSQL job did not configure OXIDEBATCH_POSTGRES_TEST_URL"
+                        .into(),
+                );
+            }
             return Ok(None);
         };
         let options: sqlx::postgres::PgConnectOptions = url.parse()?;
