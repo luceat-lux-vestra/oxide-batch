@@ -1950,8 +1950,13 @@ impl FlowRuntimeError {
     #[must_use]
     pub fn unknown_diagnostic(&self) -> Option<&FlowFailure> {
         match self {
-            Self::UnknownStepPersistence { diagnostic, .. }
-            | Self::SplitSiblingUnknown { diagnostic, .. } => diagnostic.as_deref(),
+            Self::UnknownStepPersistence { diagnostic, .. } => diagnostic.as_deref(),
+            Self::SplitSiblingUnknown {
+                diagnostic,
+                sibling,
+            } => diagnostic
+                .as_deref()
+                .or_else(|| sibling.unknown_diagnostic()),
             Self::UnknownPartitionFinalization {
                 diagnostic, prior, ..
             }
@@ -2070,7 +2075,9 @@ impl FlowRuntimeError {
         };
         let prior_priority = prior.uncertainty_priority();
         let error_priority = error.uncertainty_priority();
-        if prior_priority > 0 && error_priority > 0 {
+        let retain_secondary = (prior_priority > 0 && error.carries_retirement_failure())
+            || (error_priority > 0 && prior.carries_retirement_failure());
+        if (prior_priority > 0 && error_priority > 0) || retain_secondary {
             let (primary, secondary) = if error_priority > prior_priority {
                 (error, prior)
             } else {
@@ -2328,7 +2335,7 @@ mod uncertainty_priority_tests {
     }
 
     #[test]
-    fn uncertainty_outranks_priority_zero_retirement_failure_in_either_order() {
+    fn uncertainty_retains_priority_zero_retirement_failure_as_secondary_in_either_order() {
         let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
         let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
             node: NodeId::new("leaf").expect("fixture node"),
@@ -2341,14 +2348,53 @@ mod uncertainty_priority_tests {
         let commit_unknown = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
 
         for uncertain in [confirmed_unknown, commit_unknown] {
+            let expected = FlowRuntimeError::ParallelUncertainty {
+                primary: Box::new(uncertain.clone()),
+                secondary: Box::new(retirement.clone()),
+            };
             for (first, second) in [
                 (uncertain.clone(), retirement.clone()),
                 (retirement.clone(), uncertain.clone()),
             ] {
                 let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-                assert_eq!(merged, uncertain);
+                assert_eq!(merged, expected);
+                assert_eq!(
+                    merged.uncertainty_priority(),
+                    uncertain.uncertainty_priority()
+                );
+                assert_eq!(
+                    merged.carries_confirmed_unknown(),
+                    uncertain.carries_confirmed_unknown()
+                );
+                assert!(merged.carries_retirement_failure());
             }
         }
+    }
+
+    #[test]
+    fn split_sibling_unknown_falls_back_to_sibling_diagnostic_when_outer_is_absent() {
+        let sibling_diag = FlowFailure::CustomLeafState {
+            node: NodeId::new("sibling-branch").expect("fixture node"),
+        };
+        let outer_diag = FlowFailure::CustomLeafState {
+            node: NodeId::new("outer-branch").expect("fixture node"),
+        };
+        let sibling = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
+            diagnostic: Some(Box::new(sibling_diag.clone())),
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let without_outer = FlowRuntimeError::SplitSiblingUnknown {
+            diagnostic: None,
+            sibling: Box::new(sibling.clone()),
+        };
+        assert_eq!(without_outer.unknown_diagnostic(), Some(&sibling_diag));
+
+        let with_outer = FlowRuntimeError::SplitSiblingUnknown {
+            diagnostic: Some(Box::new(outer_diag.clone())),
+            sibling: Box::new(sibling),
+        };
+        assert_eq!(with_outer.unknown_diagnostic(), Some(&outer_diag));
     }
 
     #[test]
