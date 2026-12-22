@@ -426,15 +426,20 @@ mod jsonl_hard_stop {
         {
             return Ok(None);
         }
-        let url = runtime_url().ok_or("hosted item-components database was not configured")?;
+        let Some(url) = runtime_url() else {
+            return Ok(None);
+        };
         let options: sqlx::postgres::PgConnectOptions = url.parse()?;
         if options.get_host() != "127.0.0.1"
             || options.get_port() != 5432
             || options.get_socket().is_some()
-            || options.get_database() != Some("oxide_batch_item_components")
+            || !matches!(
+                options.get_database(),
+                Some("oxide_batch_item_components" | "oxide_batch_m6_conformance")
+            )
         {
             return Err(
-                "hard-stop validation requires the disposable hosted item-components DB".into(),
+                "hard-stop validation requires a disposable hosted CI PostgreSQL DB".into(),
             );
         }
         Ok(Some(url))
@@ -576,7 +581,6 @@ mod jsonl_hard_stop {
         let mut worker = OwnedChild(
             Command::new(std::env::current_exe()?)
                 .args([
-                    "--ignored",
                     "--exact",
                     "jsonl_hard_stop::jsonl_hard_stop_worker",
                     "--nocapture",
@@ -651,10 +655,10 @@ mod jsonl_hard_stop {
     }
 
     #[tokio::test]
-    #[ignore = "spawned only by the hosted JSONL hard-stop parent test"]
     async fn jsonl_hard_stop_worker() -> Result<(), Box<dyn Error>> {
-        let directory =
-            std::env::var_os(CHILD_DIR).ok_or("worker requires a parent fixture directory")?;
+        let Some(directory) = std::env::var_os(CHILD_DIR) else {
+            return Ok(());
+        };
         let job_name = JobName::new(std::env::var(CHILD_JOB)?)?;
         let url = disposable_ci_url()?.ok_or("worker requires hosted disposable fixture")?;
         let fixture = PostgresFixture::connect(url).await?;

@@ -366,7 +366,9 @@ impl JsonLinesReaderPosition {
             // A checkpointed JSONL reader can have at most one outstanding
             // item. In particular, a speculative aggregate cannot silently
             // advance past further records using one item ticket.
-            return Err(ReaderError::new());
+            return Err(ReaderError::with_category(
+                FailureCategory::UnsupportedCapability,
+            ));
         }
         self.checkpoint = self.checkpoint();
         self.tentative = None;
@@ -479,7 +481,9 @@ where
             let lookahead = match (position.checkpointing, context.lookahead()) {
                 (true, Some(crate::chunk::ReadLookaheadMode::Direct(ticket))) => Some(ticket),
                 (true, Some(crate::chunk::ReadLookaheadMode::Nested)) => {
-                    return Err(ReaderError::new());
+                    return Err(ReaderError::with_category(
+                        FailureCategory::UnsupportedCapability,
+                    ));
                 }
                 _ => None,
             };
@@ -541,27 +545,27 @@ impl crate::ItemStream for JsonLinesReaderStream {
     ) -> Result<StreamOpenOutcome, StreamOpenError> {
         std::future::ready(()).await;
         let codec = reader_position_codec();
-        if let Some(envelope) = context.inherited_state() {
+        let (restored, outcome) = if let Some(envelope) = context.inherited_state() {
             let restored = envelope
                 .decode::<u64>(&codec)
                 .map_err(|_| StreamOpenError::new())?;
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
-                JsonLinesReaderPosition {
-                    checkpointing: true,
-                    seek_on_read: true,
-                    checkpoint: restored,
-                    tentative: None,
-                };
-            Ok(StreamOpenOutcome::Restored)
+            (restored, StreamOpenOutcome::Restored)
         } else {
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
-                JsonLinesReaderPosition {
-                    checkpointing: true,
-                    seek_on_read: true,
-                    ..JsonLinesReaderPosition::default()
-                };
-            Ok(StreamOpenOutcome::Initial)
+            (0, StreamOpenOutcome::Initial)
+        };
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, ticket)) = position.tentative.take()
+            && !ticket.is_consumed()
+        {
+            ticket.invalidate();
         }
+        *position = JsonLinesReaderPosition {
+            checkpointing: true,
+            seek_on_read: true,
+            checkpoint: restored,
+            tentative: None,
+        };
+        Ok(outcome)
     }
 
     async fn update(

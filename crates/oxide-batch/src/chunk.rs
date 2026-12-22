@@ -67,6 +67,7 @@ pub(crate) enum ReadLookaheadMode<'a> {
 struct LookaheadProgress {
     observed: AtomicU64,
     consumed: AtomicU64,
+    invalidated: AtomicU64,
 }
 
 // One shared progress allocation per decorator, with monotonically identified
@@ -87,11 +88,11 @@ impl ReadLookahead {
     }
 
     pub(crate) fn prepare(&mut self) -> Result<(), ReaderError> {
-        if self.is_consumed() {
+        if self.is_consumed() || self.is_invalidated() {
             self.generation = self
                 .generation
                 .checked_add(1)
-                .ok_or_else(ReaderError::new)?;
+                .ok_or_else(|| ReaderError::with_category(FailureCategory::Invariant))?;
         }
         Ok(())
     }
@@ -103,7 +104,9 @@ impl ReadLookahead {
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        self.progress.observed.load(Ordering::Acquire) == self.generation && !self.is_consumed()
+        self.progress.observed.load(Ordering::Acquire) == self.generation
+            && !self.is_consumed()
+            && !self.is_invalidated()
     }
 
     pub(crate) fn consume(&self) {
@@ -114,6 +117,16 @@ impl ReadLookahead {
 
     pub(crate) fn is_consumed(&self) -> bool {
         self.progress.consumed.load(Ordering::Acquire) >= self.generation
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.progress
+            .invalidated
+            .store(self.generation, Ordering::Release);
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.progress.invalidated.load(Ordering::Acquire) >= self.generation
     }
 }
 

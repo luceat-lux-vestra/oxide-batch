@@ -14,10 +14,11 @@ use oxide_batch::{
     ChunkFaultProgress, ChunkJob, ChunkRestartContract, ChunkSize, ChunkStep, ChunkTransaction,
     ChunkTransactionContext, ChunkTransactionError, ChunkTransactionManager, ComponentRevision,
     ComponentStateEnvelope, ComponentStatePayload, ComponentStreamIdentity, DefinitionRevision,
-    ExecutionContext, InMemoryJobRepository, ItemReader, ItemStream, ItemWriter, JobLauncher,
-    JobName, JobParameters, NoopChunkCompletion, ReadContext, ReadOutcome, ReaderError,
-    SequentialIdGenerator, StateLimits, StateSchemaId, StateSchemaVersion, StepName, StopSource,
-    StreamOpenContext, StreamUpdateContext, SystemClock, WriteContext, WriteOutcome, WriterError,
+    ExecutionContext, FailureCategory, InMemoryJobRepository, ItemReader, ItemStream, ItemWriter,
+    JobLauncher, JobName, JobParameters, NoopChunkCompletion, ReadContext, ReadOutcome,
+    ReaderError, SequentialIdGenerator, StateLimits, StateSchemaId, StateSchemaVersion, StepName,
+    StopSource, StreamOpenContext, StreamUpdateContext, SystemClock, WriteContext, WriteOutcome,
+    WriterError,
 };
 use serde_json::{Value, json};
 
@@ -151,7 +152,10 @@ async fn passing_a_pending_jsonl_item_between_lookaheads_does_not_acknowledge_it
     let mut inner = PeekReader::new(delegate);
     assert_eq!(inner.peek(context).await?, PeekOutcome::Item(&json!(1)));
     let mut outer = PeekReader::new(inner);
-    assert!(outer.peek(context).await.is_err());
+    let Err(error) = outer.peek(context).await else {
+        return Err("nested lookahead handoff must fail closed".into());
+    };
+    assert_eq!(error.category(), FailureCategory::UnsupportedCapability);
     assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 0);
     assert_eq!(outer.read(context).await?, ReadOutcome::Item(json!(1)));
     assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
@@ -489,8 +493,17 @@ async fn checkpointed_jsonl_refuses_multi_record_speculation_without_advancing()
     let aggregation =
         AggregatingReader::new(delegate, ChunkSize::new(2)?, |items: Vec<Value>| items);
     let mut reader = PeekReader::new(aggregation);
-    assert!(reader.peek(ReadContext::new(&stop)).await.is_err());
-    assert!(reader.read(ReadContext::new(&stop)).await.is_err());
+    let Err(peek_error) = reader.peek(ReadContext::new(&stop)).await else {
+        return Err("multi-record speculative peek must fail closed".into());
+    };
+    assert_eq!(
+        peek_error.category(),
+        FailureCategory::UnsupportedCapability
+    );
+    let Err(read_error) = reader.read(ReadContext::new(&stop)).await else {
+        return Err("read after dropped lookahead item must fail closed".into());
+    };
+    assert_eq!(read_error.category(), FailureCategory::Invariant);
     assert_eq!(
         checkpoint_byte(&stream.update(StreamUpdateContext::new(&stop)).await?)?,
         0
@@ -510,5 +523,42 @@ async fn uncheckpointed_nested_lookahead_retains_plain_reader_behavior() -> Resu
     assert_eq!(outer.peek(context).await?, PeekOutcome::Item(&1));
     assert_eq!(outer.read(context).await?, ReadOutcome::Item(1));
     assert_eq!(outer.read(context).await?, ReadOutcome::Item(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopening_paired_jsonl_stream_invalidates_pending_peek_buffer()
+-> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let (delegate, stream, _) = jsonl_reader::<Value, _>(
+        Cursor::new(b"1\n22\n333\n"),
+        JsonLinesFormat::new(),
+        ComponentStreamIdentity::new("test.lookahead.reopen")?,
+    );
+    stream.open(StreamOpenContext::new(None, &stop)).await?;
+    let mut reader = PeekReader::new(delegate);
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+    let after_first = stream.update(update).await?;
+    assert_eq!(checkpoint_byte(&after_first)?, 2);
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+
+    // Peek the third record without consuming it, then reopen from byte 2.
+    // The next peek must discard the stale buffered item and read record 2.
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(333)));
+    stream
+        .open(StreamOpenContext::new(Some(&after_first), &stop))
+        .await?;
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(22)));
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 5);
+
+    // Peek the third record without consuming it, then reopen from byte 0.
+    // The next read must discard the stale buffered item and read record 1.
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(333)));
+    stream.open(StreamOpenContext::new(None, &stop)).await?;
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
     Ok(())
 }

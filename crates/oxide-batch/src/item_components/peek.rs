@@ -6,7 +6,7 @@
 //! position are distinct; see the supported restart boundary on [`PeekReader`].
 
 use crate::chunk::ReadLookahead;
-use crate::{ItemReader, ReadContext, ReadOutcome, ReaderError};
+use crate::{FailureCategory, ItemReader, ReadContext, ReadOutcome, ReaderError};
 
 enum Peeked<I> {
     Item(I),
@@ -41,8 +41,9 @@ pub enum PeekOutcome<'a, I> {
 ///   handing its outstanding item off to another lookahead or using a
 ///   single speculative call to advance through several records. An
 ///   unopened JSONL stream leaves ordinary same-attempt delegation unchanged.
-///   Drain any buffered outcome or construct a fresh decorator before opening
-///   the stream for another attempt; stream open does not reset this decorator.
+///   Reopening a paired JSONL stream invalidates a pending buffered item; for
+///   other streams or non-item outcomes, drain any buffered outcome or
+///   construct a fresh decorator before opening for another attempt.
 /// - **Ordering**: preserves the delegate's order within an attempt; the
 ///   restart limitation above applies across attempts.
 /// - **Thread safety**: used exclusively (`&mut self`) like every reader.
@@ -86,13 +87,21 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the delegate's [`ReaderError`], or a user component error
-    /// when checkpointed lookahead cannot safely complete. Errors are not
-    /// cached.
+    /// Returns the delegate's [`ReaderError`],
+    /// [`FailureCategory::UnsupportedCapability`] when checkpointed lookahead
+    /// composition is unsupported, or [`FailureCategory::Invariant`] if a
+    /// delegate violates lookahead tracking. Errors are not cached.
     pub async fn peek(
         &mut self,
         context: ReadContext<'_>,
     ) -> Result<PeekOutcome<'_, I>, ReaderError> {
+        if self
+            .lookahead
+            .as_ref()
+            .is_some_and(ReadLookahead::is_invalidated)
+        {
+            self.buffered = None;
+        }
         if self.buffered.is_none() {
             if self
                 .lookahead
@@ -101,7 +110,7 @@ where
             {
                 // An adapter did not return the checkpointed item it read.
                 // Retain the safe position and require a fresh reader.
-                return Err(ReaderError::new());
+                return Err(ReaderError::with_category(FailureCategory::Invariant));
             }
             let outcome = if context.is_lookahead() {
                 self.inner.read(context.with_nested_lookahead()).await?
@@ -116,7 +125,7 @@ where
                     .as_ref()
                     .is_some_and(ReadLookahead::is_pending)
             {
-                return Err(ReaderError::new());
+                return Err(ReaderError::with_category(FailureCategory::Invariant));
             }
             self.buffered = Some(match outcome {
                 ReadOutcome::Item(item) => Peeked::Item(item),
@@ -141,12 +150,26 @@ where
         if self
             .lookahead
             .as_ref()
-            .is_some_and(ReadLookahead::is_pending)
-            && (self.buffered.is_none() || context.is_lookahead())
+            .is_some_and(ReadLookahead::is_invalidated)
         {
-            // Neither an undisclosed outcome nor handing a buffered item to
-            // another lookahead acknowledges logical consumption.
-            return Err(ReaderError::new());
+            self.buffered = None;
+        }
+        if self
+            .lookahead
+            .as_ref()
+            .is_some_and(ReadLookahead::is_pending)
+        {
+            if self.buffered.is_none() {
+                // An adapter dropped a checkpointed item without returning it.
+                return Err(ReaderError::with_category(FailureCategory::Invariant));
+            }
+            if context.is_lookahead() {
+                // Handing an outstanding buffered item to another lookahead
+                // does not acknowledge logical consumption.
+                return Err(ReaderError::with_category(
+                    FailureCategory::UnsupportedCapability,
+                ));
+            }
         }
         if let Some(buffered) = self.buffered.take() {
             if let Some(lookahead) = self.lookahead.as_ref() {
