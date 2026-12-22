@@ -1,4 +1,4 @@
-name: Research - M6 dependency debug profile screen (767)
+name: Research - M6 isolated dependency opt-level screen (767)
 on:
   push:
     branches: ['exp/767-m6-x64-cache-screen']
@@ -9,12 +9,12 @@ jobs:
   screen:
     name: PG18 shard0 (${{ matrix.variant }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         postgres: ["18"]
-        variant: [baseline, dependency-debug-zero]
+        variant: [baseline, dependency-opt-zero]
     services:
       postgres:
         # matrix.postgres is a checked-in 15/18 allowlist. The matching official
@@ -41,13 +41,13 @@ jobs:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          ref: f295409c61a1618081ef12eec571db7551a3f16a
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve stable and verify original contract
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = dc3d8abb91f3447c61d2f571d3b1e68c62c2cd38
+          test "$(git rev-parse HEAD)" = f295409c61a1618081ef12eec571db7551a3f16a
           test "$RUNNER_ARCH" = X64
           test "$(uname -m)" = x86_64
           bash .github/scripts/ensure-stable-rust.sh
@@ -55,59 +55,216 @@ jobs:
           git status --porcelain
           nproc
           free -b
-      - name: Run unchanged PG18 shard0 campaign
+      - name: Run guarded paired source with only dependency opt-level varied
         shell: bash
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          test ! -e target
-          # A job-local CARGO_HOME config changes dependency debug information
-          # only. The workspace config, workspace debug level, feature flags,
-          # commands, fixture environment and checked-out tree remain unchanged.
-          if [[ "$VARIANT" == dependency-debug-zero ]]; then
-            test ! -f "$CARGO_HOME/config"
-            test ! -f "$CARGO_HOME/config.toml"
-            cat > "$CARGO_HOME/config.toml" <<'TOML'
-          [profile.dev.package."*"]
-          debug = 0
-          [profile.test.package."*"]
-          debug = 0
-          TOML
-            cat "$CARGO_HOME/config.toml"
-          fi
-          begin="$(date +%s%N)"
-          ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2
-          echo "CAMPAIGN_MS=$((($(date +%s%N)-begin)/1000000))"
-          # Check actual compiler fingerprint profile settings for representative
-          # dependency and workspace units; reject missing evidence.
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          for crate in ("serde", "oxide-batch"):
-              files = list(Path("target/debug/.fingerprint").glob(f"{crate}-*/lib-{crate.replace('-', '_')}.json"))
-              assert files, crate
-              profiles = sorted({str(json.loads(p.read_text())["profile"]) for p in files})
-              print("PROFILE_FINGERPRINT", os.environ["VARIANT"], crate, profiles)
-          PY
-          du -sb target
-          python3 - <<'PY'
-          import hashlib, json
-          from pathlib import Path
-          report = json.loads(Path("target/m6-campaigns/m6-conformance-shard-0.json").read_text())
-          assert report["passed"] and not report["violations"]
-          targets = report["targets"]
-          assert len(targets) == 23 and len({(t["package"],t["target"]) for t in targets}) == 23
-          assert all(t["succeeded"] and t["ignored"] == 0 and t["tests"] == len(t["results"]) > 0 and all(x == "ok" for x in t["results"].values()) for t in targets)
-          proof = sorted(targets, key=lambda t: (t["package"], t["target"]))
-          print("SHARD_PROOF", len(targets), sum(t["tests"] for t in targets), hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest())
-          PY
+          export SOURCE_SHA=f295409c61a1618081ef12eec571db7551a3f16a
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain)"
-      - name: Retain research shard evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: research-m6-debug-pg18-shard0-${{ matrix.variant }}
-          path: target/m6-campaigns/m6-conformance-shard-0.json
-          if-no-files-found: warn
-          retention-days: 7
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          test ! -e target
+          # Avoid inherited compiler/cache/profile settings; both jobs start clean.
+          while IFS= read -r name; do
+            case "$name" in
+              RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_*|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_INCREMENTAL|CARGO_NET_OFFLINE|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
+                if [[ -n "${!name}" ]]; then
+                  echo "unexpected inherited configuration key: $name" >&2
+                  exit 1
+                fi ;;
+            esac
+          done < <(compgen -e)
+          # Do not rely on an inherited CARGO_HOME (old harness failed with nounset).
+          export RESEARCH_DIR="$(mktemp -d "$RUNNER_TEMP/ob767.XXXXXXXX")"
+          export CARGO_HOME="$RESEARCH_DIR/cargo-home"
+          mkdir -p "$CARGO_HOME" "$RESEARCH_DIR/rustc"
+          test ! -e "$CARGO_HOME/config"
+          test ! -e "$CARGO_HOME/config.toml"
+          case "$VARIANT" in
+            baseline) ;;
+            dependency-opt-zero)
+              cat > "$CARGO_HOME/config.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          [profile.test.package."*"]
+          opt-level = 0
+          TOML
+              ;;
+            *) exit 2 ;;
+          esac
+          # Measure dependency fetch separately so network variance is not compiler work.
+          rustc -Vv
+          cargo -V
+          printf 'RUNNER_IMAGE=%s VERSION=%s ARCH=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$RUNNER_ARCH"
+          nproc
+          lscpu | grep -E '^(Architecture|CPU\(s\)|Vendor ID|Model name):'
+          free -b
+          sha256sum Cargo.lock Cargo.toml rust-toolchain.toml
+          /usr/bin/time -f 'FETCH elapsed=%e user=%U sys=%S maxrss_kb=%M' cargo fetch --locked
+          test -z "$(git status --porcelain)"
+          test ! -e target
+          export CARGO_NET_OFFLINE=true
+          # Record actual rustc invocation fields robustly (no opaque .fingerprint glob);
+          # the pass-through wrapper applies identical instrumentation in both arms.
+          cat > "$RESEARCH_DIR/trace-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          set -C
+          printf '%s\0' "${CARGO_MANIFEST_DIR:-}" "$PWD" "$@" > "$RESEARCH_DIR/rustc/$$"
+          exec "$@"
+          SH
+          chmod 700 "$RESEARCH_DIR/trace-rustc"
+          export RUSTC_WRAPPER="$RESEARCH_DIR/trace-rustc"
+          export CARGO_TERM_COLOR=never
+          /usr/bin/time -f 'CAMPAIGN elapsed=%e user=%U sys=%S maxrss_kb=%M' \
+            ./tests/fixtures/m6-conformance/run-ci-campaign.sh 0 2 2>&1 | tee "$RESEARCH_DIR/campaign.log"
+          test -z "$(git status --porcelain)"
+          du -sb target
+          du -s --block-size=1 target
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          
+          def profile_record(parts):
+              manifest, cwd, _, *args = parts
+              def values(flag):
+                  result = []
+                  for i, a in enumerate(args):
+                      if a == flag and i + 1 < len(args):
+                          result.append(args[i+1])
+                      elif a.startswith(flag + "="):
+                          result.append(a.split("=", 1)[1])
+                  return result
+              codegen = {}
+              for i, a in enumerate(args):
+                  if a == "-C" and i+1 < len(args):
+                      kv = args[i+1]
+                  elif a.startswith("-C") and len(a) > 2:
+                      kv = a[2:]
+                  else:
+                      continue
+                  k, _, v = kv.partition("=")
+                  codegen[k] = v
+              crate = values("--crate-name")
+              if not crate or not values("--emit"):
+                  return None
+              opt = int(codegen.get("opt-level", "0"))
+              debug = codegen.get("debuginfo", "0")
+              default_checks = "on" if opt == 0 else "off"
+              asserts = codegen.get("debug-assertions", default_checks)
+              overflow = codegen.get("overflow-checks", asserts)
+              return {"crate":crate[0], "manifest":manifest or cwd, "test":"--test" in args,
+                      "kind":values("--crate-type"),"opt":opt, "debug":debug,
+                      "assertions":asserts, "overflow":overflow}
+          
+          def require_profiles(records, root, cargo_home, variant):
+              expected = {"baseline":2, "dependency-opt-zero":0}[variant]
+              root = str(root) + "/"
+              registry = str(cargo_home) + "/registry/src/"
+              all_proofs = {}
+              # The external dependency override applies only to dependencies, never the
+              # project's own library, test binaries, or xtask. Check actual rustc args.
+              for name in ("serde_json", "tokio", "sqlx_core"):
+                  matching = [r for r in records if r["crate"] == name and
+                              r["manifest"].startswith(registry) and "lib" in r["kind"] and not r["test"]]
+                  assert matching, ("missing actual dependency compiler invocation", name)
+                  assert any(r["debug"] == "line-tables-only" and r["opt"] == expected
+                             and r["assertions"] == "on" and r["overflow"] == "on" for r in matching), (name, matching)
+                  assert all(r["opt"] == expected for r in matching), (name, matching)
+                  all_proofs[name] = matching
+              for name in ("oxide_batch", "oxide_batch_test", "oxide_batch_core", "oxide_batch_xtask"):
+                  matching = [r for r in records if r["crate"] == name and r["manifest"].startswith(root)]
+                  assert matching, ("missing actual workspace compiler invocation", name)
+                  assert all(r["opt"] == 0 and r["debug"] == "line-tables-only" and
+                             r["assertions"] == "on" and r["overflow"] == "on" for r in matching), (name, matching)
+                  all_proofs[name] = matching
+              return all_proofs
+          
+          def runtime_summary(log):
+              groups = []
+              running = re.compile(r"^\s*Running (unittests src/lib\.rs|tests/([^ /]+)\.rs) \(([^)]+)\)")
+              result = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; .*?finished in ([0-9.]+)s")
+              for raw in log.splitlines():
+                  line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+                  m = running.match(line)
+                  if m:
+                      binary = m[3]
+                      package = re.search(r"target/debug/build/(oxide-batch(?:-test)?)/", binary)
+                      # Actual pinned toolchain has relocated integration test binaries.
+                      # Exact target sequence validated separately against canonical report.
+                      if not package:
+                          # Cargo can also use target/debug/deps, with no package path.
+                          pkg = None
+                      else:
+                          pkg = package[1]
+                      groups.append({"target":m[2] or "__lib", "package":pkg, "summary":None})
+                      continue
+                  m = result.match(line)
+                  if m and groups:
+                      groups[-1]["summary"] = (m[1], int(m[2]), int(m[3]), int(m[4]), float(m[5]))
+              return groups
+          
+          def validate_report(report, targets, sha, groups):
+              assert report["report"] == "m6-conformance-shard" and report["schema_version"] == 1
+              assert report["passed"] and not report["violations"]
+              assert report["shard"]["index"] == 0 and report["shard"]["count"] == 2
+              assert report["target_denominator"] == 45 and str(report["postgresql_major_version"]) == "18"
+              env = report["environment"]
+              assert env["source_commit"] == sha and env["source_tree_clean"] is True
+              assert env["profile"] == "debug" and env["matrix"] == "postgres-18"
+              expected = targets[::2]
+              assert len(targets) == 45 and len(set(targets)) == 45 and len(expected) == 23
+              observed = [(x["package"], x["target"]) for x in report["targets"]]
+              assert observed == expected and [(x["package"], x["target"]) for x in report["shard"]["targets"]] == expected
+              assert len(groups) == 23, ("expected 23 top-level native libtest executions", len(groups))
+              ns = 0
+              per_target = []
+              for row, group in zip(report["targets"], groups):
+                  assert group["target"] == row["target"] and group["package"] in (row["package"], None), (row["target"], group)
+                  expected_selector = ["--lib"] if row["target"] == "__lib" else ["--test", row["target"]]
+                  assert row["selector"] == expected_selector and row["succeeded"] and row["ignored"] == 0
+                  assert row["tests"] == len(row["results"]) > 0 and all(x == "ok" for x in row["results"].values())
+                  summary = group["summary"]
+                  assert summary and summary[:4] == ("ok",row["tests"],0,0), (row["target"], summary)
+                  ns += row["tests"]
+                  per_target.append([row["package"],row["target"],summary[-1]])
+              proof = sorted(report["targets"], key=lambda t:(t["package"],t["target"]))
+              return {"targets":23,"named_outcomes":ns,
+                      "outcome_sha256":hashlib.sha256(json.dumps(proof,sort_keys=True).encode()).hexdigest(),
+                      "native_reported_seconds":round(sum(x[-1] for x in per_target),3),
+                      "per_target_seconds":per_target}
+          
+          def main():
+              ev = Path(os.environ["RESEARCH_DIR"])
+              root = Path.cwd()
+              sha = os.environ["SOURCE_SHA"]
+              home = Path(os.environ["CARGO_HOME"])
+              variant = os.environ["VARIANT"]
+              records = []
+              for file in (ev/"rustc").iterdir():
+                  parts = file.read_bytes().decode("utf-8").split("\0")
+                  assert parts[-1] == "", "truncated compiler trace"
+                  record = profile_record(parts[:-1])
+                  if record:
+                      records.append(record)
+              profiles = require_profiles(records, root, home, variant)
+              # Do not retain whole compiler argv in public artifacts; selected flags suffice.
+              print("COMPILER_PROOF", json.dumps(profiles, sort_keys=True))
+              source = (root/"xtask/src/m6_conformance.rs").read_text()
+              table = source.split("const TARGETS:",1)[1].split("];",1)[0]
+              targets = re.findall(r'^\s*\("([^"]+)", "([^"]+)"\),$',table,re.M)
+              path = root/"target/m6-campaigns/m6-conformance-shard-0.json"
+              report = json.loads(path.read_text())
+              timings = validate_report(report, targets, sha, runtime_summary((ev/"campaign.log").read_text()))
+              print("SHARD_PROOF",json.dumps(timings,sort_keys=True))
+              print("CANONICAL_REPORT",json.dumps(report,sort_keys=True))
+          
+          if __name__ == "__main__":
+              main()
+          PY
