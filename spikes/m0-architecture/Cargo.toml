@@ -1,9 +1,9 @@
 [package]
 name = "oxide-batch-m0-spikes"
 version = "0.0.0"
-edition.workspace = true
+edition = "2024"
 
-license.workspace = true
+license = "Apache-2.0"
 publish = false
 
 [dependencies]
@@ -28,5 +28,15 @@ tokio = { version = "1.53.1", features = [
     "time",
 ] }
 
-[lints]
-workspace = true
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+expect_used = "deny"
+panic = "deny"
+unwrap_used = "deny"

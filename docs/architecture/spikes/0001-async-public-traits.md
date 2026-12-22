@@ -50,7 +50,7 @@ Source and tests:
 Reproduce:
 
 ```console
-cargo test -p oxide-batch-m0-spikes \
+cargo test --manifest-path spikes/m0-architecture/Cargo.toml \
   --test execution --test native_async_comparator
 ```
 

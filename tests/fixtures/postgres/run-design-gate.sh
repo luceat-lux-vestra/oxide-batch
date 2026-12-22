@@ -295,7 +295,8 @@ docker exec -i \
   export OXIDEBATCH_DESIGN_GATE_READER_URL="postgres://oxide_batch_operator_reader:fixture-reader-only@localhost:${database_port}/oxide_batch_design"
   export OXIDEBATCH_DESIGN_GATE_TLS_ROOT="${temporary_root}/ca.crt"
   cargo test \
-    -p oxide-batch-m0-spikes \
+    -p oxide-batch \
+    --features postgres \
     --test postgres_design_gate \
     -- \
     --nocapture \

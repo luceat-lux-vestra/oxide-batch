@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+manifest="${root}/spikes/m0-architecture/Cargo.toml"
 container_name="oxide-batch-m0-spike-${PPID}-$$"
 database_port="${OXIDEBATCH_SPIKE_PORT:-55432}"
 database_url="postgres://postgres:postgres@127.0.0.1:${database_port}/oxide_batch_spike"
@@ -20,7 +22,8 @@ docker run --detach --rm \
 for _ in $(seq 1 30); do
   if docker exec "${container_name}" pg_isready --username postgres --dbname oxide_batch_spike >/dev/null 2>&1; then
     OXIDEBATCH_SPIKE_DATABASE_URL="${database_url}" \
-      cargo test -p oxide-batch-m0-spikes --test postgres -- --nocapture --test-threads=1
+      CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root}/target}" \
+      cargo test --locked --manifest-path "${manifest}" --test postgres -- --nocapture --test-threads=1
     exit 0
   fi
   sleep 1
