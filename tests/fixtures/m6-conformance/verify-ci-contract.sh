@@ -37,7 +37,72 @@ require_literal "PostgreSQL matrix" 'postgres: ["15", "18"]'
 require_literal "shard matrix" 'shard: [0, 1]'
 require_literal "shard timeout" "timeout-minutes: $(jq -er '.timeout_minutes' "${contract}")"
 require_literal "merge timeout" "timeout-minutes: $(jq -er '.merge_timeout_minutes' "${contract}")"
-require_literal "shard command" 'run: ./tests/fixtures/m6-conformance/run-ci-campaign.sh "$SHARD_INDEX" 2'
+# The workflow hash pins the whole file. The scoped check below also rejects
+# an accidentally re-pinned profile change while not mirroring the preflight.
+jq -e '.sharding.compiler_profile == {
+  scope: "m6-conformance-shard run step only",
+  cargo_home: "isolated runner-temp directory",
+  dev_dependency_opt_level: 0,
+  test_dependency_opt_level: 0,
+  workspace_profile: "unchanged",
+  release_profile: "unchanged"
+}' "$contract" >/dev/null || fail "M6 shard compiler profile contract differs"
+
+shard_step="$(awk '
+  $0 == "  m6-conformance-shard:" { in_shard=1; next }
+  /^  [^ ]/ { in_shard=0; in_step=0 }
+  in_shard && /^      - / {
+    in_step=($0 == "      - name: Run the M6 conformance shard")
+    if (in_step) ++matches
+  }
+  in_step { print }
+  END { if (matches != 1) exit 1 }
+' "$workflow_path")" || fail "missing or duplicate M6 shard run step"
+
+for literal in '          SHARD_INDEX: ${{ matrix.shard }}' '        shell: bash' '        run: |' '          set -euo pipefail' '          done < <(compgen -e)'; do
+  grep -Fxq -- "$literal" <<<"$shard_step" || fail "M6 shard step prerequisite differs: $literal"
+done
+test "$(awk '/^[[:space:]]*export[[:space:]]/ {++n} END {print n+0}' <<<"$shard_step")" = 1 ||
+  fail "M6 shard must export only its isolated Cargo home"
+if grep -Eq 'GITHUB_ENV|GITHUB_OUTPUT' <<<"$shard_step"; then
+  fail "M6 shard compiler profile must not escape the run step"
+fi
+
+# Pin just the scope-critical config creation, export and original command.
+# The config allowlist cannot grow to include debug/assertion/release overrides.
+profile_tail="$(awk '
+  /^          cargo_home=/ { active=1; ++starts }
+  active { print }
+  END { if (starts != 1) exit 1 }
+' <<<"$shard_step")" || fail "missing or duplicate M6 shard Cargo home"
+expected_profile_tail="$(cat <<'PROFILE_TAIL'
+          cargo_home="$(mktemp -d "${RUNNER_TEMP:?runner temp is required}/oxide-m6-shard.XXXXXXXX")"
+          (
+            umask 077
+            cat > "$cargo_home/config.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          [profile.test.package."*"]
+          opt-level = 0
+          TOML
+          )
+          export CARGO_HOME="$cargo_home"
+          exec ./tests/fixtures/m6-conformance/run-ci-campaign.sh "$SHARD_INDEX" 2
+PROFILE_TAIL
+)"
+test "$profile_tail" = "$expected_profile_tail" ||
+  fail "M6 shard run step compiler profile or command differs"
+test "$(awk '!/^[[:space:]]*#/ {count+=gsub(/CARGO_HOME/, "")} END {print count+0}' "$workflow_path")" = 1 ||
+  fail "CARGO_HOME must be scoped only to the shard run step"
+
+# The approved config uses TOML, not concrete CARGO_PROFILE variables.
+# Permit the inherited-override preflight wildcard and full-line comments.
+test "$(awk '
+  !/^[[:space:]]*#/ && /(^|[^[:alnum:]_])CARGO_PROFILE_[[:alnum:]_]+/ {++overrides}
+  END {print overrides+0}
+' "$workflow_path")" = 0 ||
+  fail "concrete CARGO_PROFILE overrides are not allowed in the M6 workflow"
+
 require_literal "partial artifact" 'name: m6-conformance-shard-postgres-${{ matrix.postgres }}-${{ matrix.shard }}'
 require_literal "partial report path" 'path: target/m6-campaigns/m6-conformance-shard-${{ matrix.shard }}.json'
 require_literal "aggregate dependency" "needs: [m6-conformance-shard]"
