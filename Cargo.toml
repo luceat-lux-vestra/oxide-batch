@@ -6,9 +6,11 @@ members = [
     "crates/oxide-batch-plan",
     "crates/oxide-batch-cli",
     "crates/oxide-batch-test",
+    "xtask",
+]
+exclude = [
     "spikes/m0-architecture",
     "spikes/m6-item-hot-path",
-    "xtask",
 ]
 resolver = "3"
 
