@@ -87,7 +87,10 @@ impl LifecycleTransition {
         self.transitioned_at
     }
 
-    /// Marks the transition as one whose terminal work was rolled back.
+    /// Marks a step transition as one whose terminal work was rolled back.
+    ///
+    /// Job executions do not persist execution counters and reject transitions
+    /// carrying this flag.
     #[must_use]
     pub const fn with_terminal_rollback(mut self) -> Self {
         self.terminal_rollback = true;

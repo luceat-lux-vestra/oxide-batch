@@ -394,6 +394,7 @@ async fn explicit_coercion_and_type_default_are_applied_before_link_commit()
 
 #[derive(Clone, Copy)]
 enum ChildTerminalMode {
+    Completed,
     Failed,
     Stopped,
     Unknown,
@@ -412,6 +413,7 @@ impl Tasklet for TerminalChild {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.mode {
+                ChildTerminalMode::Completed => Ok(TaskletOutcome::Completed),
                 ChildTerminalMode::Failed => Err(TaskletError::new()),
                 ChildTerminalMode::Stopped => Ok(TaskletOutcome::Stopped),
                 ChildTerminalMode::Unknown => Ok(TaskletOutcome::CommitOutcomeUnknown),
@@ -550,6 +552,259 @@ async fn unknown_child_leaves_parent_unknown_without_fabricated_terminal()
     unit.rollback().await?;
     assert!(link.terminal().is_none());
     assert_eq!(child_execution.metadata().status(), BatchStatus::Unknown);
+    Ok(())
+}
+
+fn split_nested_parent(
+    parent_name: &str,
+    child: Arc<TaskletJob>,
+) -> Result<(FlowJob, NodeId), Box<dyn Error>> {
+    use oxide_batch::{JoinNode, SplitBranch, SplitBudget, SplitNode, TaskletStepFactory};
+
+    let nested = NodeId::new("nested-child")?;
+    let node = NestedJobNode::new(
+        nested.clone(),
+        child.definition_identity().clone(),
+        ComponentRevision::new("mapping-v1")?,
+        vec![payload_mapping(MissingParameterPolicy::Fail)?],
+    )?;
+    let branch = FlowGraph::new(nested.clone())
+        .with_node(FlowNode::nested_job(node))
+        .with_sequence(nested.clone(), FlowTarget::Terminal(TerminalKind::Complete))?;
+    let sibling = NodeId::new("sibling")?;
+    let sibling_step = StepNode::new(
+        sibling.clone(),
+        StepName::new("sibling")?,
+        StepComponents::Tasklet(ComponentRevision::new("sibling-v1")?),
+    );
+    let split = NodeId::new("split")?;
+    let join = NodeId::new("join")?;
+    let name = JobName::new(parent_name)?;
+    let prepare = NodeId::new("prepare")?;
+    let prepare_name = StepName::new("prepare")?;
+    let plan = FlowGraph::new(prepare.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            prepare.clone(),
+            prepare_name.clone(),
+            StepComponents::Tasklet(ComponentRevision::new("prepare-v1")?),
+        )))
+        .with_node(FlowNode::split(SplitNode::new(
+            split.clone(),
+            vec![
+                SplitBranch::flow(branch),
+                SplitBranch::new(vec![sibling_step]),
+            ],
+            join.clone(),
+            SplitBudget::new(1, 2)?,
+        )))
+        .with_node(FlowNode::join(JoinNode::new(join.clone())))
+        .with_sequence(prepare.clone(), FlowTarget::Node(split))?
+        .with_sequence(join, FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&name, DefinitionRevision::new("v1")?)?;
+    Ok((
+        FlowJob::new(name, plan)?
+            .with_tasklet_step(
+                prepare,
+                TaskletStep::new(
+                    prepare_name,
+                    Arc::new(TerminalChild {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        mode: ChildTerminalMode::Completed,
+                    }),
+                ),
+            )?
+            .with_nested_tasklet_job(nested.clone(), child)?
+            .with_split_tasklet_factory(
+                sibling,
+                TaskletStepFactory::new(StepName::new("sibling")?, {
+                    let step_name = StepName::new("sibling")?;
+                    move || {
+                        TaskletStep::new(
+                            step_name.clone(),
+                            Arc::new(TerminalChild {
+                                calls: Arc::new(AtomicUsize::new(0)),
+                                mode: ChildTerminalMode::Completed,
+                            }),
+                        )
+                    }
+                }),
+            )?,
+        nested,
+    ))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn durable_unknown_child_survives_rejected_parent_terminal_commit()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::FlowRuntimeError;
+
+    for split in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
+        let (parent, nested) = if split {
+            split_nested_parent("unknown-parent", child)?
+        } else {
+            single_nested_parent("unknown-parent", child)?
+        };
+        let (clock, ids, repository) = infrastructure();
+        // Child terminal write succeeds; the next terminal job write is the
+        // parent's. No local step in the parent may manufacture UNKNOWN.
+        repository.inject_second_job_terminal_commit_failure();
+        let (_, stop) = StopSource::new();
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let parameters = parent_parameters("parent-unknown-rejection", Some("payload"))?;
+        let Err(FlowRuntimeError::UnknownJobFinalization {
+            job_execution_id,
+            confirmed_unknown,
+            prior,
+            cause,
+            ..
+        }) = launcher.launch(&parent, &parameters, &stop).await
+        else {
+            return Err("expected parent UNKNOWN finalization error".into());
+        };
+        assert!(confirmed_unknown, "durable nested UNKNOWN was downgraded");
+        assert!(prior.is_none());
+        assert_eq!(
+            *cause,
+            FlowRuntimeError::Repository(RepositoryError::Unavailable)
+        );
+        let mut unit = repository.begin().await?;
+        let parent_execution = unit
+            .get_job_execution(job_execution_id)
+            .await?
+            .ok_or("parent missing")?;
+        let link = unit
+            .nested_job_link(parent_execution.id(), &nested)
+            .await?
+            .ok_or("nested child link missing")?;
+        let child_execution = unit
+            .get_job_execution(link.child_job_execution_id())
+            .await?
+            .ok_or("child missing")?;
+        assert_eq!(parent_execution.metadata().status(), BatchStatus::Started);
+        assert_eq!(child_execution.metadata().status(), BatchStatus::Unknown);
+        assert!(link.terminal().is_none());
+        unit.rollback().await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            launcher.launch(&parent, &parameters, &stop).await,
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Started,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nested_unknown_preserves_child_terminal_persistence_error() -> Result<(), Box<dyn Error>> {
+    use oxide_batch::{FlowRuntimeError, LaunchError};
+
+    for reject_job in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
+        let (parent, nested) = single_nested_parent("unknown-parent", child)?;
+        let (clock, ids, repository) = infrastructure();
+        if reject_job {
+            repository.inject_next_job_terminal_commit_failure();
+        } else {
+            repository.inject_next_step_terminal_commit_failure();
+        }
+        let (_, stop) = StopSource::new();
+        let launcher = FlowLauncher::new(&repository, clock.as_ref(), ids.as_ref());
+        let parameters = parent_parameters("unknown-rejection", Some("payload"))?;
+        let Err(FlowRuntimeError::NestedLaunchUncertainty { cause }) =
+            launcher.launch(&parent, &parameters, &stop).await
+        else {
+            return Err("nested launch discarded persistence uncertainty".into());
+        };
+        let step_id = match *cause {
+            LaunchError::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } if !reject_job => {
+                assert_eq!(
+                    *cause,
+                    LaunchError::Repository(RepositoryError::Unavailable)
+                );
+                step_execution_id
+            }
+            LaunchError::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause,
+            } if reject_job => {
+                assert_eq!(
+                    *cause,
+                    LaunchError::Repository(RepositoryError::Unavailable)
+                );
+                let mut unit = repository.begin().await?;
+                let child_execution = unit
+                    .get_step_execution(step_execution_id)
+                    .await?
+                    .ok_or("child step missing")?;
+                assert_eq!(child_execution.job_execution_id(), job_execution_id);
+                unit.rollback().await?;
+                step_execution_id
+            }
+            _ => return Err("unexpected nested UNKNOWN error".into()),
+        };
+        let mut unit = repository.begin().await?;
+        let key = JobInstanceKey::new(JobName::new("unknown-parent")?, &parameters);
+        let instance = unit
+            .find_job_instance(&key)
+            .await?
+            .ok_or("parent missing")?;
+        let parent_execution = unit
+            .latest_job_execution(instance.id())
+            .await?
+            .ok_or("attempt missing")?;
+        let link = unit
+            .nested_job_link(parent_execution.id(), &nested)
+            .await?
+            .ok_or("link missing")?;
+        let child_step = unit
+            .get_step_execution(step_id)
+            .await?
+            .ok_or("child step missing")?;
+        let child_job = unit
+            .get_job_execution(link.child_job_execution_id())
+            .await?
+            .ok_or("child missing")?;
+        let expected = if reject_job {
+            BatchStatus::Unknown
+        } else {
+            BatchStatus::Started
+        };
+        assert_eq!(parent_execution.metadata().status(), BatchStatus::Unknown);
+        assert_eq!(child_step.metadata().status(), expected);
+        assert_eq!(
+            child_job.metadata().status(),
+            if reject_job {
+                BatchStatus::Started
+            } else {
+                BatchStatus::Unknown
+            }
+        );
+        assert_eq!(child_step.job_execution_id(), child_job.id());
+        assert!(link.terminal().is_none());
+        unit.rollback().await?;
+        assert!(matches!(
+            launcher.launch(&parent, &parameters, &stop).await,
+            Err(FlowRuntimeError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
     Ok(())
 }
 
@@ -711,5 +966,118 @@ async fn parent_stop_is_owned_joined_and_propagated_to_child() -> Result<(), Box
             .map(oxide_batch::NestedJobTerminalObservation::status),
         Some(BatchStatus::Stopped)
     );
+    Ok(())
+}
+
+struct FailAfterChildUnknownRepository {
+    inner: InMemoryJobRepository,
+    parent_key: JobInstanceKey,
+    nested_node: NodeId,
+}
+
+impl JobRepository for FailAfterChildUnknownRepository {
+    fn connection_capacity(&self) -> u32 {
+        self.inner.connection_capacity()
+    }
+
+    fn descriptor(&self) -> oxide_batch::RepositoryDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn begin<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Box<dyn oxide_batch::RepositoryUnitOfWork + 'a>, RepositoryError>>
+    {
+        Box::pin(async move {
+            // Probe the durable store without mutating state: once the nested
+            // child has committed `BatchStatus::Unknown`, fail the very next
+            // `begin()`. Any post-launch child reload would fail here with a
+            // plain `Repository(Unavailable)` instead of reaching parent
+            // `UnknownJobFinalization { confirmed_unknown: true, .. }`.
+            let mut probe = self.inner.begin().await?;
+            let child_unknown = if let Some(instance) =
+                probe.find_job_instance(&self.parent_key).await?
+                && let Some(parent_exec) = probe.latest_job_execution(instance.id()).await?
+                && let Some(link) = probe
+                    .nested_job_link(parent_exec.id(), &self.nested_node)
+                    .await?
+                && let Some(child_exec) = probe
+                    .get_job_execution(link.child_job_execution_id())
+                    .await?
+            {
+                child_exec.metadata().status() == BatchStatus::Unknown
+            } else {
+                false
+            };
+            probe.rollback().await?;
+            if child_unknown {
+                return Err(RepositoryError::Unavailable);
+            }
+            self.inner.begin().await
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nested_child_confirmed_unknown_uses_launch_report_without_reload()
+-> Result<(), Box<dyn Error>> {
+    use oxide_batch::FlowRuntimeError;
+
+    // Anchoring the injected `begin()` failure directly to the child's durable
+    // UNKNOWN commit ensures that any restored post-launch child reload fails
+    // with a plain `Repository(Unavailable)` instead of reaching parent
+    // `UnknownJobFinalization { confirmed_unknown: true, .. }`.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let child = terminal_child_job("unknown-child", calls.clone(), ChildTerminalMode::Unknown)?;
+    let (parent, nested) = single_nested_parent("unknown-parent", child)?;
+    let parameters = parent_parameters("reload-skipped", Some("payload"))?;
+    let parent_key = JobInstanceKey::new(JobName::new("unknown-parent")?, &parameters);
+    let (clock, ids, inner) = infrastructure();
+    let wrapped = FailAfterChildUnknownRepository {
+        inner: inner.clone(),
+        parent_key: parent_key.clone(),
+        nested_node: nested.clone(),
+    };
+    let (_, stop) = StopSource::new();
+    let error = FlowLauncher::new(&wrapped, clock.as_ref(), ids.as_ref())
+        .launch(&parent, &parameters, &stop)
+        .await
+        .expect_err(
+            "parent finalization begin was injected to fail immediately after child UNKNOWN commit",
+        );
+    assert!(
+        matches!(
+            error,
+            FlowRuntimeError::UnknownJobFinalization {
+                confirmed_unknown: true,
+                prior: None,
+                ref cause,
+                ..
+            } if matches!(cause.as_ref(), FlowRuntimeError::Repository(RepositoryError::Unavailable))
+        ),
+        "expected confirmed UNKNOWN parent finalization error, got {error:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut unit = inner.begin().await?;
+    let instance = unit
+        .find_job_instance(&parent_key)
+        .await?
+        .ok_or("parent instance missing")?;
+    let parent_exec = unit
+        .latest_job_execution(instance.id())
+        .await?
+        .ok_or("parent execution missing")?;
+    let link = unit
+        .nested_job_link(parent_exec.id(), &nested)
+        .await?
+        .ok_or("nested link missing")?;
+    let child_exec = unit
+        .get_job_execution(link.child_job_execution_id())
+        .await?
+        .ok_or("child execution missing")?;
+    assert_eq!(child_exec.metadata().status(), BatchStatus::Unknown);
+    assert_eq!(parent_exec.metadata().status(), BatchStatus::Started);
+    unit.rollback().await?;
     Ok(())
 }

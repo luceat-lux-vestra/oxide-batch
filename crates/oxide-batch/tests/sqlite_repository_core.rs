@@ -267,3 +267,82 @@ fn facade_feature_keeps_sqlite_unbundled() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn submillisecond_creation_timestamps_match_durable_sqlite_readback() -> Result<(), Box<dyn Error>>
+{
+    use oxide_batch::{
+        ComponentRevision, DefinitionIdentity, DefinitionRevision, JobInstanceKey, JobName,
+        JobParameters, StepName,
+    };
+
+    let (path, url) = database();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let created_at =
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_nanos(987_654);
+    let expected = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let result = runtime.block_on(async {
+        let config = SqliteConfig::new(url)?;
+        SqliteMigrator::migrate(&config).await?;
+        let repository =
+            SqliteJobRepository::connect(config, Arc::new(FixedClock(created_at))).await?;
+        let job_name = JobName::new("sqlite-submillisecond-created-at")?;
+        let step_name = StepName::new("step-a")?;
+        let parameters = JobParameters::new();
+        let key = JobInstanceKey::new(job_name, &parameters);
+
+        let mut unit = repository.begin().await?;
+        let instance = unit.select_or_create_job_instance(&key).await?;
+        let created_job = unit.create_job_execution(instance.instance().id()).await?;
+        assert_eq!(created_job.metadata().timestamps().created_at(), expected);
+        let created_step = unit
+            .create_step_execution(created_job.id(), &step_name)
+            .await?;
+        assert_eq!(created_step.metadata().timestamps().created_at(), expected);
+        unit.commit().await?;
+
+        let mut read_unit = repository.begin().await?;
+        assert_eq!(
+            read_unit.get_job_execution(created_job.id()).await?,
+            Some(created_job)
+        );
+        assert_eq!(
+            read_unit.get_step_execution(created_step.id()).await?,
+            Some(created_step)
+        );
+        read_unit.rollback().await?;
+
+        let def_job_name = JobName::new("sqlite-submillisecond-created-at-def")?;
+        let def_key = JobInstanceKey::new(def_job_name.clone(), &parameters);
+        let def_identity = DefinitionIdentity::tasklet(
+            &def_job_name,
+            &step_name,
+            DefinitionRevision::new("v1")?,
+            &ComponentRevision::new("tasklet-v1")?,
+        )?;
+        let mut def_unit = repository.begin().await?;
+        let def_instance = def_unit.select_or_create_job_instance(&def_key).await?;
+        let created_def_job = def_unit
+            .create_job_execution_with_definition(def_instance.instance().id(), &def_identity)
+            .await?;
+        assert_eq!(
+            created_def_job.metadata().timestamps().created_at(),
+            expected
+        );
+        def_unit.commit().await?;
+
+        let mut verify_unit = repository.begin().await?;
+        assert_eq!(
+            verify_unit.get_job_execution(created_def_job.id()).await?,
+            Some(created_def_job)
+        );
+        verify_unit.rollback().await?;
+
+        repository.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    remove_database(&path);
+    result
+}

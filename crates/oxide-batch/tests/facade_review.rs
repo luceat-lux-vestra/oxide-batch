@@ -74,7 +74,9 @@ const REVIEWED_SURFACE: &[(&str, usize)] = &[
     ("custom_leaf", 4),
     ("diagnostics", 9),
     ("fault", 2),
-    ("fault_state", 11),
+    // #752 adds the exact, bounded custom-leaf retirement proof and
+    // reservation identity.
+    ("fault_state", 13),
     ("flow", 20),
     ("item_listener", 12),
     ("item_stream", 11),

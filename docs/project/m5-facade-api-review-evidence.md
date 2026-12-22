@@ -527,3 +527,57 @@ This review is bounded to the additive #646 Explorer baseline. It does not
 promote MongoDB support, approve operator/retention/definition-registry
 capabilities, claim backup/restore or crash evidence, or change the repository
 SPI.
+
+## M8 #752 custom-leaf retirement facade review (2026-12-19)
+
+`CustomLeafRetirement` and `CustomLeafReservationIdentity` add two
+always-available fault-state protocol values: `CustomLeafRetirement` carries
+the exact original retry key, reservation identity, execution IDs, terminal
+version, checkpoint key and terminal status, and `CustomLeafReservationIdentity`
+carries the opaque, debug-redacted non-reused `NonZeroU64` reservation
+generation required by both retirement preparation/removal and explicit
+reconciliation (`complete_custom_leaf`) after capture through
+`custom_leaf_reservation_identity`. The `fault_state` group increases from 11
+to 13; the snapshot increases from 634 to 636 names. Existing optional adapter
+exports are unchanged. Keys and reservation identities remain opaque and
+debug-redacted; no application state, driver or runtime handle enters the
+public signature. The new scoped custom-leaf fault-store operations are
+fail-closed by default and require an explicitly scoped implementation (while
+`reserve_with_rollback_accounting` defaults to delegating to `reserve` and
+returning `false` for durable rollback accounting, as noted below). This
+preview API is subject to exact-candidate tests and review; it does not certify
+a durable adapter or promote support.
+
+The staged remediation additionally introduces:
+
+- `FlowLaunchReport::unknown_failure()`, an additive, read-only diagnostic
+  accessor returning the redacted diagnostic retained for an `UNKNOWN` outcome
+  without altering the authoritative `Unknown` outcome or adding a new
+  top-level facade export;
+- `FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic` and
+  `FlowRuntimeError::unknown_diagnostic()` report the selected worker's
+  redacted diagnostic alongside confirmed partition uncertainty (including when
+  preserved across publication, sibling, or parent/job finalization errors).
+  The existing `UnresolvedPartitionOutcome { step_execution_id }` variant
+  retains its `main` field list and remains the error when no diagnostic is
+  available;
+- `FaultStateStore::has_custom_leaf_reservations`, a read-only owner-scoped
+  inspection with a fail-closed default that neither mutates reservation state
+  nor adds a facade export;
+- `FaultStateStore::reserve_with_rollback_accounting`, which reports whether a
+  confirmed reservation atomically incremented the bound step's durable
+  rollback counter (defaulting to `reserve` with `false`);
+- the non-exhaustive `FaultStateError::ReservationCommitUnknown`,
+  `LaunchError::UnknownStepJobFinalization`,
+  `FlowRuntimeError::SplitSiblingUnresolved`, and
+  `FlowRuntimeError::SplitSiblingRetirementFailure` variants to preserve typed
+  uncertainty and joined retirement diagnostics without fabricating durable
+  success or leaking payload values;
+- `InMemoryJobRepository::inject_second_job_terminal_commit_failure` to extend
+  the deterministic process-local fault fixture, not a production repository
+  capability.
+
+Lifecycle transition return values are documented to match persisted readback
+precision; no repository port signature or schema changes are introduced by
+that correction. Exact-candidate CI and final review evidence remain required
+before merge.
