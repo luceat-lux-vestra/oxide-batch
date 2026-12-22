@@ -2081,7 +2081,8 @@ impl FlowRuntimeError {
                 secondary: Box::new(secondary),
             }
         } else if error_priority > prior_priority
-            || (error_priority == 0
+            || (prior_priority == 0
+                && error_priority == 0
                 && !prior.carries_retirement_failure()
                 && error.carries_retirement_failure())
         {
@@ -2323,6 +2324,30 @@ mod uncertainty_priority_tests {
         ] {
             let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
             assert_eq!(merged, retirement);
+        }
+    }
+
+    #[test]
+    fn uncertainty_outranks_priority_zero_retirement_failure_in_either_order() {
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
+            node: NodeId::new("leaf").expect("fixture node"),
+            error: crate::FaultStateError::Unavailable,
+            sibling: Box::new(ordinary),
+        };
+        let confirmed_unknown = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
+        };
+        let commit_unknown = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+
+        for uncertain in [confirmed_unknown, commit_unknown] {
+            for (first, second) in [
+                (uncertain.clone(), retirement.clone()),
+                (retirement.clone(), uncertain.clone()),
+            ] {
+                let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+                assert_eq!(merged, uncertain);
+            }
         }
     }
 
