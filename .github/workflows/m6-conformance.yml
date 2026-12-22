@@ -59,7 +59,31 @@ jobs:
       - name: Run the M6 conformance shard
         env:
           SHARD_INDEX: ${{ matrix.shard }}
-        run: ./tests/fixtures/m6-conformance/run-ci-campaign.sh "$SHARD_INDEX" 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Prevent inherited compiler overrides from changing the scoped profile.
+          while IFS= read -r name; do
+            case "$name" in
+              RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_PROFILE_*|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_INCREMENTAL|CARGO_NET_OFFLINE|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
+                if [[ -n "${!name}" ]]; then
+                  echo "::error::Unexpected M6 compiler override: $name" >&2
+                  exit 1
+                fi ;;
+            esac
+          done < <(compgen -e)
+          cargo_home="$(mktemp -d "${RUNNER_TEMP:?runner temp is required}/oxide-m6-shard.XXXXXXXX")"
+          (
+            umask 077
+            cat > "$cargo_home/config.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          [profile.test.package."*"]
+          opt-level = 0
+          TOML
+          )
+          export CARGO_HOME="$cargo_home"
+          exec ./tests/fixtures/m6-conformance/run-ci-campaign.sh "$SHARD_INDEX" 2
 
       - name: Retain the M6 conformance shard report
         if: always()

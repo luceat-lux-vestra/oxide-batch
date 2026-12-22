@@ -29,13 +29,21 @@
     "15",
     "18"
   ],
-  "workflow_git_blob": "a9f443fb3749641e5371f27e7a8040417d059cfb",
+  "workflow_git_blob": "fb9005c21cfda72a6337a1fae256b6c7ca2acf11",
   "triggers": {
     "workflow_call": true,
     "workflow_dispatch": true
   },
   "merge_timeout_minutes": 15,
   "sharding": {
+    "compiler_profile": {
+      "scope": "m6-conformance-shard run step only",
+      "cargo_home": "isolated runner-temp directory",
+      "dev_dependency_opt_level": 0,
+      "test_dependency_opt_level": 0,
+      "workspace_profile": "unchanged",
+      "release_profile": "unchanged"
+    },
     "count": 2,
     "shard_matrix": [
       0,
