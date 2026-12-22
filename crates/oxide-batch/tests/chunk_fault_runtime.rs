@@ -15,6 +15,8 @@
 #[allow(dead_code)]
 #[path = "support/clock.rs"]
 mod clock;
+#[path = "support/failure_ids.rs"]
+mod failure_ids;
 #[allow(dead_code)]
 #[path = "support/ids.rs"]
 mod ids;
@@ -44,10 +46,10 @@ use oxide_batch::{
     FaultStateStore, FlowExecutionOutcome, FlowGraph, FlowJob, FlowLauncher, FlowNode, FlowTarget,
     InMemoryFaultState, InMemoryJobRepository, InheritedStepProgress, ItemListenerContext,
     ItemListenerSet, ItemProcessor, ItemReader, ItemWriter, JobExecutionId, JobInstanceId,
-    JobLauncher, JobName, JobParameters, LifecycleEvent, LifecycleEventKind, LifecycleEventSink,
-    ListenerError, NodeId, ProcessContext, ProcessListener, ProcessOutcome, ProcessorError,
-    ReadContext, ReadListener, ReadOutcome, ReaderError, RepeatCallbackError, RepeatContext,
-    RepeatDefinition, RepeatId, RepeatInterceptor, RepeatInterceptorDefinition,
+    JobLauncher, JobName, JobParameters, JobRepository, LifecycleEvent, LifecycleEventKind,
+    LifecycleEventSink, ListenerError, NodeId, ProcessContext, ProcessListener, ProcessOutcome,
+    ProcessorError, ReadContext, ReadListener, ReadOutcome, ReaderError, RepeatCallbackError,
+    RepeatContext, RepeatDefinition, RepeatId, RepeatInterceptor, RepeatInterceptorDefinition,
     RepeatInterceptorId, RepeatInterceptorKind, RepeatInterceptorRegistration, RepeatPolicy,
     RepeatPolicyConfiguration, RepeatPolicyDefinition, RepeatPolicyKind, RepeatPolicyOutcome,
     RepeatPolicyRegistration, RepeatRuntimeRegistration, RepeatStateSchema, RetryCounts,
@@ -105,9 +107,11 @@ impl Trace {
     }
 
     fn count(&self, entry: &str) -> usize {
-        self.entries()
+        self.0
+            .lock()
+            .expect("trace lock poisoned")
             .iter()
-            .filter(|value| *value == entry)
+            .filter(|value| value.as_str() == entry)
             .count()
     }
 
@@ -275,6 +279,7 @@ struct Transactions {
     trace: Trace,
     enlisted: bool,
     commit_error: Option<ChunkTransactionError>,
+    rollback_error: Option<(usize, ChunkTransactionError)>,
     accepted: Arc<Mutex<Vec<ChunkFaultProgress>>>,
     inherited: Option<InheritedStepProgress>,
 }
@@ -285,6 +290,7 @@ impl Transactions {
             trace,
             enlisted: false,
             commit_error: None,
+            rollback_error: None,
             accepted: Arc::new(Mutex::new(Vec::new())),
             inherited: Some(InheritedStepProgress::NONE),
         }
@@ -312,6 +318,11 @@ impl Transactions {
         self
     }
 
+    fn failing_replay_rollback(mut self, error: ChunkTransactionError) -> Self {
+        self.rollback_error = Some((1, error));
+        self
+    }
+
     fn failing_commit(mut self, error: ChunkTransactionError) -> Self {
         self.commit_error = Some(error);
         self
@@ -330,6 +341,9 @@ impl ChunkTransactionManager for Transactions {
                 None
             },
             commit_error: self.commit_error,
+            rollback_error: self
+                .rollback_error
+                .and_then(|(at, err)| (self.trace.count("rollback") == at).then_some(err)),
             accepted: Arc::clone(&self.accepted),
         };
         Box::pin(async move { Ok(Box::new(transaction) as Box<dyn ChunkTransaction>) })
@@ -359,6 +373,7 @@ struct TestTransaction {
     trace: Trace,
     business: Option<NoopBusiness>,
     commit_error: Option<ChunkTransactionError>,
+    rollback_error: Option<ChunkTransactionError>,
     accepted: Arc<Mutex<Vec<ChunkFaultProgress>>>,
 }
 
@@ -388,7 +403,8 @@ impl ChunkTransaction for TestTransaction {
 
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
         self.trace.record("rollback");
-        Box::pin(async { Ok(()) })
+        let result = self.rollback_error.map_or(Ok(()), Err);
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -966,6 +982,50 @@ fn backoff_uses_injected_monotonic_time() {
 
 #[test]
 fn stop_during_backoff_consumes_reservation_without_reinvoke() {
+    exercise_stop_during_backoff(false);
+}
+
+#[test]
+fn cancelled_retry_listener_error_preserves_stopped_disposition() {
+    exercise_stop_during_backoff(true);
+}
+
+struct CancelledRetryListener {
+    trace: Trace,
+    fail: bool,
+}
+
+impl oxide_batch::RetryListener for CancelledRetryListener {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_retry:{outcome:?}"));
+        if context.stop_token().is_stop_requested() {
+            self.trace.record("retry:live-stop");
+        }
+        Box::pin(async move {
+            if self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn exercise_stop_during_backoff(fail: bool) {
     let trace = Trace::default();
     let (source, stop) = StopSource::new();
     let (writer, _batches) = Writer::new(trace.clone());
@@ -993,13 +1053,39 @@ fn stop_during_backoff_consumes_reservation_without_reinvoke() {
         ),
         Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
-    ));
+    ))
+    .with_item_listeners(
+        ItemListenerSet::new()
+            .with_retry_listener(Arc::new(CancelledRetryListener {
+                trace: trace.clone(),
+                fail,
+            }))
+            .expect("registration is bounded"),
+    )
+    .with_chunk_listener(Arc::new(ChunkTracer {
+        trace: trace.clone(),
+    }));
 
     let report = block_on(step.execute(&correlation(), &stop));
 
-    assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    if fail {
+        assert_eq!(
+            report.original_outcome(),
+            Some(ChunkExecutionOutcome::Stopped)
+        );
+        assert_eq!(report.item_listener_failures().len(), 1);
+        assert!(matches!(report.outcome(), ChunkExecutionOutcome::Failed(_)));
+    } else {
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+    }
+    assert_eq!(trace.count("chunk:after:Stopped"), 1);
+    assert_eq!(trace.count("retry:live-stop"), 1);
     // The reservation is consumed even though the component never ran again.
     assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.rollback_count(), 1);
+    assert_eq!(report.rolled_back_chunks().get(), 1);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
     assert_eq!(trace.count("writer"), 1);
     assert_eq!(sleeper.recorded(), [Duration::from_millis(20)]);
     assert_eq!(report.committed_chunks().get(), 0);
@@ -1439,6 +1525,1745 @@ fn unknown_commit_category_is_never_retried_or_skipped() {
     assert_eq!(report.retry_counts().write(), 0);
 }
 
+// An unacknowledged item may be presented again by a reader. The
+// second read is deliberately the same item, not an end-of-input control.
+#[test]
+fn direct_unknown_blocks_reuse_without_new_component_work() {
+    for writer_unknown in [false, true] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let writer = if writer_unknown {
+            writer.failing(
+                1,
+                WriterError::with_category(FailureCategory::UnknownCommit),
+            )
+        } else {
+            writer
+        };
+        let transactions = Transactions::new(trace.clone());
+        let transactions = if writer_unknown {
+            transactions
+        } else {
+            transactions.failing_commit(ChunkTransactionError::CommitOutcomeUnknown)
+        };
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1, 1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer,
+            Arc::new(transactions),
+            Arc::new(Completion),
+        );
+        let (_, stop) = StopSource::new();
+        let first = block_on(step.execute(&correlation(), &stop));
+        assert_eq!(first.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 0);
+        let prior = trace.entries();
+        let prior_batches = batches.lock().expect("batch lock").clone();
+        let blocked = block_on(step.execute(&correlation(), &stop));
+        assert_eq!(blocked.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(blocked.committed_counts(), ChunkCounts::default());
+        assert_eq!(blocked.committed_chunks(), oxide_batch::ChunkCount::ZERO);
+        assert_eq!(trace.entries(), prior);
+        assert_eq!(*batches.lock().expect("batch lock"), prior_batches);
+    }
+}
+
+struct RecordingAttemptPolicy(Trace);
+
+impl oxide_batch::CompletionPolicy for RecordingAttemptPolicy {
+    fn begin_chunk(&self) {
+        self.0.record("policy_begin");
+    }
+
+    fn is_complete(&self, _items_read: oxide_batch::ChunkCount) -> bool {
+        false
+    }
+
+    fn end_chunk(&self, outcome: oxide_batch::ChunkAttemptOutcome) {
+        self.0.record(format!("policy_end:{outcome:?}"));
+    }
+}
+
+struct SuspendAttemptCleanup(Trace);
+
+impl ChunkListener for SuspendAttemptCleanup {
+    fn before_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+        outcome: oxide_batch::ChunkAttemptOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        self.0.record(format!("cleanup_pending:{outcome:?}"));
+        Box::pin(std::future::pending())
+    }
+}
+
+impl oxide_batch::RetryListener for SuspendAttemptCleanup {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.0.record("retry_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn dropped_attempt_cleanup_preserves_established_policy_disposition() {
+    for (writer_failure, retry, expected) in [
+        (false, false, "Committed"),
+        (true, false, "RolledBack"),
+        (true, true, "RolledBack"),
+    ] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let writer = if writer_failure {
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout))
+        } else {
+            writer
+        };
+        let listener = Arc::new(SuspendAttemptCleanup(trace.clone()));
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer,
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_completion_policy(Arc::new(RecordingAttemptPolicy(trace.clone())))
+        .with_chunk_listener(listener.clone());
+        if retry {
+            step = step
+                .with_fault_runtime(runtime(
+                    policy(
+                        [rule(
+                            FaultPhase::Write,
+                            FailureCategory::Timeout,
+                            FaultAction::retry(),
+                        )],
+                        3,
+                        0,
+                        BackoffPolicy::none(),
+                    ),
+                    Arc::new(RecordingSleeper::new()),
+                    ChunkDeliveryMode::AtLeastOnce,
+                ))
+                .with_item_listeners(
+                    ItemListenerSet::new()
+                        .with_retry_listener(listener)
+                        .expect("bounded registration"),
+                );
+        }
+        let (_, stop) = StopSource::new();
+        let correlation = correlation();
+        {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(execution.as_mut(), &mut context).is_pending());
+            if retry {
+                assert_eq!(trace.count("retry_cleanup_pending"), 1);
+            } else {
+                assert_eq!(trace.count(&format!("cleanup_pending:{expected}")), 1);
+            }
+            assert_eq!(trace.count("policy_begin"), 1);
+            assert_eq!(trace.count(&format!("policy_end:{expected}")), 0);
+        }
+        assert_eq!(trace.count(&format!("policy_end:{expected}")), 1);
+        assert_eq!(trace.count("policy_end:Unknown"), 0);
+        assert_eq!(trace.count("commit"), usize::from(!writer_failure));
+        assert_eq!(trace.count("rollback"), usize::from(writer_failure));
+    }
+}
+
+struct SuspendUnknownCleanup {
+    trace: Trace,
+}
+
+impl SuspendUnknownCleanup {
+    fn suspend(&self) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace.record("unknown_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+impl ReadListener<i32> for SuspendUnknownCleanup {
+    fn on_read_error<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl ProcessListener<i32, i32> for SuspendUnknownCleanup {
+    fn on_process_error<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl WriteListener<i32> for SuspendUnknownCleanup {
+    fn on_write_error<'a>(
+        &'a self,
+        _outputs: &'a [i32],
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.suspend()
+    }
+}
+
+impl ChunkListener for SuspendUnknownCleanup {
+    fn before_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_chunk<'a>(
+        &'a self,
+        _context: oxide_batch::ChunkListenerContext<'a>,
+        outcome: oxide_batch::ChunkAttemptOutcome,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ChunkListenerError>> {
+        assert_eq!(outcome, oxide_batch::ChunkAttemptOutcome::Unknown);
+        self.trace.record("unknown_cleanup_pending");
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn dropping_direct_unknown_during_cleanup_blocks_reuse_and_job_binding() {
+    // None selects transaction commit uncertainty instead of an item error.
+    for phase in [
+        Some(FaultPhase::Read),
+        Some(FaultPhase::Process),
+        Some(FaultPhase::Write),
+        None,
+    ] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let mut reader = Reader::new([1, 1], trace.clone());
+        let mut processor = Processor::new(trace.clone());
+        let mut writer = writer;
+        let mut transactions = Transactions::new(trace.clone());
+        match phase {
+            Some(FaultPhase::Read) => {
+                reader = reader.failing(
+                    1,
+                    ReaderError::with_category(FailureCategory::UnknownCommit),
+                );
+            }
+            Some(FaultPhase::Process) => {
+                processor = processor.failing(
+                    1,
+                    1,
+                    ProcessorError::with_category(FailureCategory::UnknownCommit),
+                );
+            }
+            Some(FaultPhase::Write) => {
+                writer = writer.failing(
+                    1,
+                    WriterError::with_category(FailureCategory::UnknownCommit),
+                );
+            }
+            None => {
+                transactions =
+                    transactions.failing_commit(ChunkTransactionError::CommitOutcomeUnknown);
+            }
+            _ => unreachable!("only the tested phases are selected"),
+        }
+        let listener = Arc::new(SuspendUnknownCleanup {
+            trace: trace.clone(),
+        });
+        let listeners = ItemListenerSet::new()
+            .with_read_listener(listener.clone())
+            .expect("bounded registration")
+            .with_process_listener(listener.clone())
+            .expect("bounded registration")
+            .with_write_listener(listener.clone())
+            .expect("bounded registration");
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            reader,
+            processor,
+            writer,
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_chunk_listener(listener);
+        let (_, stop) = StopSource::new();
+        let correlation = correlation();
+        {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(execution.as_mut(), &mut context).is_pending());
+            assert_eq!(trace.count("unknown_cleanup_pending"), 1);
+        }
+        assert_eq!(trace.count("rollback"), 0);
+        let prior = trace.entries();
+        let report = {
+            let mut execution = std::pin::pin!(step.execute(&correlation, &stop));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(execution.as_mut(), &mut context) {
+                std::task::Poll::Ready(report) => report,
+                std::task::Poll::Pending => panic!("blocked step entered async work again"),
+            }
+        };
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(report.committed_counts(), ChunkCounts::default());
+        assert_eq!(report.committed_chunks(), oxide_batch::ChunkCount::ZERO);
+        assert_eq!(trace.entries(), prior);
+
+        let mut job = ChunkJob::new(
+            JobName::new("direct_unknown_cancelled").expect("valid name"),
+            step,
+            DefinitionRevision::new("v1").expect("valid revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("valid chunk job");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            JobLauncher::new(&repository, &clock, &ids).launch_chunk(
+                &mut job,
+                &JobParameters::new(),
+                &stop,
+            ),
+        )
+        .await
+        .expect("blocked job launch must finish without entering pending cleanup")
+        .expect("blocked report");
+        assert_eq!(
+            report.launch().outcome(),
+            oxide_batch::TaskletExecutionOutcome::Unknown
+        );
+        assert_eq!(trace.entries(), prior);
+    }
+}
+
+#[test]
+fn direct_known_rollback_allows_reuse() {
+    let trace = Trace::default();
+    let (writer, batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1, 1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::new()),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    );
+    let (_, stop) = StopSource::new();
+    let first = block_on(step.execute(&correlation(), &stop));
+    assert!(matches!(first.outcome(), ChunkExecutionOutcome::Failed(_)));
+    assert_eq!(trace.count("rollback"), 1);
+    let second = block_on(step.execute(&correlation(), &stop));
+    assert_eq!(second.outcome(), ChunkExecutionOutcome::Completed);
+    assert_eq!(trace.count("writer"), 2);
+    assert_eq!(*batches.lock().expect("batch lock"), vec![vec![10]]);
+    let third = block_on(step.execute(&correlation(), &stop));
+    assert_eq!(third.outcome(), ChunkExecutionOutcome::Completed);
+    assert_eq!(trace.count("writer"), 2);
+}
+
+#[tokio::test]
+async fn direct_unknown_cannot_be_cleared_by_job_binding() {
+    let trace = Trace::default();
+    let (writer, _) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1, 1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(
+            1,
+            WriterError::with_category(FailureCategory::UnknownCommit),
+        ),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    );
+    let (_, stop) = StopSource::new();
+    assert_eq!(
+        step.execute(&correlation(), &stop).await.outcome(),
+        ChunkExecutionOutcome::Unknown
+    );
+    let prior = trace.entries();
+    let mut job = ChunkJob::new(
+        JobName::new("direct_unknown_binding").expect("valid name"),
+        step,
+        DefinitionRevision::new("v1").expect("valid revision"),
+        &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+    )
+    .expect("valid chunk job");
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let ids = DeterministicIds::new(NonZeroU64::MIN);
+    let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+    let report = JobLauncher::new(&repository, &clock, &ids)
+        .launch_chunk(&mut job, &JobParameters::new(), &stop)
+        .await
+        .expect("blocked report");
+    assert_eq!(
+        report.launch().outcome(),
+        oxide_batch::TaskletExecutionOutcome::Unknown
+    );
+    assert_eq!(
+        report.chunk().expect("chunk report").outcome(),
+        ChunkExecutionOutcome::Unknown
+    );
+    assert_eq!(trace.entries(), prior);
+}
+
+#[test]
+fn writer_unknown_survives_optional_fault_runtime_and_error_listener_failure() {
+    for configured in [false, true] {
+        for listener_fails in [false, true] {
+            let trace = Trace::default();
+            let (writer, _batches) = Writer::new(trace.clone());
+            let writer = writer.failing(
+                9,
+                WriterError::with_category(FailureCategory::UnknownCommit),
+            );
+            let listener = TracingListener::new("audit", trace.clone());
+            let listener = if listener_fails {
+                listener.failing("write_error")
+            } else {
+                listener
+            };
+            let listeners = ItemListenerSet::<i32, i32>::new()
+                .with_write_listener(Arc::new(listener))
+                .expect("registration is bounded");
+            let sleeper = Arc::new(RecordingSleeper::new());
+            let mut step = ChunkStep::new(
+                step_name(),
+                chunk_size(1),
+                Reader::new([1], trace.clone()),
+                Processor::new(trace.clone()),
+                writer,
+                Arc::new(Transactions::new(trace.clone())),
+                Arc::new(Completion),
+            )
+            .with_item_listeners(listeners);
+            if configured {
+                step = step.with_fault_runtime(runtime(
+                    policy(
+                        [rule(
+                            FaultPhase::Write,
+                            FailureCategory::Timeout,
+                            FaultAction::retry(),
+                        )],
+                        2,
+                        4,
+                        BackoffPolicy::none(),
+                    ),
+                    Arc::clone(&sleeper),
+                    ChunkDeliveryMode::AtLeastOnce,
+                ));
+            }
+
+            let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+            assert_eq!(
+                report.outcome(),
+                ChunkExecutionOutcome::Unknown,
+                "configured={configured}, listener_fails={listener_fails}"
+            );
+            assert_eq!(trace.count("writer"), 1);
+            assert_eq!(trace.count("audit:write_error"), 1);
+            assert_eq!(trace.count("rollback"), 0);
+            assert_eq!(trace.count("commit"), 0);
+            assert_eq!(report.committed_counts(), ChunkCounts::default());
+            assert_eq!(report.retry_counts().write(), 0);
+            assert_eq!(report.skip_counts().write(), 0);
+            assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
+            assert_eq!(
+                report.item_listener_failures().len(),
+                usize::from(listener_fails)
+            );
+            assert_redacted(&report);
+        }
+    }
+}
+
+struct TimeoutThenUnknownWriter {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemWriter<i32> for TimeoutThenUnknownWriter {
+    async fn write(
+        &self,
+        _items: &[i32],
+        _context: WriteContext<'_>,
+    ) -> Result<WriteOutcome, WriterError> {
+        std::future::ready(()).await;
+        self.trace.record("writer");
+        let category = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            FailureCategory::Timeout
+        } else {
+            FailureCategory::UnknownCommit
+        };
+        Err(WriterError::with_category(category))
+    }
+}
+
+struct FailingRetryCompletion {
+    trace: Trace,
+}
+
+impl oxide_batch::RetryListener for FailingRetryCompletion {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_retry:{outcome:?}"));
+        Box::pin(async { Err(ListenerError::new()) })
+    }
+
+    fn on_retry_exhausted<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("retry_exhausted");
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn writer_unknown_after_known_retry_survives_retry_completion_failure() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(FailingRetryCompletion {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        TimeoutThenUnknownWriter {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 2);
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures().len(), 1);
+    assert_redacted(&report);
+}
+
+struct ReplayUnknownProcessor {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for ReplayUnknownProcessor {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        self.trace.record(format!("processor:{item}"));
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(ProcessOutcome::Item(item * 10))
+        } else {
+            Err(ProcessorError::with_category(
+                FailureCategory::UnknownCommit,
+            ))
+        }
+    }
+}
+
+#[test]
+fn replay_unknown_closes_pending_retry_at_different_key() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(FailingRetryCompletion {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplayUnknownProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures().len(), 1);
+    assert_redacted(&report);
+}
+
+struct ReplaySwitchProcessor {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for ReplaySwitchProcessor {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        self.trace.record(format!("processor:{item}"));
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(ProcessOutcome::Item(item * 10)),
+            1 => Err(ProcessorError::with_category(FailureCategory::Timeout)),
+            _ => Err(ProcessorError::with_category(
+                FailureCategory::UnknownCommit,
+            )),
+        }
+    }
+}
+
+#[test]
+fn replay_switching_retry_keys_completes_both_scopes() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 3);
+    assert_eq!(
+        trace.count("rollback"),
+        2,
+        "only the two known timeouts roll back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 2);
+    assert_eq!(trace.count("after_retry:Failed"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures(), []);
+    assert_redacted(&report);
+}
+
+struct BeginUnknownOnReplay {
+    inner: Transactions,
+    calls: AtomicUsize,
+}
+
+impl ChunkTransactionManager for BeginUnknownOnReplay {
+    fn begin(
+        &self,
+    ) -> BoxFuture<'_, Result<Box<dyn ChunkTransaction + '_>, ChunkTransactionError>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.inner.begin()
+        } else {
+            Box::pin(async { Err(ChunkTransactionError::CommitOutcomeUnknown) })
+        }
+    }
+}
+
+#[test]
+fn replay_begin_unknown_closes_pending_retry() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(FailingRetryCompletion {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(BeginUnknownOnReplay {
+            inner: Transactions::new(trace.clone()),
+            calls: AtomicUsize::new(0),
+        }),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 1);
+    assert_eq!(
+        trace.count("rollback"),
+        1,
+        "only the known timeout rolls back"
+    );
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.skip_counts().write(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_eq!(report.item_listener_failures().len(), 1);
+    assert_redacted(&report);
+}
+
+#[tokio::test]
+async fn writer_unknown_persists_unknown_and_blocks_unreconciled_relaunch() {
+    for fault in [
+        UnknownPersistenceFault::None,
+        UnknownPersistenceFault::StepReject,
+        UnknownPersistenceFault::StepAndJobReject,
+        UnknownPersistenceFault::StepAck,
+        UnknownPersistenceFault::JobReject,
+        UnknownPersistenceFault::JobAck,
+        UnknownPersistenceFault::StepAckInspectionFailure,
+        UnknownPersistenceFault::StepAckMismatch,
+        UnknownPersistenceFault::JobAckInspectionFailure,
+    ] {
+        exercise_standalone_unknown_persistence(fault).await;
+    }
+}
+
+async fn exercise_standalone_unknown_persistence(fault: UnknownPersistenceFault) {
+    use oxide_batch::{BatchStatus, LaunchError, RepositoryError};
+
+    let trace = Trace::default();
+    let (writer, _batches) = Writer::new(trace.clone());
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_write_listener(Arc::new(
+            TracingListener::new("audit", trace.clone()).failing("write_error"),
+        ))
+        .expect("registration is bounded");
+    let step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(
+            9,
+            WriterError::with_category(FailureCategory::UnknownCommit),
+        ),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners);
+    let mut job = ChunkJob::new(
+        JobName::new("writer_unknown_job").expect("static job name is valid"),
+        step,
+        DefinitionRevision::new("test-v1").expect("static definition revision is valid"),
+        &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+    )
+    .expect("static chunk definition is valid");
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let generator = DeterministicIds::new(NonZeroU64::MIN);
+    let repository =
+        InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(generator.clone()));
+    let launcher = JobLauncher::new(&repository, &clock, &generator);
+    let (_source, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+
+    fault.inject(&repository);
+    let result = launcher.launch_chunk(&mut job, &parameters, &stop).await;
+    assert_eq!(repository.terminal_ack_loss_observed(), fault.loses_ack());
+    assert_eq!(
+        repository.stale_terminal_ack_read_observed(),
+        matches!(fault, UnknownPersistenceFault::StepAckMismatch)
+    );
+    let report = match (fault, result) {
+        (
+            UnknownPersistenceFault::StepReject
+            | UnknownPersistenceFault::StepAckInspectionFailure
+            | UnknownPersistenceFault::StepAckMismatch,
+            Err(LaunchError::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            }),
+        ) => {
+            let (expected_step, expected_cause) =
+                if matches!(fault, UnknownPersistenceFault::StepReject) {
+                    (
+                        BatchStatus::Started,
+                        LaunchError::Repository(RepositoryError::Unavailable),
+                    )
+                } else if matches!(fault, UnknownPersistenceFault::StepAckMismatch) {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::Repository(RepositoryError::CommitOutcomeUnknown),
+                    )
+                } else {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::CommitReconciliation {
+                            cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
+                        },
+                    )
+                };
+            assert_eq!(*cause, expected_cause);
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let parent = inspection
+                .get_job_execution(step.job_execution_id())
+                .await
+                .expect("read job")
+                .expect("job exists");
+            assert_eq!(step.metadata().status(), expected_step);
+            assert_eq!(parent.metadata().status(), BatchStatus::Unknown);
+            inspection.rollback().await.expect("close inspection");
+            None
+        }
+        (
+            UnknownPersistenceFault::StepAndJobReject,
+            Err(LaunchError::UnknownStepJobFinalization {
+                job_execution_id,
+                prior,
+                cause,
+            }),
+        ) => {
+            assert_eq!(
+                *cause,
+                LaunchError::Repository(RepositoryError::Unavailable)
+            );
+            let LaunchError::UnknownStepPersistence {
+                step_execution_id,
+                cause,
+            } = *prior
+            else {
+                panic!("original UNKNOWN step error missing");
+            };
+            assert_eq!(
+                *cause,
+                LaunchError::Repository(RepositoryError::Unavailable)
+            );
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let job = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
+            assert_eq!(step.job_execution_id(), job_execution_id);
+            assert_eq!(step.metadata().status(), BatchStatus::Started);
+            assert_eq!(job.metadata().status(), BatchStatus::Started);
+            inspection.rollback().await.expect("close inspection");
+            None
+        }
+        (
+            UnknownPersistenceFault::JobReject | UnknownPersistenceFault::JobAckInspectionFailure,
+            Err(LaunchError::UnknownJobFinalization {
+                job_execution_id,
+                step_execution_id,
+                cause,
+            }),
+        ) => {
+            let (expected_job, expected_cause) =
+                if matches!(fault, UnknownPersistenceFault::JobReject) {
+                    (
+                        BatchStatus::Started,
+                        LaunchError::Repository(RepositoryError::Unavailable),
+                    )
+                } else {
+                    (
+                        BatchStatus::Unknown,
+                        LaunchError::CommitReconciliation {
+                            cause: Box::new(LaunchError::Repository(RepositoryError::Unavailable)),
+                        },
+                    )
+                };
+            assert_eq!(*cause, expected_cause);
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let step = inspection
+                .get_step_execution(step_execution_id)
+                .await
+                .expect("read step")
+                .expect("step exists");
+            let parent = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
+            assert_eq!(step.job_execution_id(), job_execution_id);
+            assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+            assert_eq!(parent.metadata().status(), expected_job);
+            inspection.rollback().await.expect("close inspection");
+            None
+        }
+        (
+            UnknownPersistenceFault::None
+            | UnknownPersistenceFault::StepAck
+            | UnknownPersistenceFault::JobAck,
+            Ok(report),
+        ) => Some(report),
+        _ => panic!("unexpected standalone UNKNOWN persistence result"),
+    };
+    let Some(report) = report else {
+        assert!(matches!(
+            launcher.launch_chunk(&mut job, &parameters, &stop).await,
+            Err(LaunchError::Repository(
+                RepositoryError::ExecutionAlreadyActive { .. }
+            ))
+        ));
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 0);
+        return;
+    };
+
+    let mut inspection = repository.begin().await.expect("fresh inspection");
+    let durable_step = inspection
+        .get_step_execution(report.launch().step_execution().id())
+        .await
+        .expect("read step")
+        .expect("step exists");
+    let durable_job = inspection
+        .get_job_execution(report.launch().job_execution().id())
+        .await
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(&durable_step, report.launch().step_execution());
+    assert_eq!(&durable_job, report.launch().job_execution());
+    inspection.rollback().await.expect("close inspection");
+
+    assert_eq!(
+        report.launch().outcome(),
+        oxide_batch::TaskletExecutionOutcome::Unknown
+    );
+    assert_eq!(
+        report.launch().job_execution().metadata().status(),
+        oxide_batch::BatchStatus::Unknown
+    );
+    assert_eq!(
+        report.launch().step_execution().metadata().status(),
+        oxide_batch::BatchStatus::Unknown
+    );
+    let chunk = report.chunk().expect("chunk body ran");
+    assert_eq!(chunk.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(chunk.item_listener_failures().len(), 1);
+    assert_eq!(trace.count("rollback"), 0);
+
+    assert!(matches!(
+        launcher.launch_chunk(&mut job, &parameters, &stop).await,
+        Err(oxide_batch::LaunchError::Repository(
+            oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                status: oxide_batch::BatchStatus::Unknown,
+                ..
+            }
+        ))
+    ));
+    assert_eq!(trace.count("writer"), 1, "unreconciled work cannot replay");
+    assert_eq!(trace.count("rollback"), 0);
+}
+
+struct ReadProcessUnknownListener {
+    trace: Trace,
+    fail: bool,
+}
+
+impl ReadProcessUnknownListener {
+    fn observe(&self, name: &'static str) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace.record(name);
+        let fail = self.fail;
+        Box::pin(async move {
+            if fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+impl ReadListener<i32> for ReadProcessUnknownListener {
+    fn on_read_error<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.observe("read_unknown")
+    }
+}
+
+impl ProcessListener<i32, i32> for ReadProcessUnknownListener {
+    fn on_process_error<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.observe("process_unknown")
+    }
+}
+
+#[test]
+fn read_and_process_unknown_survive_policy_and_error_listener_paths() {
+    for phase in [FaultPhase::Read, FaultPhase::Process] {
+        for configured in [false, true] {
+            for listener_fails in [false, true] {
+                let trace = Trace::default();
+                let reader = Reader::new([1], trace.clone());
+                let processor = Processor::new(trace.clone());
+                let (reader, processor, callback) = if phase == FaultPhase::Read {
+                    (
+                        reader.failing(
+                            9,
+                            ReaderError::with_category(FailureCategory::UnknownCommit),
+                        ),
+                        processor,
+                        "read_unknown",
+                    )
+                } else {
+                    (
+                        reader,
+                        processor.failing(
+                            1,
+                            9,
+                            ProcessorError::with_category(FailureCategory::UnknownCommit),
+                        ),
+                        "process_unknown",
+                    )
+                };
+                let (writer, _batches) = Writer::new(trace.clone());
+                let listeners = ItemListenerSet::<i32, i32>::new()
+                    .with_read_listener(Arc::new(ReadProcessUnknownListener {
+                        trace: trace.clone(),
+                        fail: listener_fails,
+                    }))
+                    .expect("registration is bounded")
+                    .with_process_listener(Arc::new(ReadProcessUnknownListener {
+                        trace: trace.clone(),
+                        fail: listener_fails,
+                    }))
+                    .expect("registration is bounded");
+                let sleeper = Arc::new(RecordingSleeper::new());
+                let mut step = ChunkStep::new(
+                    step_name(),
+                    chunk_size(1),
+                    reader,
+                    processor,
+                    writer,
+                    Arc::new(Transactions::new(trace.clone())),
+                    Arc::new(Completion),
+                )
+                .with_item_listeners(listeners);
+                if configured {
+                    step = step.with_fault_runtime(runtime(
+                        policy(
+                            [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+                            2,
+                            4,
+                            BackoffPolicy::none(),
+                        ),
+                        Arc::clone(&sleeper),
+                        ChunkDeliveryMode::AtLeastOnce,
+                    ));
+                }
+                let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+                assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(trace.count(callback), 1);
+                assert_eq!(trace.count("writer"), 0);
+                assert_eq!(trace.count("rollback"), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(report.retry_counts(), RetryCounts::default());
+                assert_eq!(report.skip_counts(), SkipCounts::default());
+                assert_eq!(
+                    report.item_listener_failures().len(),
+                    usize::from(listener_fails)
+                );
+                assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
+            }
+        }
+    }
+}
+
+struct UnknownAfterStep {
+    trace: Trace,
+}
+
+impl oxide_batch::StepExecutionListener for UnknownAfterStep {
+    fn before_step<'a>(
+        &'a self,
+        _context: oxide_batch::ListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_step<'a>(
+        &'a self,
+        _context: oxide_batch::ListenerContext<'a>,
+        outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_step:{outcome:?}"));
+        Box::pin(async { Err(ListenerError::new()) })
+    }
+}
+
+struct UnknownRepeatAfter {
+    trace: Trace,
+}
+
+impl RepeatInterceptor for UnknownRepeatAfter {
+    fn before<'a>(
+        &'a self,
+        _context: RepeatContext<'a>,
+    ) -> BoxFuture<'a, Result<(), RepeatCallbackError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after<'a>(
+        &'a self,
+        _context: RepeatContext<'a>,
+        outcome: oxide_batch::TaskletExecutionOutcome,
+    ) -> BoxFuture<'a, Result<(), RepeatCallbackError>> {
+        self.trace.record(format!("repeat_after:{outcome:?}"));
+        Box::pin(async { Err(RepeatCallbackError::new()) })
+    }
+}
+
+fn unknown_repeat_registration(
+    trace: Trace,
+    policy_calls: Arc<AtomicUsize>,
+) -> RepeatRuntimeRegistration {
+    RepeatRuntimeRegistration::new(
+        RepeatId::new("fault-repeat").expect("static repeat id is valid"),
+        RepeatPolicyRegistration::new(
+            RepeatPolicyKind::new("test-complete").expect("static policy kind is valid"),
+            ComponentRevision::new("repeat-policy-v1").expect("static revision is valid"),
+            RepeatPolicyConfiguration::new("complete").expect("static configuration is valid"),
+            Arc::new(CompleteRepeatPolicy {
+                calls: policy_calls,
+            }),
+        ),
+        vec![RepeatInterceptorRegistration::new(
+            RepeatInterceptorId::new("entry").expect("static interceptor id is valid"),
+            RepeatInterceptorKind::new("test-counting").expect("static interceptor kind is valid"),
+            ComponentRevision::new("repeat-interceptor-v1").expect("static revision is valid"),
+            Arc::new(UnknownRepeatAfter { trace }),
+        )],
+    )
+}
+
+#[derive(Default)]
+struct UnknownDiagnosticSink(std::sync::Mutex<Vec<oxide_batch::FlowEventKind>>);
+
+impl oxide_batch::FlowEventSink for UnknownDiagnosticSink {
+    fn emit(&self, event: &oxide_batch::FlowEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.kind());
+    }
+}
+
+impl UnknownDiagnosticSink {
+    fn missing_diagnostic_events(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|kind| **kind == oxide_batch::FlowEventKind::StepAfterListenerFailed)
+            .count()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnknownPersistenceFault {
+    None,
+    StepReject,
+    StepAndJobReject,
+    StepAck,
+    JobReject,
+    JobAck,
+    StepAckInspectionFailure,
+    StepAckMismatch,
+    JobAckInspectionFailure,
+}
+
+impl UnknownPersistenceFault {
+    fn inject(self, repository: &InMemoryJobRepository) {
+        match self {
+            Self::None => {}
+            Self::StepReject => repository.inject_next_step_terminal_commit_failure(),
+            Self::StepAndJobReject => {
+                repository.inject_next_step_terminal_commit_failure();
+                repository.inject_next_job_terminal_commit_failure();
+            }
+            Self::StepAckMismatch => repository.inject_next_step_terminal_ack_mismatch(),
+            Self::JobReject => repository.inject_next_job_terminal_commit_failure(),
+            Self::StepAck | Self::StepAckInspectionFailure => {
+                repository.inject_next_step_terminal_commit_unknown();
+            }
+            Self::JobAck | Self::JobAckInspectionFailure => {
+                repository.inject_next_job_terminal_commit_unknown();
+            }
+        }
+        if matches!(
+            self,
+            Self::StepAckInspectionFailure | Self::JobAckInspectionFailure
+        ) {
+            repository.inject_next_terminal_ack_inspection_failure();
+        }
+    }
+
+    const fn loses_ack(self) -> bool {
+        matches!(
+            self,
+            Self::StepAck
+                | Self::JobAck
+                | Self::StepAckInspectionFailure
+                | Self::StepAckMismatch
+                | Self::JobAckInspectionFailure
+        )
+    }
+}
+
+#[tokio::test]
+async fn flow_writer_unknown_survives_step_and_repeat_unwind_failures() {
+    use oxide_batch::{BatchStatus, FlowRuntimeError, RepositoryError};
+
+    for (repeat, step_listener, diagnostic_ids_available, persistence_fault) in [
+        (false, true, true, UnknownPersistenceFault::None),
+        (true, false, true, UnknownPersistenceFault::None),
+        (true, true, true, UnknownPersistenceFault::None),
+        (false, true, false, UnknownPersistenceFault::None),
+        (true, true, false, UnknownPersistenceFault::None),
+        (false, true, true, UnknownPersistenceFault::StepReject),
+        (true, true, true, UnknownPersistenceFault::StepReject),
+        (false, true, true, UnknownPersistenceFault::StepAndJobReject),
+        (true, true, true, UnknownPersistenceFault::StepAndJobReject),
+        (false, true, true, UnknownPersistenceFault::StepAck),
+        (true, true, true, UnknownPersistenceFault::JobReject),
+        (true, true, true, UnknownPersistenceFault::JobAck),
+        (
+            false,
+            true,
+            true,
+            UnknownPersistenceFault::StepAckInspectionFailure,
+        ),
+        (false, true, true, UnknownPersistenceFault::StepAckMismatch),
+        (
+            true,
+            true,
+            true,
+            UnknownPersistenceFault::JobAckInspectionFailure,
+        ),
+    ] {
+        let trace = Trace::default();
+        let (writer, _batches) = Writer::new(trace.clone());
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer.failing(
+                9,
+                WriterError::with_category(FailureCategory::UnknownCommit),
+            ),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        );
+        if step_listener {
+            step = step.with_listener(Arc::new(UnknownAfterStep {
+                trace: trace.clone(),
+            }));
+        }
+        let revisions = chunk_revisions(ChunkDeliveryMode::AtLeastOnce);
+        let node = NodeId::new("unknown-step").expect("static node id is valid");
+        let name = JobName::new("unknown_flow").expect("static job name is valid");
+        let mut compiled_step = StepNode::new(
+            node.clone(),
+            step_name(),
+            StepComponents::Chunk {
+                size: chunk_size(1),
+                revisions: Box::new(revisions.clone()),
+            },
+        );
+        if repeat {
+            compiled_step = compiled_step.with_repeat_definition(one_iteration_repeat_definition());
+        }
+        let plan = FlowGraph::new(node.clone())
+            .with_node(FlowNode::step(compiled_step))
+            .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))
+            .expect("static sequence is valid")
+            .compile(
+                &name,
+                DefinitionRevision::new("unknown-v1").expect("static revision is valid"),
+            )
+            .expect("static flow compiles");
+        let policy_calls = Arc::new(AtomicUsize::new(0));
+        let mut job = FlowJob::new(name, plan)
+            .expect("flow is valid")
+            .with_chunk_step(node.clone(), step, &revisions)
+            .expect("chunk declaration matches the plan");
+        if repeat {
+            job = job
+                .with_repeat_registration(
+                    node.clone(),
+                    unknown_repeat_registration(trace.clone(), Arc::clone(&policy_calls)),
+                )
+                .expect("repeat registration matches the plan");
+        }
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(75));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let unavailable = failure_ids::WithoutFailureIds(&ids);
+        let launch_ids: &dyn oxide_batch::IdGenerator = if diagnostic_ids_available {
+            &ids
+        } else {
+            &unavailable
+        };
+        let events = UnknownDiagnosticSink::default();
+        let launcher = FlowLauncher::new(&repository, &clock, launch_ids).with_event_sink(&events);
+        let (_source, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        persistence_fault.inject(&repository);
+        let result = launcher.launch(&job, &parameters, &stop).await;
+        assert_eq!(
+            repository.terminal_ack_loss_observed(),
+            persistence_fault.loses_ack()
+        );
+        assert_eq!(
+            repository.stale_terminal_ack_read_observed(),
+            matches!(persistence_fault, UnknownPersistenceFault::StepAckMismatch)
+        );
+        if matches!(
+            persistence_fault,
+            UnknownPersistenceFault::StepReject
+                | UnknownPersistenceFault::StepAndJobReject
+                | UnknownPersistenceFault::JobReject
+                | UnknownPersistenceFault::StepAckInspectionFailure
+                | UnknownPersistenceFault::StepAckMismatch
+                | UnknownPersistenceFault::JobAckInspectionFailure
+        ) {
+            let mut inspection = repository.begin().await.expect("fresh inspection");
+            let job_execution_id = match (persistence_fault, result) {
+                (
+                    UnknownPersistenceFault::StepReject,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
+                    if repeat {
+                        assert!(matches!(
+                            diagnostic.as_deref(),
+                            Some(oxide_batch::FlowFailure::Repeat { .. })
+                        ));
+                    } else {
+                        assert!(diagnostic.is_none());
+                    }
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Started);
+                    step.job_execution_id()
+                }
+                (
+                    UnknownPersistenceFault::StepAndJobReject,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: false,
+                        prior: Some(prior),
+                        diagnostic: None,
+                        cause,
+                    }),
+                ) => {
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        diagnostic,
+                        cause,
+                    } = *prior
+                    else {
+                        panic!("original UNKNOWN step error missing");
+                    };
+                    if repeat {
+                        assert!(matches!(
+                            diagnostic.as_deref(),
+                            Some(oxide_batch::FlowFailure::Repeat { .. })
+                        ));
+                    } else {
+                        assert!(diagnostic.is_none());
+                    }
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.job_execution_id(), job_execution_id);
+                    assert_eq!(step.metadata().status(), BatchStatus::Started);
+                    job_execution_id
+                }
+                (
+                    UnknownPersistenceFault::JobReject,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: true,
+                        prior,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
+                    assert!(prior.is_none());
+                    assert!(matches!(
+                        diagnostic.as_deref(),
+                        Some(oxide_batch::FlowFailure::Repeat { .. })
+                    ));
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::Unavailable)
+                    );
+                    let step = inspection
+                        .flow_step_execution(job_execution_id, &node)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    job_execution_id
+                }
+                (
+                    UnknownPersistenceFault::StepAckMismatch,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
+                    assert!(diagnostic.is_none());
+                    assert_eq!(
+                        *cause,
+                        FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown)
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    step.job_execution_id()
+                }
+                (
+                    UnknownPersistenceFault::StepAckInspectionFailure,
+                    Err(FlowRuntimeError::UnknownStepPersistence {
+                        step_execution_id,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
+                    assert!(diagnostic.is_none());
+                    assert!(
+                        matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
+                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    );
+                    let step = inspection
+                        .get_step_execution(step_execution_id)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    step.job_execution_id()
+                }
+                (
+                    UnknownPersistenceFault::JobAckInspectionFailure,
+                    Err(FlowRuntimeError::UnknownJobFinalization {
+                        job_execution_id,
+                        confirmed_unknown: true,
+                        prior,
+                        diagnostic,
+                        cause,
+                    }),
+                ) => {
+                    assert!(prior.is_none());
+                    assert!(matches!(
+                        diagnostic.as_deref(),
+                        Some(oxide_batch::FlowFailure::Repeat { .. })
+                    ));
+                    assert!(
+                        matches!(*cause, FlowRuntimeError::CommitReconciliation { cause }
+                        if *cause == FlowRuntimeError::Repository(RepositoryError::Unavailable))
+                    );
+                    let step = inspection
+                        .flow_step_execution(job_execution_id, &node)
+                        .await
+                        .expect("read step")
+                        .expect("step exists");
+                    assert_eq!(step.metadata().status(), BatchStatus::Unknown);
+                    job_execution_id
+                }
+                _ => panic!("terminal rejection must preserve the original uncertainty"),
+            };
+            let durable_job = inspection
+                .get_job_execution(job_execution_id)
+                .await
+                .expect("read job")
+                .expect("job exists");
+            let expected_job_status = if matches!(
+                persistence_fault,
+                UnknownPersistenceFault::JobReject | UnknownPersistenceFault::StepAndJobReject
+            ) {
+                BatchStatus::Started
+            } else {
+                BatchStatus::Unknown
+            };
+            assert_eq!(durable_job.metadata().status(), expected_job_status);
+            inspection.rollback().await.expect("close inspection");
+            assert!(matches!(
+                launcher.launch(&job, &parameters, &stop).await,
+                Err(FlowRuntimeError::Repository(
+                    RepositoryError::ExecutionAlreadyActive { .. }
+                ))
+            ));
+            assert_eq!(trace.count("writer"), 1);
+            assert_eq!(trace.count("rollback"), 0);
+            continue;
+        }
+        let report = result.expect("unknown flow produces a report");
+        let mut inspection = repository.begin().await.expect("fresh inspection");
+        let durable_job = inspection
+            .get_job_execution(report.job_execution().id())
+            .await
+            .expect("read job")
+            .expect("job exists");
+        let durable_step = inspection
+            .flow_step_execution(durable_job.id(), &node)
+            .await
+            .expect("read step")
+            .expect("step exists");
+        assert_eq!(durable_job.metadata().status(), BatchStatus::Unknown);
+        assert_eq!(durable_step.metadata().status(), BatchStatus::Unknown);
+        assert_eq!(&durable_job, report.job_execution());
+        assert_eq!(&durable_step, &report.step_executions()[0]);
+        inspection.rollback().await.expect("close inspection");
+        assert_eq!(report.outcome(), &FlowExecutionOutcome::Unknown);
+        assert_eq!(
+            report.job_execution().metadata().status(),
+            oxide_batch::BatchStatus::Unknown
+        );
+        assert_eq!(report.step_executions().len(), 1);
+        assert_eq!(
+            report.step_executions()[0].metadata().status(),
+            oxide_batch::BatchStatus::Unknown
+        );
+        assert_eq!(report.decisions(), []);
+        assert_eq!(
+            events.missing_diagnostic_events(),
+            usize::from(step_listener && !diagnostic_ids_available)
+        );
+        assert_eq!(
+            trace.count("after_step:Unknown"),
+            usize::from(step_listener)
+        );
+        assert_eq!(trace.count("repeat_after:Unknown"), usize::from(repeat));
+        assert_eq!(
+            report.listener_failures().len(),
+            usize::from(step_listener && diagnostic_ids_available)
+        );
+        assert_eq!(policy_calls.load(Ordering::SeqCst), 0);
+        if repeat {
+            assert!(matches!(
+                report.unknown_failure(),
+                Some(oxide_batch::FlowFailure::Repeat { failure, .. })
+                    if matches!(
+                        failure.primary(),
+                        oxide_batch::RepeatFailureCause::Callback(callback)
+                            if callback.phase() == oxide_batch::RepeatCallbackPhase::After
+                    )
+            ));
+        } else {
+            assert!(report.unknown_failure().is_none());
+        }
+        assert!(matches!(
+            launcher.launch(&job, &parameters, &stop).await,
+            Err(oxide_batch::FlowRuntimeError::Repository(
+                oxide_batch::RepositoryError::ExecutionAlreadyActive {
+                    status: oxide_batch::BatchStatus::Unknown,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 0);
+        assert_eq!(trace.count("commit"), 0);
+    }
+}
+
 // ----------------------------------------------------------- item listeners --
 
 #[derive(Clone)]
@@ -1467,7 +3292,9 @@ impl TracingListener {
         let failed = self.fail_at == Some(boundary);
         Box::pin(async move {
             if failed {
-                Err(ListenerError::new())
+                Err(ListenerError::from_error(std::io::Error::other(
+                    secrets::SENTINEL_SECRET,
+                )))
             } else {
                 Ok(())
             }
@@ -2427,4 +4254,1244 @@ async fn fault_events_are_non_authoritative_and_bounded() {
         .join(" ");
     assert_sentinel_absent([("lifecycle events", rendered.as_str())]);
     assert!(!rendered.contains("item reader failed"));
+}
+
+struct StopAtRetryBoundary {
+    trace: Trace,
+    source: StopSource,
+    before: bool,
+    fail: bool,
+}
+
+impl oxide_batch::RetryListener for StopAtRetryBoundary {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        if self.before {
+            self.source.request_stop();
+        }
+        Box::pin(async move {
+            if self.before && self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!("after_retry:{outcome:?}"));
+        if !self.before {
+            self.source.request_stop();
+        }
+        Box::pin(async move {
+            if !self.before && self.fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[test]
+fn replay_retry_boundary_rollback_unknown() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_terminal_rollback_unknown() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(trace.count("commit"), 0);
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry_exhausted"), 0);
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_callback_stop() {
+    exercise_retry_boundary_callback_stop(false, false);
+}
+
+#[test]
+fn replay_retry_boundary_callback_stop_with_error() {
+    exercise_retry_boundary_callback_stop(false, true);
+}
+
+#[test]
+fn before_retry_callback_stop() {
+    exercise_retry_boundary_callback_stop(true, false);
+}
+
+#[test]
+fn before_retry_callback_stop_with_error() {
+    exercise_retry_boundary_callback_stop(true, true);
+}
+
+fn exercise_retry_boundary_callback_stop(before: bool, fail: bool) {
+    let trace = Trace::default();
+    let (source, stop) = StopSource::new();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(StopAtRetryBoundary {
+            trace: trace.clone(),
+            source,
+            before,
+            fail,
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ))
+    .with_chunk_listener(Arc::new(ChunkTracer {
+        trace: trace.clone(),
+    }));
+
+    let report = block_on(step.execute(&correlation(), &stop));
+
+    if fail {
+        assert_eq!(
+            report.outcome(),
+            ChunkExecutionOutcome::Failed(ChunkFailure::ItemListener)
+        );
+        assert_eq!(
+            report.original_outcome(),
+            Some(ChunkExecutionOutcome::Stopped)
+        );
+        assert_eq!(report.item_listener_failures().len(), 1);
+    } else {
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Stopped);
+        assert_eq!(report.item_listener_failures(), []);
+    }
+    assert_eq!(trace.count("chunk:after:Stopped"), 1);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), if before { 1 } else { 2 });
+    assert_eq!(report.retry_counts().write(), 1);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_eq!(
+        trace.count("after_retry:Cancelled"),
+        usize::from(!before || !fail)
+    );
+    assert_eq!(sleeper.recorded().len(), usize::from(!before));
+    assert_redacted(&report);
+}
+#[test]
+fn replay_retry_boundary_known_rollback_failure() {
+    let trace = Trace::default();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(RetryTracer {
+            trace: trace.clone(),
+        }))
+        .expect("registration is bounded");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        ReplaySwitchProcessor {
+            calls: AtomicUsize::new(0),
+            trace: trace.clone(),
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::NotCommitted),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::clone(&sleeper),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+
+    assert_eq!(
+        report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::TransactionRollback)
+    );
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("processor:1"), 2);
+    assert_eq!(report.retry_counts().process(), 0);
+    assert_eq!(trace.count("before_retry"), 1);
+    assert_redacted(&report);
+}
+
+struct StopOnReplayProcessor {
+    inner: ReplaySwitchProcessor,
+    source: StopSource,
+}
+
+impl ItemProcessor<i32, i32> for StopOnReplayProcessor {
+    async fn process(
+        &self,
+        item: &i32,
+        context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        let result = self.inner.process(item, context).await;
+        if result.is_err() {
+            self.source.request_stop();
+        }
+        result
+    }
+}
+
+#[test]
+fn rollback_unknown_retry_cleanup_observes_live_shutdown() {
+    let trace = Trace::default();
+    let (source, stop) = StopSource::new();
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_retry_listener(Arc::new(CancelledRetryListener {
+            trace: trace.clone(),
+            fail: true,
+        }))
+        .expect("registration is bounded");
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        StopOnReplayProcessor {
+            inner: ReplaySwitchProcessor {
+                calls: AtomicUsize::new(0),
+                trace: trace.clone(),
+            },
+            source,
+        },
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(
+            Transactions::new(trace.clone())
+                .failing_replay_rollback(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(runtime(
+        policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::new(RecordingSleeper::new()),
+        ChunkDeliveryMode::AtLeastOnce,
+    ));
+    let report = block_on(step.execute(&correlation(), &stop));
+    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(trace.count("writer"), 1);
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(trace.count("after_retry:Cancelled"), 1);
+    assert_eq!(trace.count("retry:live-stop"), 1);
+    assert_eq!(report.item_listener_failures().len(), 1);
+}
+
+struct AmbiguousRetryReservation {
+    inner: InMemoryFaultState,
+    committed: bool,
+}
+
+impl FaultStateStore for AmbiguousRetryReservation {
+    fn reserved_ordinal(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
+        self.inner.reserved_ordinal(key)
+    }
+
+    fn reserve(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        Box::pin(async move {
+            if self.committed {
+                self.inner.reserve(reservation).await?;
+            }
+            Err(oxide_batch::FaultStateError::ReservationCommitUnknown)
+        })
+    }
+
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
+    }
+
+    fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.clear_resolved()
+    }
+
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_retry_reservation_fences_job_without_guessing_rollback_accounting() {
+    use oxide_batch::{BatchStatus, LaunchError, RepositoryError};
+
+    for committed in [false, true] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let sleeper = Arc::new(RecordingSleeper::new());
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(AmbiguousRetryReservation {
+            inner: InMemoryFaultState::new(fault_policy.retry_state_limit()),
+            committed,
+        });
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            Processor::new(trace.clone()),
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                sleeper.clone(),
+                state.clone(),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("ambiguous_retry_reservation").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("unambiguous UNKNOWN publication");
+        let chunk = report.chunk().expect("chunk report");
+        assert_eq!(chunk.outcome(), ChunkExecutionOutcome::Unknown);
+        assert_eq!(chunk.rollback_count(), 1);
+        assert_eq!(chunk.retry_counts().write(), 0);
+        assert_eq!(
+            report.launch().step_execution().metadata().status(),
+            BatchStatus::Unknown
+        );
+        assert_eq!(
+            report.launch().job_execution().metadata().status(),
+            BatchStatus::Unknown
+        );
+        // The fake store does not write the repository counter; a terminal
+        // write would guess whether the reservation already charged it.
+        assert_eq!(
+            report
+                .launch()
+                .step_execution()
+                .metadata()
+                .counts()
+                .rolled_back(),
+            0
+        );
+        assert_eq!(
+            state.unresolved().await.expect("retained keys"),
+            u32::from(committed)
+        );
+        assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
+        assert!(matches!(
+            launcher.launch_chunk(&mut job, &parameters, &stop).await,
+            Err(LaunchError::Repository(
+                RepositoryError::ExecutionAlreadyActive {
+                    status: BatchStatus::Unknown,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(trace.count("writer"), 1);
+        assert_eq!(trace.count("rollback"), 1);
+        assert_eq!(trace.count("commit"), 0);
+    }
+}
+
+struct FilterAfterFirstCall {
+    calls: AtomicUsize,
+    trace: Trace,
+}
+
+impl ItemProcessor<i32, i32> for FilterAfterFirstCall {
+    async fn process(
+        &self,
+        item: &i32,
+        _context: ProcessContext<'_>,
+    ) -> Result<ProcessOutcome<i32>, ProcessorError> {
+        std::future::ready(()).await;
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.trace.record(format!("processor:{item}"));
+        if call == 0 {
+            Ok(ProcessOutcome::Item(item * 10))
+        } else {
+            Ok(ProcessOutcome::Filtered)
+        }
+    }
+}
+
+struct ScriptedRetryCleanupListener {
+    trace: Trace,
+    fail_after_retry: bool,
+    outcomes: Arc<Mutex<Vec<RetryOutcome>>>,
+}
+
+impl oxide_batch::RetryListener for ScriptedRetryCleanupListener {
+    fn before_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("before_retry");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("after_retry");
+        self.outcomes
+            .lock()
+            .expect("retry outcomes lock poisoned")
+            .push(outcome);
+        let fail = self.fail_after_retry;
+        Box::pin(async move {
+            if fail {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn unused_writer_retry_closes_before_chunk_commit_and_blocks_commit_on_error() {
+    for (fail_after_retry, replay_rollback_error) in [
+        (true, None),
+        (true, Some(ChunkTransactionError::CommitOutcomeUnknown)),
+        (false, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = replay_rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let listeners = ItemListenerSet::new()
+            .with_retry_listener(Arc::new(ScriptedRetryCleanupListener {
+                trace: trace.clone(),
+                fail_after_retry,
+                outcomes: Arc::clone(&outcomes),
+            }))
+            .expect("static retry listener");
+        let mut step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FilterAfterFirstCall {
+                calls: AtomicUsize::new(0),
+                trace: trace.clone(),
+            },
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let (_, stop) = StopSource::new();
+        let report = step.execute(&correlation(), &stop).await;
+
+        assert_eq!(
+            *outcomes.lock().expect("retry outcomes lock poisoned"),
+            vec![RetryOutcome::Cancelled]
+        );
+        assert_eq!(trace.count("writer"), 1);
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        if !fail_after_retry {
+            assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);
+            assert_eq!(report.committed_chunks().get(), 1);
+            assert_eq!(trace.count("commit"), 1);
+            assert!(
+                trace.position("after_retry").expect("after_retry recorded")
+                    < trace.position("commit").expect("commit recorded"),
+                "unused retry must close before commit"
+            );
+        } else if replay_rollback_error.is_some() {
+            assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
+            assert_eq!(report.committed_chunks().get(), 0);
+            assert_eq!(trace.count("commit"), 0);
+        } else {
+            assert_eq!(
+                report.outcome(),
+                ChunkExecutionOutcome::Failed(ChunkFailure::ItemListener)
+            );
+            assert_eq!(report.committed_chunks().get(), 0);
+            assert_eq!(report.rollback_count(), 2);
+            assert_eq!(trace.count("commit"), 0);
+            assert_eq!(trace.count("rollback"), 2);
+        }
+    }
+}
+
+struct FailSecondBeforeProcess(AtomicUsize);
+
+impl ProcessListener<i32, i32> for FailSecondBeforeProcess {
+    fn before_process<'a>(
+        &'a self,
+        _item: &'a i32,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 1 {
+                Err(ListenerError::new())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+struct SuspendAfterRetry {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl oxide_batch::RetryListener for SuspendAfterRetry {
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        _outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+    }
+}
+
+struct RecordingLifecycleEvents(Arc<Mutex<Vec<LifecycleEventKind>>>);
+
+impl LifecycleEventSink for RecordingLifecycleEvents {
+    fn emit(&self, event: &LifecycleEvent) {
+        self.0
+            .lock()
+            .expect("lifecycle events lock poisoned")
+            .push(event.kind());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_future_during_retry_cleanup_still_publishes_confirmed_rollback() {
+    let trace = Trace::default();
+    let (writer, _) = Writer::new(trace.clone());
+    let fault_policy = policy(
+        [rule(
+            FaultPhase::Write,
+            FailureCategory::Timeout,
+            FaultAction::retry(),
+        )],
+        1,
+        0,
+        BackoffPolicy::none(),
+    );
+    let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let listeners = ItemListenerSet::new()
+        .with_process_listener(Arc::new(FailSecondBeforeProcess(AtomicUsize::new(0))))
+        .expect("static process listener")
+        .with_retry_listener(Arc::new(SuspendAfterRetry {
+            entered: Arc::clone(&entered),
+        }))
+        .expect("static retry listener");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingLifecycleEvents(Arc::clone(&events));
+    let step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        Reader::new([1], trace.clone()),
+        Processor::new(trace.clone()),
+        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(
+        FaultRuntime::new(
+            fault_policy,
+            Arc::new(RecordingSleeper::new()),
+            state,
+            ChunkDeliveryMode::AtLeastOnce,
+        )
+        .expect("static runtime is valid"),
+    );
+    let mut job = ChunkJob::new(
+        JobName::new("dropped_retry_cleanup_rollback_event").expect("static job name"),
+        step,
+        DefinitionRevision::new("test-v1").expect("static revision"),
+        &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+    )
+    .expect("static chunk definition");
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let ids = DeterministicIds::new(NonZeroU64::MIN);
+    let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+    let launcher = JobLauncher::new(&repository, &clock, &ids).with_event_sink(&sink);
+    let (_, stop) = StopSource::new();
+    let parameters = JobParameters::new();
+    {
+        let future = launcher.launch_chunk(&mut job, &parameters, &stop);
+        tokio::pin!(future);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                () = entered.notified() => {}
+                _ = &mut future => panic!("retry cleanup should remain suspended"),
+            }
+        })
+        .await
+        .expect("retry cleanup should be reached within bounded wait");
+    }
+
+    let rollback_events = events
+        .lock()
+        .expect("lifecycle events lock poisoned")
+        .iter()
+        .filter(|kind| **kind == LifecycleEventKind::ChunkRolledBack)
+        .count();
+    assert_eq!(trace.count("rollback"), 2);
+    assert_eq!(
+        rollback_events, 2,
+        "confirmed physical rollback must be emitted before awaiting retry cleanup"
+    );
+}
+
+struct StopOnAfterRetryListener {
+    source: StopSource,
+    trace: Trace,
+    outcomes: Arc<Mutex<Vec<RetryOutcome>>>,
+}
+
+impl oxide_batch::RetryListener for StopOnAfterRetryListener {
+    fn after_retry<'a>(
+        &'a self,
+        _fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record("after_retry");
+        self.outcomes
+            .lock()
+            .expect("retry outcomes lock poisoned")
+            .push(outcome);
+        self.source.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_commit_retry_cleanup_stop_honors_rollback_chunk_and_preserves_finish_chunk() {
+    use oxide_batch::InFlightPolicy;
+
+    for (in_flight_policy, replay_rollback_error) in [
+        (InFlightPolicy::RollbackChunk, None),
+        (
+            InFlightPolicy::RollbackChunk,
+            Some(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        (InFlightPolicy::FinishChunk, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )],
+            1,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = replay_rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let (stop_source, stop) = StopSource::new();
+        let listeners = ItemListenerSet::new()
+            .with_retry_listener(Arc::new(StopOnAfterRetryListener {
+                source: stop_source,
+                trace: trace.clone(),
+                outcomes: Arc::clone(&outcomes),
+            }))
+            .expect("static retry listener");
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FilterAfterFirstCall {
+                calls: AtomicUsize::new(0),
+                trace: trace.clone(),
+            },
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let revisions = ChunkComponentRevisions::new(
+            ComponentRevision::new("reader-v1").expect("static reader revision is valid"),
+            ComponentRevision::new("processor-v1").expect("static processor revision is valid"),
+            ComponentRevision::new("writer-v1").expect("static writer revision is valid"),
+            ComponentRevision::new("checkpoint-v1").expect("static checkpoint revision is valid"),
+            ChunkRestartContract::new(
+                StateSchemaId::new("test.chunk.checkpoint").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                StateSchemaId::new("test.chunk.context").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .with_in_flight_policy(in_flight_policy),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("pre_commit_retry_stop_policy").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &revisions,
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("chunk launch completes cleanly");
+        let chunk_report = report.chunk().expect("chunk step ran");
+
+        assert_eq!(
+            *outcomes.lock().expect("retry outcomes lock poisoned"),
+            vec![RetryOutcome::Cancelled]
+        );
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        match (in_flight_policy, replay_rollback_error) {
+            (InFlightPolicy::RollbackChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(trace.count("rollback"), 2);
+            }
+            (InFlightPolicy::RollbackChunk, Some(_)) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+            }
+            (InFlightPolicy::FinishChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 1);
+                assert_eq!(trace.count("commit"), 1);
+                assert_eq!(trace.count("rollback"), 1);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+struct FailSecondProcessWithTimeout(AtomicUsize);
+
+impl ItemProcessor<i32, i32> for FailSecondProcessWithTimeout {
+    fn process<'a>(
+        &'a self,
+        item: &'a i32,
+        _context: ProcessContext<'a>,
+    ) -> impl Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send + 'a {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(if call == 1 {
+            Err(ProcessorError::with_category(FailureCategory::Timeout))
+        } else {
+            Ok(ProcessOutcome::Item(*item))
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn schedule_retry_publishes_replay_rollback_before_closing_previous_retry() {
+    for suspend in [true, false] {
+        let trace = Trace::default();
+        let (writer, _) = Writer::new(trace.clone());
+        let fault_policy = policy(
+            [
+                rule(
+                    FaultPhase::Write,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+                rule(
+                    FaultPhase::Process,
+                    FailureCategory::Timeout,
+                    FaultAction::retry(),
+                ),
+            ],
+            2,
+            0,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let listeners = if suspend {
+            ItemListenerSet::new()
+                .with_retry_listener(Arc::new(SuspendAfterRetry {
+                    entered: Arc::clone(&entered),
+                }))
+                .expect("static retry listener")
+        } else {
+            ItemListenerSet::new()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = RecordingLifecycleEvents(Arc::clone(&events));
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FailSecondProcessWithTimeout(AtomicUsize::new(0)),
+            writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
+            Arc::new(Transactions::new(trace.clone())),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("schedule_retry_rollback_before_cleanup").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &chunk_revisions(ChunkDeliveryMode::AtLeastOnce),
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids).with_event_sink(&sink);
+        let (_, stop) = StopSource::new();
+        let parameters = JobParameters::new();
+
+        if suspend {
+            let future = launcher.launch_chunk(&mut job, &parameters, &stop);
+            tokio::pin!(future);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    () = entered.notified() => {}
+                    _ = &mut future => panic!("previous retry cleanup should remain suspended"),
+                }
+            })
+            .await
+            .expect("previous retry cleanup should be reached within bounded wait");
+        } else {
+            let report = launcher
+                .launch_chunk(&mut job, &parameters, &stop)
+                .await
+                .expect("replay completes after second retry");
+            let chunk_report = report.chunk().expect("chunk step ran");
+            assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Completed);
+            assert_eq!(chunk_report.committed_chunks().get(), 1);
+            assert_eq!(chunk_report.rolled_back_chunks().get(), 2);
+        }
+
+        let rollback_events = events
+            .lock()
+            .expect("lifecycle events lock poisoned")
+            .iter()
+            .filter(|kind| **kind == LifecycleEventKind::ChunkRolledBack)
+            .count();
+        let expected_rollbacks = if suspend { 2 } else { 3 };
+        assert_eq!(trace.count("rollback"), expected_rollbacks);
+        assert_eq!(
+            rollback_events, expected_rollbacks,
+            "confirmed rollback must be emitted before previous retry cleanup and never duplicated"
+        );
+    }
+}
+
+struct StopOnSkipProcessListener {
+    source: StopSource,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SkipListener<i32, i32> for StopOnSkipProcessListener {
+    fn on_skip_in_process<'a>(
+        &'a self,
+        _input: &'a i32,
+        _fault: FaultDescriptor,
+        _context: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.source.request_stop();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct FailProcessAlways;
+
+impl ItemProcessor<i32, i32> for FailProcessAlways {
+    fn process<'a>(
+        &'a self,
+        _item: &'a i32,
+        _context: ProcessContext<'a>,
+    ) -> impl Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send + 'a {
+        std::future::ready(Err(ProcessorError::with_category(FailureCategory::Timeout)))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn skip_listener_stop_honors_rollback_chunk_and_preserves_finish_chunk() {
+    use oxide_batch::InFlightPolicy;
+
+    for (in_flight_policy, rollback_error) in [
+        (InFlightPolicy::RollbackChunk, None),
+        (
+            InFlightPolicy::RollbackChunk,
+            Some(ChunkTransactionError::CommitOutcomeUnknown),
+        ),
+        (InFlightPolicy::FinishChunk, None),
+    ] {
+        let trace = Trace::default();
+        let (writer, batches) = Writer::new(trace.clone());
+        let skip_calls = Arc::new(AtomicUsize::new(0));
+        let fault_policy = policy(
+            [rule(
+                FaultPhase::Process,
+                FailureCategory::Timeout,
+                FaultAction::skip(RollbackDisposition::Rollback),
+            )],
+            0,
+            1,
+            BackoffPolicy::none(),
+        );
+        let state = Arc::new(InMemoryFaultState::new(fault_policy.retry_state_limit()));
+        let mut transactions = Transactions::new(trace.clone());
+        if let Some(error) = rollback_error {
+            transactions = transactions.failing_replay_rollback(error);
+        }
+        let (stop_source, stop) = StopSource::new();
+        let listeners = ItemListenerSet::new()
+            .with_skip_listener(Arc::new(StopOnSkipProcessListener {
+                source: stop_source,
+                calls: Arc::clone(&skip_calls),
+            }))
+            .expect("static skip listener");
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(1),
+            Reader::new([1], trace.clone()),
+            FailProcessAlways,
+            writer,
+            Arc::new(transactions),
+            Arc::new(Completion),
+        )
+        .with_item_listeners(listeners)
+        .with_fault_runtime(
+            FaultRuntime::new(
+                fault_policy,
+                Arc::new(RecordingSleeper::new()),
+                state,
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .expect("static runtime is valid"),
+        );
+        let revisions = ChunkComponentRevisions::new(
+            ComponentRevision::new("reader-v1").expect("static reader revision is valid"),
+            ComponentRevision::new("processor-v1").expect("static processor revision is valid"),
+            ComponentRevision::new("writer-v1").expect("static writer revision is valid"),
+            ComponentRevision::new("checkpoint-v1").expect("static checkpoint revision is valid"),
+            ChunkRestartContract::new(
+                StateSchemaId::new("test.chunk.checkpoint").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                StateSchemaId::new("test.chunk.context").expect("static schema is valid"),
+                StateSchemaVersion::new(1).expect("static schema version is valid"),
+                ChunkDeliveryMode::AtLeastOnce,
+            )
+            .with_in_flight_policy(in_flight_policy),
+        );
+        let mut job = ChunkJob::new(
+            JobName::new("skip_listener_stop_policy").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &revisions,
+        )
+        .expect("static chunk definition");
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+        let ids = DeterministicIds::new(NonZeroU64::MIN);
+        let repository = InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(ids.clone()));
+        let launcher = JobLauncher::new(&repository, &clock, &ids);
+        let parameters = JobParameters::new();
+        let report = launcher
+            .launch_chunk(&mut job, &parameters, &stop)
+            .await
+            .expect("chunk launch completes cleanly");
+        let chunk_report = report.chunk().expect("chunk step ran");
+
+        assert_eq!(skip_calls.load(Ordering::SeqCst), 1);
+        assert!(batches.lock().expect("batch lock poisoned").is_empty());
+
+        match (in_flight_policy, rollback_error) {
+            (InFlightPolicy::RollbackChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+                assert_eq!(trace.count("rollback"), 2);
+            }
+            (InFlightPolicy::RollbackChunk, Some(_)) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Unknown);
+                assert_eq!(chunk_report.committed_chunks().get(), 0);
+                assert_eq!(trace.count("commit"), 0);
+            }
+            (InFlightPolicy::FinishChunk, None) => {
+                assert_eq!(chunk_report.outcome(), ChunkExecutionOutcome::Stopped);
+                assert_eq!(chunk_report.committed_chunks().get(), 1);
+                assert_eq!(trace.count("commit"), 1);
+                assert_eq!(trace.count("rollback"), 1);
+            }
+            _ => unreachable!(),
+        }
+    }
 }

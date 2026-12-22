@@ -1164,13 +1164,23 @@ impl FaultStateStore for PostgresFaultState {
             match result {
                 Ok(()) => commit_postgres_connection(connection)
                     .await
-                    .map_err(|()| FaultStateError::Unavailable),
+                    .map_err(|()| FaultStateError::ReservationCommitUnknown),
                 Err(error) => {
                     rollback_chunk_connection(&mut connection).await;
                     Err(error)
                 }
             }
         })
+    }
+
+    fn reserve_with_rollback_accounting(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<bool, FaultStateError>> {
+        // reserve_locked increments the bound step's rollback counter in the
+        // same transaction as the retry ordinal. Only a confirmed commit
+        // establishes that this rollback was already accounted for.
+        Box::pin(async move { self.reserve(reservation).await.map(|()| true) })
     }
 
     fn resolve(&self, _key: RetryKey) -> BoxFuture<'_, Result<(), FaultStateError>> {
@@ -3466,7 +3476,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id_value,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -4027,6 +4037,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let affected = update_job_execution(
                 &mut **self.transaction()?,
                 &execution,
@@ -4080,6 +4091,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let affected = update_step_execution(
                 &mut **self.transaction()?,
                 &execution,
@@ -7393,16 +7405,6 @@ fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {
 fn millis_system_time(value: i64) -> Result<SystemTime, RepositoryError> {
     let value = u64::try_from(value).map_err(|_| RepositoryError::Unavailable)?;
     Ok(UNIX_EPOCH + Duration::from_millis(value))
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn encode_identifying_parameters(key: &JobInstanceKey) -> Result<Value, RepositoryError> {

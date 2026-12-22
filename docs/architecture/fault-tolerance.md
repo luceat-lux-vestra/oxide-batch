@@ -93,6 +93,99 @@ Keys sort by digest in durable state. Exhausting this capacity fails before
 reserving another retry. A new key starts a new budget; an identical key
 resumes the persisted ordinal.
 
+Custom-leaf retry state requires an explicitly scoped store.
+`InMemoryFaultState::new_custom_leaf` bounds reservations independently
+per logical job instance and leaf, with a separate finite total bound.
+UNKNOWN reservations remain unresolved; another instance cannot retire
+them. Exhausting the total bound fails closed rather than discarding
+unresolved evidence. The built-in scoped store is process-local only.
+The scoped admission and retirement operations are additive preview API
+required to preserve the UNKNOWN reservation without charging unrelated
+instances against its per-owner limit, or replaying a known committed step
+when cleanup fails. Existing unscoped implementations fail closed for this
+custom-leaf path; migration or explicit reconciliation is required rather than
+silently resetting a budget. The chunk retry lookup/resource work (#756) and
+persistent-adapter/release qualification (#758) remain separate.
+Legacy or unsupported stores are rejected rather than silently resetting
+retry ordinals. Existing reservations require reconciliation before
+changing storage modes.
+
+Scoped custom-leaf state must belong to one repository identity namespace.
+The built-in implementation does not provide cross-process durability.
+A stop or failure without a new committed checkpoint does not retire its
+reservation. UNKNOWN retains its reservation even when a valid new state
+is committed. Lifecycle recovery of an UNKNOWN job or step execution does not
+reconcile retained custom-leaf retry reservations: on a later same-definition
+launch, if the step's committed checkpoint advanced while an earlier checkpoint
+key remains charged for the same owner, admission fails closed rather than
+invoking the handler at `RetryOrdinal::INITIAL` until that earlier reservation
+is explicitly reconciled. Automatic retirement targets the original owner, key,
+and exact reservation identity captured before preparation with sealed terminal
+evidence. Explicit reconciliation must first capture the exact reservation
+identity through `custom_leaf_reservation_identity`, independently establish
+its disposition, then pass that identity to `complete_custom_leaf` on the same
+authoritative store. Completion is idempotent when the key is absent, but a
+replacement or ordinal advancement invalidates the old identity and remains
+charged (including rejecting delayed replays of obsolete retirement
+preparations or removals). Adapters must not reuse identities within their
+reconciliation lifetime; durable adapters must retain that guarantee across
+restart. Process-local identities must not be persisted across store lifetimes.
+
+For a known outcome that advances the context, the scoped store retains a
+bounded retirement intent on the original reservation (bound to its captured
+reservation identity) before committing the context. The runtime seals it with
+the exact reservation identity, job/step execution, expected terminal version,
+checkpoint key and known terminal status before committing the terminal step.
+No capacity is released by preparation or sealing. After the terminal commit,
+retirement uses compare-and-swap on that exact sealed intent. For the resulting
+flow, split and launcher behavior, see
+[M7 deterministic aggregation and failure](m7-advanced-flow-scope-repeat-and-evolution.md#deterministic-aggregation-and-failure).
+
+On a later admissible launch, recovery must verify the latest logical-step snapshot and matching checkpoint
+before completed-step reuse or a new invocation. A missing, unsealed,
+mismatched or UNKNOWN terminal proof never authorizes deletion. If the
+terminal commit did not complete or its evidence has changed, explicit
+operator reconciliation is required; do not infer a disposition from a
+newer checkpoint. Store failures before terminal publication remain
+fail-closed and may require ordinary active-execution recovery. The built-in
+store keeps intents only for its process lifetime; no persistent custom-leaf
+store or cross-process certification is claimed by this protocol.
+
+A compatible definition upgrade changes the retry scope fingerprint even
+when the logical node maps to itself. Before publishing the target attempt,
+the flow launcher checks each fault-enabled source custom leaf in the
+registered direct edge using the source fingerprint, instance and node
+identity. Any retained source reservation, including a charged retry without
+a retirement intent, rejects the upgrade without publishing an attempt.
+The store must implement authoritative owner-scoped `has_custom_leaf_reservations`
+inspection; unavailable inspection or a missing mapped fault-store binding
+also rejects the upgrade. Other owners' scoped reservations do not block this
+check; however, a matching legacy retry key (which does not identify its owning
+job instance or leaf) still rejects the upgrade even if stored under a
+different owner, requiring explicit reconciliation rather than inferred
+ownership or an ordinal reset.
+The application must supply the same authoritative scoped store across the
+edge; substituting an empty store is not reconciliation. Resolve pending
+evidence under its original source owner through the existing recovery
+contract before retrying the upgrade. The launcher does not derive a
+retirement proof from transformed target state, migrate retry reservations,
+or re-run a completed source leaf to clear a reservation.
+
+Direct `ChunkStep::execute` has no durable repository admission. Observing
+UNKNOWN immediately blocks that step instance from executing again, even
+if its execution future is dropped during subsequent async cleanup or it
+is later bound into a job. Blocked calls report UNKNOWN without new component work
+or committed counts. The application must independently reconcile the
+uncertain effects and construct a fresh step with its components positioned
+at the reconciled checkpoint. Known outcomes do not block reuse. This
+process-local guard is not durable recovery; repository-backed launches
+continue to use repository lifecycle admission.
+
+Flow-level UNKNOWN after-listener observation, nested-child UNKNOWN vs
+unresolved-active arbitration, and flow/split failure-identifier selection are
+specified in
+[M7 advanced flow, scope, repeat, and evolution](m7-advanced-flow-scope-repeat-and-evolution.md).
+
 Successful calls leave their durable keys available until the chunk commits,
 because the uncommitted work may replay. A successful or skipped chunk clears
 all resolved keys in the same commit that advances the checkpoint. Exhaustion
@@ -290,3 +383,21 @@ evidenced by the
 Manifest fingerprint input remains owned by the compiled-plan workstream, so the
 ledger rows stay `Implemented` rather than released `Verified` until a named
 release satisfies the compatibility contract's full evidence profile.
+
+Retry completion reports `Cancelled` when a reserved component re-invocation
+was not performed or stopped before completion. The ordinal stays consumed.
+Cleanup after the transaction boundary observes the live stop token; callbacks
+inside an open transaction retain the configured in-flight mask, with one
+explicit pre-commit exception: the runtime closes any still-pending retry
+before committing, reporting `Cancelled` if replay did not re-invoke the
+reserved component. It passes the live `scope.retry_stop` to `after_retry`
+even under `FinishChunk`; a callback error rolls back before the commit check.
+The subsequent commit
+decision still checks the masked `scope.stop`, so successful cleanup allows
+`FinishChunk` to commit. A cleanup failure cannot replace an authoritative
+UNKNOWN, and a stopped attempt retains its original disposition for chunk
+observers even if a listener failure becomes the report's primary failure.
+
+For flow/split/launcher failure-identifier selection and pre-attempt custom-leaf
+failure-ID reservation, see
+[M7 advanced flow, scope, repeat, and evolution](m7-advanced-flow-scope-repeat-and-evolution.md).

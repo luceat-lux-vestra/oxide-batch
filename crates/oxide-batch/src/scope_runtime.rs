@@ -624,7 +624,7 @@ mod tests {
     use super::*;
     use crate::{
         BatchStatus, Clock, ComponentRevision, DefinitionRevision, DefinitionUpgrade,
-        DefinitionUpgradeKey, ExecutionContext, ExecutionVersion, FlowGraph, FlowNode, FlowTarget,
+        DefinitionUpgradeKey, ExecutionContext, FlowGraph, FlowNode, FlowTarget,
         InMemoryJobRepository, JobInstanceKey, JobName, JobParameter, JobParameters,
         LifecycleTransition, ParameterCoercion, ParameterRole, ParameterValueKind, PurgeBatchBound,
         PurgePlanRequest, ScopeFactoryKind, ScopeResolverKind, SequentialIdGenerator, StartLimit,
@@ -1982,7 +1982,7 @@ mod tests {
             let stopped = stop
                 .transition_job_execution(
                     job_execution_id,
-                    ExecutionVersion::new(2),
+                    crate::ExecutionVersion::new(2),
                     LifecycleTransition::new(
                         BatchStatus::Stopped,
                         std::time::SystemTime::now(),

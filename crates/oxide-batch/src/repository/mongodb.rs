@@ -1350,7 +1350,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
             Ok(JobExecution::new(
                 JobExecutionId::new(id)?,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1429,7 +1429,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
             Ok(JobExecution::new(
                 JobExecutionId::new(id)?,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1548,6 +1548,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             let mut execution = decode_job_execution(&row)?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let collection = self.repository.collection(EXECUTIONS);
             let result = collection
                 .update_one(
@@ -1626,6 +1627,7 @@ impl RepositoryUnitOfWork for MongoUnitOfWork<'_> {
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             let mut execution = decode_step_execution(&row)?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let collection = self.repository.collection(STEPS);
             let result = collection
                 .update_one(
@@ -2688,16 +2690,6 @@ fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {
 
 fn millis_system_time(value: i64) -> Result<SystemTime, RepositoryError> {
     Ok(UNIX_EPOCH + Duration::from_millis(i64_to_u64(value)?))
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn decode_status(value: &str) -> Result<BatchStatus, RepositoryError> {

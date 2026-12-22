@@ -1085,3 +1085,229 @@ fn nested_job_existing_link_rejects_parameter_drift_without_duplicate_child()
     block_on(duplicate.rollback())?;
     Ok(())
 }
+
+#[test]
+fn terminal_step_commit_fixtures_cover_recovery_and_abandonment() -> Result<(), Box<dyn Error>> {
+    for recovery in [false, true] {
+        let (repository, clock) = repository(time(100))?;
+        let mut unit = block_on(repository.begin())?;
+        let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+            .instance()
+            .clone();
+        let job = block_on(unit.create_job_execution(instance.id()))?;
+        let step = block_on(unit.create_step_execution(job.id(), &StepName::new("import")?))?;
+        let job = block_on(unit.transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let step = block_on(unit.transition_step_execution(
+            step.id(),
+            step.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let step = if recovery {
+            step
+        } else {
+            block_on(unit.transition_step_execution(
+                step.id(),
+                step.version(),
+                LifecycleTransition::new(BatchStatus::Unknown, time(102)),
+            ))?
+        };
+        block_on(unit.commit())?;
+
+        clock.set(time(103));
+        let request = RecoveryRequest::abandon(
+            job.version(),
+            "ORPHAN_CONFIRMED",
+            "operator-fixture",
+            [0x99; 32],
+        )?;
+        for reject in [true, false] {
+            if reject {
+                repository.inject_next_step_terminal_commit_failure();
+            } else {
+                repository.inject_next_step_terminal_commit_unknown();
+            }
+            let mut unit = block_on(repository.begin())?;
+            if recovery {
+                block_on(unit.recover_job_execution(job.id(), &request))?;
+            } else {
+                block_on(unit.transition_step_execution(
+                    step.id(),
+                    step.version(),
+                    LifecycleTransition::new(BatchStatus::Abandoned, time(103)),
+                ))?;
+            }
+            assert_eq!(
+                block_on(unit.commit()),
+                Err(if reject {
+                    RepositoryError::Unavailable
+                } else {
+                    RepositoryError::CommitOutcomeUnknown
+                })
+            );
+            let mut inspect = block_on(repository.begin())?;
+            let actual = block_on(inspect.get_step_execution(step.id()))?.ok_or("missing step")?;
+            if reject {
+                assert_eq!(actual, step);
+            } else {
+                assert_eq!(actual.metadata().status(), BatchStatus::Abandoned);
+                assert_eq!(actual.version(), step.version().next()?);
+            }
+            block_on(inspect.rollback())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_job_commit_fixtures_cover_childless_recovery() -> Result<(), Box<dyn Error>> {
+    for mark_failed in [false, true] {
+        let (repository, clock) = repository(time(100))?;
+        let mut unit = block_on(repository.begin())?;
+        let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+            .instance()
+            .clone();
+        let job = block_on(unit.create_job_execution(instance.id()))?;
+        let job = block_on(unit.transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, time(101)),
+        ))?;
+        let job = if mark_failed {
+            block_on(unit.transition_job_execution(
+                job.id(),
+                job.version(),
+                LifecycleTransition::new(BatchStatus::Unknown, time(102)),
+            ))?
+        } else {
+            job
+        };
+        block_on(unit.commit())?;
+        clock.set(time(103));
+        let request = if mark_failed {
+            RecoveryRequest::mark_failed(
+                job.version(),
+                "COMMIT_INSPECTED_NOT_DURABLE",
+                "operator-fixture",
+                [0x99; 32],
+                FailureCategory::PermanentInfrastructure,
+                FailureId::new(900)?,
+            )?
+        } else {
+            RecoveryRequest::abandon(
+                job.version(),
+                "ORPHAN_CONFIRMED",
+                "operator-fixture",
+                [0x99; 32],
+            )?
+        };
+        for reject in [true, false] {
+            if reject {
+                repository.inject_next_job_terminal_commit_failure();
+            } else {
+                repository.inject_next_job_terminal_commit_unknown();
+            }
+            let mut unit = block_on(repository.begin())?;
+            let recovered = block_on(unit.recover_job_execution(job.id(), &request))?;
+            assert_eq!(
+                block_on(unit.commit()),
+                Err(if reject {
+                    RepositoryError::Unavailable
+                } else {
+                    RepositoryError::CommitOutcomeUnknown
+                })
+            );
+            assert_eq!(repository.terminal_ack_loss_observed(), !reject);
+            let mut inspect = block_on(repository.begin())?;
+            let actual = block_on(inspect.get_job_execution(job.id()))?.ok_or("missing job")?;
+            let decision = block_on(inspect.recovery_decision(job.id()))?;
+            if reject {
+                assert_eq!(actual, job);
+                assert!(decision.is_none());
+            } else {
+                assert_eq!(&actual, recovered.execution());
+                assert_eq!(decision, Some(recovered.decision().clone()));
+                assert_eq!(
+                    actual.metadata().status(),
+                    if mark_failed {
+                        BatchStatus::Failed
+                    } else {
+                        BatchStatus::Abandoned
+                    }
+                );
+            }
+            block_on(inspect.rollback())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn job_transition_rejects_terminal_rollback_before_staging() -> Result<(), Box<dyn Error>> {
+    let (repository, _clock) = repository(time(100))?;
+    let mut unit = block_on(repository.begin())?;
+    let instance = block_on(unit.select_or_create_job_instance(&instance_key()?))?
+        .instance()
+        .clone();
+    let job = block_on(unit.create_job_execution(instance.id()))?;
+    let started_job = block_on(unit.transition_job_execution(
+        job.id(),
+        job.version(),
+        LifecycleTransition::new(BatchStatus::Started, time(101)),
+    ))?;
+    let step = block_on(unit.create_step_execution(started_job.id(), &StepName::new("step_a")?))?;
+    let started_step = block_on(unit.transition_step_execution(
+        step.id(),
+        step.version(),
+        LifecycleTransition::new(BatchStatus::Started, time(102)),
+    ))?;
+    block_on(unit.commit())?;
+
+    let mut reject_unit = block_on(repository.begin())?;
+    let err = block_on(
+        reject_unit.transition_job_execution(
+            started_job.id(),
+            started_job.version(),
+            LifecycleTransition::failed(
+                time(103),
+                FailureSummary::new(FailureCategory::UserComponent, FailureId::new(10)?),
+            )
+            .with_terminal_rollback(),
+        ),
+    )
+    .err()
+    .ok_or("job execution transition with terminal rollback must be rejected")?;
+    assert_eq!(
+        err,
+        RepositoryError::Lifecycle(LifecycleError::IllegalTransition {
+            from: BatchStatus::Started,
+            to: BatchStatus::Failed,
+        })
+    );
+    let step_failed = block_on(
+        reject_unit.transition_step_execution(
+            started_step.id(),
+            started_step.version(),
+            LifecycleTransition::failed(
+                time(103),
+                FailureSummary::new(FailureCategory::UserComponent, FailureId::new(11)?),
+            )
+            .with_terminal_rollback(),
+        ),
+    )?;
+    assert_eq!(step_failed.metadata().counts().rolled_back(), 1);
+    block_on(reject_unit.commit())?;
+
+    let mut inspect = block_on(repository.begin())?;
+    let read_job =
+        block_on(inspect.get_job_execution(started_job.id()))?.ok_or("job execution missing")?;
+    let read_step =
+        block_on(inspect.get_step_execution(started_step.id()))?.ok_or("step execution missing")?;
+    assert_eq!(read_job, started_job);
+    assert_eq!(read_step, step_failed);
+    block_on(inspect.rollback())?;
+    Ok(())
+}

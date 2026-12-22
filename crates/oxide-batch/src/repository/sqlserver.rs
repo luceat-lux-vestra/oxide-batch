@@ -1147,7 +1147,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1279,7 +1279,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
             Ok(JobExecution::new(
                 id,
                 job_instance_id,
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1386,7 +1386,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
                 id,
                 job_execution_id,
                 step_name.clone(),
-                starting_metadata(created_at)?,
+                super::millisecond_starting_metadata(created_at)?,
             ))
         })
     }
@@ -1403,6 +1403,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::JobExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_job_execution(&execution)?;
             let affected = {
                 let connection = self.connection()?;
                 update_job_execution(
@@ -1456,6 +1457,7 @@ impl RepositoryUnitOfWork for SqlServerUnitOfWork<'_> {
                 .await?
                 .ok_or(RepositoryError::StepExecutionNotFound { id })?;
             execution.transition(expected_version, transition)?;
+            let execution = super::millisecond_step_execution(&execution)?;
             let affected = {
                 let connection = self.connection()?;
                 update_step_execution(
@@ -2327,16 +2329,6 @@ fn decode_identifying_parameters(value: &Value) -> Result<JobParameters, Reposit
         )?;
     }
     Ok(parameters)
-}
-
-fn starting_metadata(created_at: SystemTime) -> Result<ExecutionMetadata, RepositoryError> {
-    Ok(ExecutionMetadata::new(
-        BatchStatus::Starting,
-        ExitStatus::unknown(),
-        ExecutionTimestamps::new(created_at, None, None)?,
-        ExecutionCounts::default(),
-        None,
-    )?)
 }
 
 fn db_identifier(value: u64, kind: IdentifierKind) -> Result<i64, RepositoryError> {
