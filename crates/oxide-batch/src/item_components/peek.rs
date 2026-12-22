@@ -5,7 +5,7 @@
 //! consumes the buffered outcome. Physical lookahead and committed logical
 //! position are distinct; see the supported restart boundary on [`PeekReader`].
 
-use crate::chunk::ReadLookahead;
+use crate::chunk::{ReadLookahead, ReadLookaheadMode};
 use crate::{FailureCategory, ItemReader, ReadContext, ReadOutcome, ReaderError};
 
 enum Peeked<I> {
@@ -173,6 +173,9 @@ where
         }
         if let Some(buffered) = self.buffered.take() {
             if let Some(lookahead) = self.lookahead.as_ref() {
+                if let Some(ReadLookaheadMode::Direct(downstream)) = context.lookahead() {
+                    lookahead.forward_invalidation(downstream);
+                }
                 lookahead.consume();
             }
             return Ok(match buffered {

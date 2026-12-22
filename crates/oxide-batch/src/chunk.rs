@@ -3,8 +3,8 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
     BoxFuture, Checkpoint, ChunkCounts, ComponentStateEnvelope, EffectId, ExecutionContext,
@@ -68,6 +68,7 @@ struct LookaheadProgress {
     observed: AtomicU64,
     consumed: AtomicU64,
     invalidated: AtomicU64,
+    forwarded: Mutex<Option<(u64, ReadLookahead)>>,
 }
 
 // One shared progress allocation per decorator, with monotonically identified
@@ -119,10 +120,29 @@ impl ReadLookahead {
         self.progress.consumed.load(Ordering::Acquire) >= self.generation
     }
 
+    pub(crate) fn forward_invalidation(&self, downstream: &Self) {
+        *self
+            .progress
+            .forwarded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((self.generation, downstream.clone()));
+    }
+
     pub(crate) fn invalidate(&self) {
         self.progress
             .invalidated
             .store(self.generation, Ordering::Release);
+        let forwarded = self
+            .progress
+            .forwarded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((generation, downstream)) = forwarded
+            && generation == self.generation
+        {
+            downstream.invalidate();
+        }
     }
 
     pub(crate) fn is_invalidated(&self) -> bool {

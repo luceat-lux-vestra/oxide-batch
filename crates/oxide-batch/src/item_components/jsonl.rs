@@ -566,9 +566,7 @@ impl crate::ItemStream for JsonLinesReaderStream {
         {
             ticket.invalidate();
         }
-        if let Some(ticket) = position.last_lookahead.take()
-            && !ticket.is_consumed()
-        {
+        if let Some(ticket) = position.last_lookahead.take() {
             ticket.invalidate();
         }
         *position = JsonLinesReaderPosition {
