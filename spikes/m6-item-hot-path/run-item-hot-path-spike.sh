@@ -7,9 +7,10 @@
 # the extra monomorphization costs.
 set -euo pipefail
 
-package="oxide-batch-m6-spikes"
+manifest="spikes/m6-item-hot-path/Cargo.toml"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${root}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${root}/target}"
 
 output="${OXIDEBATCH_SPIKE_OUT:-${root}/target/rfc-0005-spike.json}"
 mkdir -p "$(dirname "${output}")"
@@ -24,10 +25,10 @@ cargo --version
 
 echo
 echo "== equivalence, allocation, dispatch shape, and panic evidence =="
-cargo test -p "${package}" --test equivalence
-cargo test -p "${package}" --test allocation -- --nocapture
-cargo test -p "${package}" --test dispatch_shape
-cargo test -p "${package}" --test panic -- --test-threads=1
+cargo test --locked --manifest-path "${manifest}" --test equivalence
+cargo test --locked --manifest-path "${manifest}" --test allocation -- --nocapture
+cargo test --locked --manifest-path "${manifest}" --test dispatch_shape
+cargo test --locked --manifest-path "${manifest}" --test panic -- --test-threads=1
 
 echo
 echo "== compile time and binary size =="
@@ -44,10 +45,10 @@ measure_build() {
   local dir="${scratch}/${bin}"
   rm -rf "${dir}"
   mkdir -p "${dir}"
-  CARGO_TARGET_DIR="${dir}" cargo build --release --quiet -p "${package}" --lib
+  CARGO_TARGET_DIR="${dir}" cargo build --locked --release --quiet --manifest-path "${manifest}" --lib
   local started
   started="$(now_ms)"
-  CARGO_TARGET_DIR="${dir}" cargo build --release --quiet -p "${package}" --bin "${bin}"
+  CARGO_TARGET_DIR="${dir}" cargo build --locked --release --quiet --manifest-path "${manifest}" --bin "${bin}"
   echo "$(( $(now_ms) - started )) $(wc -c < "${dir}/release/${bin}" | tr -d ' ')"
 }
 
@@ -65,8 +66,8 @@ echo "marginal bytes per pipeline: typed=$(( (typed_bytes - typed_one_bytes) / 1
 
 echo
 echo "== throughput and allocation record =="
-cargo build --release --quiet -p "${package}" --bin measure
-measure_json="$(./target/release/measure)"
+cargo build --locked --release --quiet --manifest-path "${manifest}" --bin measure
+measure_json="$("${CARGO_TARGET_DIR}/release/measure")"
 echo "${measure_json}"
 
 {

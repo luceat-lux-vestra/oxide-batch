@@ -46,7 +46,7 @@ Source and fixtures:
 Reproduce:
 
 ```console
-cargo test -p oxide-batch-m0-spikes --test context
+cargo test --manifest-path spikes/m0-architecture/Cargo.toml --test context
 ```
 
 ## Acceptance and rejection criteria
