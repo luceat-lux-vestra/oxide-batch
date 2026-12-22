@@ -25,10 +25,10 @@ cargo --version
 
 echo
 echo "== equivalence, allocation, dispatch shape, and panic evidence =="
-cargo test --manifest-path "${manifest}" --test equivalence
-cargo test --manifest-path "${manifest}" --test allocation -- --nocapture
-cargo test --manifest-path "${manifest}" --test dispatch_shape
-cargo test --manifest-path "${manifest}" --test panic -- --test-threads=1
+cargo test --locked --manifest-path "${manifest}" --test equivalence
+cargo test --locked --manifest-path "${manifest}" --test allocation -- --nocapture
+cargo test --locked --manifest-path "${manifest}" --test dispatch_shape
+cargo test --locked --manifest-path "${manifest}" --test panic -- --test-threads=1
 
 echo
 echo "== compile time and binary size =="
@@ -45,10 +45,10 @@ measure_build() {
   local dir="${scratch}/${bin}"
   rm -rf "${dir}"
   mkdir -p "${dir}"
-  CARGO_TARGET_DIR="${dir}" cargo build --release --quiet --manifest-path "${manifest}" --lib
+  CARGO_TARGET_DIR="${dir}" cargo build --locked --release --quiet --manifest-path "${manifest}" --lib
   local started
   started="$(now_ms)"
-  CARGO_TARGET_DIR="${dir}" cargo build --release --quiet --manifest-path "${manifest}" --bin "${bin}"
+  CARGO_TARGET_DIR="${dir}" cargo build --locked --release --quiet --manifest-path "${manifest}" --bin "${bin}"
   echo "$(( $(now_ms) - started )) $(wc -c < "${dir}/release/${bin}" | tr -d ' ')"
 }
 
@@ -66,8 +66,8 @@ echo "marginal bytes per pipeline: typed=$(( (typed_bytes - typed_one_bytes) / 1
 
 echo
 echo "== throughput and allocation record =="
-cargo build --release --quiet --manifest-path "${manifest}" --bin measure
-measure_json="$(${CARGO_TARGET_DIR}/release/measure)"
+cargo build --locked --release --quiet --manifest-path "${manifest}" --bin measure
+measure_json="$("${CARGO_TARGET_DIR}/release/measure")"
 echo "${measure_json}"
 
 {
