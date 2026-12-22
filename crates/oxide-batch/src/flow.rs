@@ -2023,6 +2023,24 @@ impl FlowRuntimeError {
         self
     }
 
+    fn with_split_unknown_diagnostic(mut self, diagnostic: Option<Box<FlowFailure>>) -> Self {
+        if self.unknown_diagnostic().is_none()
+            && let Some(selected) = diagnostic
+            && let Err(selected) = self.try_attach_unknown_diagnostic(selected)
+        {
+            // A joined UNKNOWN branch carries a diagnostic that cannot be
+            // stored inside this error (for example, `NestedLaunchUncertainty`
+            // or `ParallelUncertainty`). Wrap it in `SplitSiblingUnknown` so
+            // the original error, retirement evidence, and confirmed UNKNOWN
+            // disposition are all preserved.
+            return Self::SplitSiblingUnknown {
+                diagnostic: Some(selected),
+                sibling: Box::new(self),
+            };
+        }
+        self
+    }
+
     fn step_persistence(
         self,
         step_execution_id: StepExecutionId,
@@ -2062,10 +2080,32 @@ impl FlowRuntimeError {
                 primary: Box::new(primary),
                 secondary: Box::new(secondary),
             }
-        } else if error_priority > prior_priority {
+        } else if error_priority > prior_priority
+            || (error_priority == 0
+                && !prior.carries_retirement_failure()
+                && error.carries_retirement_failure())
+        {
             error
         } else {
             prior
+        }
+    }
+
+    fn carries_retirement_failure(&self) -> bool {
+        match self {
+            Self::SplitSiblingRetirementFailure { .. } => true,
+            Self::ParallelUncertainty { primary, secondary } => {
+                primary.carries_retirement_failure() || secondary.carries_retirement_failure()
+            }
+            Self::SplitSiblingUnknown { sibling, .. }
+            | Self::SplitSiblingUnresolved { sibling } => sibling.carries_retirement_failure(),
+            Self::UnknownJobFinalization {
+                prior: Some(prior), ..
+            }
+            | Self::UnknownPartitionFinalization {
+                prior: Some(prior), ..
+            } => prior.carries_retirement_failure(),
+            _ => false,
         }
     }
 
@@ -2228,6 +2268,62 @@ mod uncertainty_priority_tests {
                 .with_partition_unknown_diagnostic(Some(Box::new(diagnostic("later")))),
             enriched
         );
+    }
+
+    #[test]
+    fn joined_split_diagnostic_survives_confirmed_nested_launch_uncertainty() {
+        let job_id = JobExecutionId::new(1).expect("nonzero fixture ID");
+        let step_id = StepExecutionId::new(2).expect("nonzero fixture ID");
+        let nested = FlowRuntimeError::NestedLaunchUncertainty {
+            cause: Box::new(crate::LaunchError::UnknownJobFinalization {
+                job_execution_id: job_id,
+                step_execution_id: step_id,
+                cause: Box::new(crate::LaunchError::Repository(RepositoryError::Unavailable)),
+            }),
+        };
+        assert!(nested.carries_confirmed_unknown());
+        assert!(nested.unknown_diagnostic().is_none());
+        assert_eq!(nested.clone().with_split_unknown_diagnostic(None), nested);
+
+        let diagnostic = FlowFailure::CustomLeafState {
+            node: NodeId::new("joined-branch").expect("fixture node"),
+        };
+        let enriched = nested
+            .clone()
+            .with_split_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
+        assert!(enriched.carries_confirmed_unknown());
+        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic));
+        assert!(matches!(
+            enriched,
+            FlowRuntimeError::SplitSiblingUnknown { ref sibling, .. } if sibling.as_ref() == &nested
+        ));
+
+        let later = FlowFailure::CustomLeafState {
+            node: NodeId::new("later-branch").expect("fixture node"),
+        };
+        assert_eq!(
+            enriched
+                .clone()
+                .with_split_unknown_diagnostic(Some(Box::new(later))),
+            enriched
+        );
+    }
+
+    #[test]
+    fn priority_zero_parallel_merge_preserves_retirement_failure_in_either_order() {
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
+            node: NodeId::new("leaf").expect("fixture node"),
+            error: crate::FaultStateError::Unavailable,
+            sibling: Box::new(ordinary.clone()),
+        };
+        for (first, second) in [
+            (ordinary.clone(), retirement.clone()),
+            (retirement.clone(), ordinary),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert_eq!(merged, retirement);
+        }
     }
 
     #[test]
@@ -4223,18 +4319,20 @@ impl<'a> FlowLauncher<'a> {
                 },
                 None => sibling,
             };
+            let joined_unknown_diagnostic = joined
+                .iter()
+                .filter(|branch| branch.confirmed_unknown)
+                .find_map(|branch| branch.flow_failure.clone())
+                .map(Box::new);
             if error.carries_confirmed_unknown() {
-                return Err(ScopeError::unconfirmed(wrap_retirement(error)));
+                return Err(ScopeError::unconfirmed(wrap_retirement(
+                    error.with_split_unknown_diagnostic(joined_unknown_diagnostic),
+                )));
             }
             if joined.iter().any(|branch| branch.confirmed_unknown) {
-                let diagnostic = joined
-                    .iter()
-                    .filter(|branch| branch.confirmed_unknown)
-                    .find_map(|branch| branch.flow_failure.clone())
-                    .map(Box::new);
                 return Err(ScopeError::unconfirmed(wrap_retirement(
                     FlowRuntimeError::SplitSiblingUnknown {
-                        diagnostic,
+                        diagnostic: joined_unknown_diagnostic,
                         sibling: Box::new(error),
                     },
                 )));
