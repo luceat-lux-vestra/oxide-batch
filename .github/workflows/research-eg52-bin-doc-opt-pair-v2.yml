@@ -1,0 +1,24 @@
+name: EG52 isolated bin-doc dependency opt pair v2 (research only)
+
+on:
+  push:
+    branches:
+      - exp/eg52-bin-doc-opt-pair-v2
+
+permissions:
+  contents: read
+
+jobs:
+  bin-doc-pair:
+    if: github.repository == 'luceat-lux-vestra/oxide-batch' && github.ref == 'refs/heads/exp/eg52-bin-doc-opt-pair-v2' && github.run_attempt == 1 && github.event_name == 'push'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact research revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare frozen bin and doc lanes once
+        shell: bash
+        run: python3 .github/research/eg52-bin-doc-opt-pair-v2.py
