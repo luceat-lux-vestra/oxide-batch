@@ -142,21 +142,54 @@ impl ReadLookahead {
             downstream.invalidate();
             return;
         }
+        Self::prune_retired_forwardings(&mut forwarded);
+        Self::remember_forwarding(&mut forwarded, self.generation, downstream.clone());
+    }
+
+    fn remember_forwarding(forwarded: &mut Vec<(u64, Self)>, source: u64, downstream: Self) {
         if let Some((generation, existing)) = forwarded
             .iter_mut()
-            .find(|(_, existing)| existing.same_decorator(downstream))
+            .find(|(_, existing)| existing.same_decorator(&downstream))
         {
             // A newer destination ticket invalidates that decorator's older
             // generations too. If several source reads contribute to the
             // same destination ticket, retain the earliest forwarding bound.
             if existing.generation < downstream.generation {
-                *generation = self.generation;
-                *existing = downstream.clone();
+                *generation = source;
+                *existing = downstream;
             } else if existing.generation == downstream.generation {
-                *generation = (*generation).min(self.generation);
+                *generation = (*generation).min(source);
             }
         } else {
-            forwarded.push((self.generation, downstream.clone()));
+            forwarded.push((source, downstream));
+        }
+    }
+
+    // The persistent source can outlive short-lived downstream decorators.
+    // Retire exclusively held destinations as with the reader's root list;
+    // retain the originating source generation for any promoted links.
+    fn prune_retired_forwardings(forwarded: &mut Vec<(u64, Self)>) {
+        let mut index = 0;
+        while index < forwarded.len() {
+            if !forwarded[index].1.is_unshared() {
+                index += 1;
+                continue;
+            }
+            let (source, retired) = forwarded.swap_remove(index);
+            match retired.retire_unshared() {
+                Ok(links) => {
+                    for downstream in links {
+                        Self::remember_forwarding(forwarded, source, downstream);
+                    }
+                    // Continue at this slot, including newly promoted links.
+                }
+                Err(shared) => {
+                    forwarded.push((source, shared));
+                    let last = forwarded.len() - 1;
+                    forwarded.swap(index, last);
+                    index += 1;
+                }
+            }
         }
     }
 
@@ -234,6 +267,141 @@ impl ReadLookahead {
 #[cfg(test)]
 mod lookahead_invalidation_tests {
     use super::*;
+
+    // Borrowing is ordinary public ItemReader composition. The observer
+    // only captures the private progress ticket so this unit test can check
+    // retained metadata instead of depending on process-wide allocations.
+    struct BorrowedReader<'a, R>(&'a mut R);
+
+    impl<R: ItemReader<serde_json::Value>> ItemReader<serde_json::Value> for BorrowedReader<'_, R> {
+        async fn read(
+            &mut self,
+            context: ReadContext<'_>,
+        ) -> Result<ReadOutcome<serde_json::Value>, ReaderError> {
+            self.0.read(context).await
+        }
+    }
+
+    struct ObservedReader<R> {
+        inner: R,
+        latest: Arc<Mutex<Option<ReadLookahead>>>,
+    }
+
+    impl<R: ItemReader<serde_json::Value>> ItemReader<serde_json::Value> for ObservedReader<R> {
+        async fn read(
+            &mut self,
+            context: ReadContext<'_>,
+        ) -> Result<ReadOutcome<serde_json::Value>, ReaderError> {
+            if let Some(mode) = context.lookahead() {
+                *self.latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(mode.ticket().clone());
+            }
+            self.inner.read(context).await
+        }
+    }
+
+    #[tokio::test]
+    async fn short_lived_outer_adapters_retire_forwarding_destinations()
+    -> Result<(), Box<dyn Error>> {
+        use crate::item_components::{JsonLinesFormat, PeekOutcome, PeekReader, jsonl_reader};
+        use crate::{ComponentStreamIdentity, ItemStream, StopSource, StreamOpenContext};
+        use serde_json::{Value, json};
+
+        let (_, stop) = StopSource::new();
+        let context = ReadContext::new(&stop);
+        let (delegate, stream, _) = jsonl_reader::<Value, _>(
+            std::io::Cursor::new(b"1\n2\n3\n4\n"),
+            JsonLinesFormat::new(),
+            ComponentStreamIdentity::new("test.lookahead.forwarding.retirement")?,
+        );
+        let latest = Arc::new(Mutex::new(None));
+        let mut inner = PeekReader::new(ObservedReader {
+            inner: delegate,
+            latest: Arc::clone(&latest),
+        });
+        for value in 1..=4 {
+            assert_eq!(inner.peek(context).await?, PeekOutcome::Item(&json!(value)));
+            {
+                let mut outer = PeekReader::new(BorrowedReader(&mut inner));
+                assert_eq!(outer.peek(context).await?, PeekOutcome::Item(&json!(value)));
+                assert_eq!(outer.read(context).await?, ReadOutcome::Item(json!(value)));
+            }
+        }
+        {
+            let guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
+            let inner_ticket = guard.as_ref().ok_or("missing inner progress")?;
+            assert_eq!(
+                inner_ticket
+                    .progress
+                    .forwarded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+                1
+            );
+        }
+        stream.open(StreamOpenContext::new(None, &stop)).await?;
+        assert_eq!(inner.read(context).await?, ReadOutcome::Item(json!(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn retired_forwarding_promotion_keeps_original_source_generation() -> Result<(), ReaderError> {
+        let mut source = ReadLookahead::new();
+        let old = source.clone();
+        let middle = ReadLookahead::new();
+        let outer = ReadLookahead::new();
+        source.forward_invalidation(&middle);
+        middle.forward_invalidation(&outer);
+        drop(middle);
+        source.consume();
+        source.prepare()?;
+        let later = ReadLookahead::new();
+        source.forward_invalidation(&later);
+
+        // Retiring middle may promote outer, but an invalidation of the
+        // original source generation still reaches it, not the later link.
+        old.invalidate();
+        assert!(outer.is_invalidated());
+        assert!(!later.is_invalidated());
+        source.invalidate();
+        assert!(later.is_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn retired_forwarding_promotion_preserves_newest_destination_ticket() -> Result<(), ReaderError>
+    {
+        let mut source = ReadLookahead::new();
+        let mut outer = ReadLookahead::new();
+        let middle = ReadLookahead::new();
+        source.forward_invalidation(&middle);
+        middle.forward_invalidation(&outer);
+        source.consume();
+        source.prepare()?;
+        outer.consume();
+        outer.prepare()?;
+        source.forward_invalidation(&outer);
+        drop(middle);
+        source.consume();
+        source.prepare()?;
+        let later = ReadLookahead::new();
+        source.forward_invalidation(&later);
+
+        assert_eq!(
+            source
+                .progress
+                .forwarded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            2
+        );
+        source.invalidate();
+        assert!(outer.is_invalidated());
+        assert!(later.is_invalidated());
+        Ok(())
+    }
 
     #[test]
     fn newer_ticket_invalidates_older_forwarding_chain() -> Result<(), ReaderError> {
