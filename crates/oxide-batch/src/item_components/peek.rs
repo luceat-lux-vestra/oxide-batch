@@ -39,8 +39,13 @@ pub enum PeekOutcome<'a, I> {
 ///   Consume buffered lookahead before their checkpoint update, or a fresh
 ///   reader may skip an unconsumed item. Checkpointed JSONL does not support
 ///   handing its outstanding item off to another lookahead or using a
-///   single speculative call to advance through several records. An
-///   unopened JSONL stream leaves ordinary same-attempt delegation unchanged.
+///   single speculative call to advance through several records. Adapters
+///   must forward the supplied [`ReadContext`] rather than construct a fresh
+///   context: replacing it loses the lookahead ticket, so an ordinary JSONL
+///   read may advance the checkpoint before the outer peek is consumed.
+///   Forwarding the context does not extend the direct-pair restart guarantee
+///   to composite readers. An unopened JSONL stream leaves ordinary
+///   same-attempt delegation unchanged.
 ///   Opening or reopening a paired JSONL stream invalidates a pending buffered
 ///   outcome; for other streams, drain any buffered outcome or construct a
 ///   fresh decorator before opening for another attempt.
