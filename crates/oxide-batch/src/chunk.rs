@@ -192,6 +192,43 @@ impl ReadLookahead {
     pub(crate) fn same_decorator(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.progress, &other.progress)
     }
+
+    pub(crate) fn newer_generation_than(&self, other: &Self) -> bool {
+        debug_assert!(self.same_decorator(other));
+        self.generation > other.generation
+    }
+
+    pub(crate) fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.progress) == 1
+    }
+
+    // If only this ticket owns the progress, the decorator and all other
+    // checkpoint/forwarding owners are gone. Transfer the covered forwarding
+    // links rather than losing an outer decorator's pending invalidation.
+    pub(crate) fn retire_unshared(self) -> Result<impl Iterator<Item = Self>, Self> {
+        let Self {
+            progress,
+            generation,
+        } = self;
+        match Arc::try_unwrap(progress) {
+            Ok(progress) => {
+                let covered = generation.max(progress.invalidated.into_inner());
+                let forwarded = progress
+                    .forwarded
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Ok(forwarded
+                    .into_iter()
+                    .filter_map(move |(source, downstream)| {
+                        (source <= covered).then_some(downstream)
+                    }))
+            }
+            Err(progress) => Err(Self {
+                progress,
+                generation,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +274,29 @@ mod lookahead_invalidation_tests {
         assert!(second.is_invalidated());
         old.invalidate();
         assert!(source.is_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_transfers_only_links_covered_by_retired_ticket() -> Result<(), ReaderError> {
+        let mut source = ReadLookahead::new();
+        let old = source.clone();
+        let first = ReadLookahead::new();
+        let second = ReadLookahead::new();
+        source.forward_invalidation(&first);
+        source.consume();
+        source.prepare()?;
+        source.forward_invalidation(&second);
+        drop(source);
+        assert!(old.is_unshared());
+        let Ok(links) = old.retire_unshared() else {
+            return Err(ReaderError::with_category(FailureCategory::Invariant));
+        };
+        let mut links = links;
+        assert!(links.next().is_some_and(|link| link.same_decorator(&first)));
+        assert!(links.next().is_none());
+        assert!(!first.is_invalidated());
+        assert!(!second.is_invalidated());
         Ok(())
     }
 
