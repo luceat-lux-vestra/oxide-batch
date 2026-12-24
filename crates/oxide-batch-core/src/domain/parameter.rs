@@ -146,6 +146,17 @@ impl TryFrom<&str> for ParameterValue {
     }
 }
 
+/// Parses a literal UTF-8 string parameter using the same validation as
+/// [`ParameterValue::string`]. Numeric and boolean text remain strings;
+/// this is not the inverse of the intentionally redacted `Display` output.
+impl std::str::FromStr for ParameterValue {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::string(value)
+    }
+}
+
 impl From<u64> for ParameterValue {
     fn from(value: u64) -> Self {
         Self(ParameterValueInner::U64(value))
