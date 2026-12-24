@@ -348,7 +348,7 @@ struct JsonLinesReaderPosition {
     checkpoint: u64,
     tentative: Option<(u64, crate::chunk::ReadLookahead)>,
     // Most recent ticket per represented decorator (including pre-open, nested
-    // pre-open, and EOF peeks). Retire exclusively held progress on later reads,
+    // pre-open, and EOF peeks). Retire abandoned decorator progress on later reads,
     // preserving any covered forwarded tickets for stream open.
     lookahead_tickets: Vec<crate::chunk::ReadLookahead>,
 }
@@ -398,12 +398,12 @@ impl JsonLinesReaderPosition {
     fn prune_retired_lookaheads(&mut self) {
         let mut index = 0;
         while index < self.lookahead_tickets.len() {
-            if !self.lookahead_tickets[index].is_unshared() {
+            if !self.lookahead_tickets[index].may_retire() {
                 index += 1;
                 continue;
             }
             let retired = self.lookahead_tickets.swap_remove(index);
-            match retired.retire_unshared() {
+            match retired.retire() {
                 Ok(forwarded) => {
                     for downstream in forwarded {
                         self.remember_lookahead(downstream);
@@ -413,7 +413,7 @@ impl JsonLinesReaderPosition {
                     // here: this is reclamation, not a stream reopen.
                 }
                 Err(shared) => {
-                    // Retain the root if it could not be exclusively retired.
+                    // Retain the root if safe reclamation is not established.
                     self.lookahead_tickets.push(shared);
                     let last = self.lookahead_tickets.len() - 1;
                     self.lookahead_tickets.swap(index, last);
@@ -593,6 +593,17 @@ where
 pub struct JsonLinesReaderStream {
     position: Arc<Mutex<JsonLinesReaderPosition>>,
     namespace: ComponentStreamIdentity,
+}
+
+#[cfg(test)]
+impl JsonLinesReaderStream {
+    pub(crate) fn tracked_lookahead_count(&self) -> usize {
+        self.position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookahead_tickets
+            .len()
+    }
 }
 
 impl crate::ItemStream for JsonLinesReaderStream {
@@ -1094,6 +1105,62 @@ mod tests {
                 .checkpoint(),
             2
         );
+    }
+
+    #[test]
+    fn dropped_shared_destination_promotes_live_target_in_either_prune_order() {
+        use crate::chunk::ReadLookaheadOwner;
+
+        for roots_first in [true, false] {
+            let mut position = JsonLinesReaderPosition::default();
+            let mut source = ReadLookaheadOwner::new();
+            let middle = ReadLookaheadOwner::new();
+            let outer = ReadLookaheadOwner::new();
+            source.ticket().forward_invalidation(middle.ticket());
+            middle.ticket().forward_invalidation(outer.ticket());
+            position.track_lookahead(middle.ticket());
+            let old = source.ticket().clone();
+            source.ticket().consume();
+            source.ticket_mut().prepare().unwrap();
+            let other_root = ReadLookaheadOwner::new();
+            let later_destination = ReadLookaheadOwner::new();
+            drop(middle);
+
+            // The dropped middle progress is held by both lists. Removing
+            // it from either cannot take the forwarding path from the other.
+            if roots_first {
+                position.track_lookahead(other_root.ticket());
+                source
+                    .ticket()
+                    .forward_invalidation(later_destination.ticket());
+            } else {
+                source
+                    .ticket()
+                    .forward_invalidation(later_destination.ticket());
+                position.track_lookahead(other_root.ticket());
+            }
+            assert_eq!(position.lookahead_tickets.len(), 2);
+            assert!(
+                position
+                    .lookahead_tickets
+                    .iter()
+                    .any(|ticket| { ticket.same_decorator(outer.ticket()) })
+            );
+            assert!(!outer.ticket().is_invalidated());
+
+            if roots_first {
+                // The old source still reaches the promoted live outer,
+                // and cannot touch its newer destination.
+                old.invalidate();
+                assert!(!later_destination.ticket().is_invalidated());
+            } else {
+                // Conversely the reader's promoted root remains sufficient.
+                for root in &position.lookahead_tickets {
+                    root.invalidate();
+                }
+            }
+            assert!(outer.ticket().is_invalidated());
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! consumes the buffered outcome. Physical lookahead and committed logical
 //! position are distinct; see the supported restart boundary on [`PeekReader`].
 
-use crate::chunk::ReadLookahead;
+use crate::chunk::{ReadLookahead, ReadLookaheadOwner};
 use crate::{FailureCategory, ItemReader, ReadContext, ReadOutcome, ReaderError};
 
 enum Peeked<I> {
@@ -60,7 +60,7 @@ pub enum PeekOutcome<'a, I> {
 pub struct PeekReader<I, R> {
     inner: R,
     buffered: Option<Peeked<I>>,
-    lookahead: Option<ReadLookahead>,
+    lookahead: Option<ReadLookaheadOwner>,
 }
 
 impl<I, R> PeekReader<I, R>
@@ -98,6 +98,7 @@ where
         if self
             .lookahead
             .as_ref()
+            .map(ReadLookaheadOwner::ticket)
             .is_some_and(ReadLookahead::is_invalidated)
         {
             self.buffered = None;
@@ -106,13 +107,17 @@ where
             if self
                 .lookahead
                 .as_ref()
+                .map(ReadLookaheadOwner::ticket)
                 .is_some_and(ReadLookahead::is_pending)
             {
                 // An adapter did not return the checkpointed item it read.
                 // Retain the safe position and require a fresh reader.
                 return Err(ReaderError::with_category(FailureCategory::Invariant));
             }
-            let lookahead = self.lookahead.get_or_insert_with(ReadLookahead::new);
+            let lookahead = self
+                .lookahead
+                .get_or_insert_with(ReadLookaheadOwner::new)
+                .ticket_mut();
             lookahead.prepare()?;
             let next_context = if context.is_lookahead() {
                 context.with_nested_lookahead(lookahead)
@@ -124,6 +129,7 @@ where
                 && self
                     .lookahead
                     .as_ref()
+                    .map(ReadLookaheadOwner::ticket)
                     .is_some_and(ReadLookahead::is_pending)
             {
                 return Err(ReaderError::with_category(FailureCategory::Invariant));
@@ -151,6 +157,7 @@ where
         if self
             .lookahead
             .as_ref()
+            .map(ReadLookaheadOwner::ticket)
             .is_some_and(ReadLookahead::is_invalidated)
         {
             self.buffered = None;
@@ -158,6 +165,7 @@ where
         if self
             .lookahead
             .as_ref()
+            .map(ReadLookaheadOwner::ticket)
             .is_some_and(ReadLookahead::is_pending)
         {
             if self.buffered.is_none() {
@@ -173,7 +181,7 @@ where
             }
         }
         if let Some(buffered) = self.buffered.take() {
-            if let Some(lookahead) = self.lookahead.as_ref() {
+            if let Some(lookahead) = self.lookahead.as_ref().map(ReadLookaheadOwner::ticket) {
                 if let Some(mode) = context.lookahead() {
                     lookahead.forward_invalidation(mode.ticket());
                 }
