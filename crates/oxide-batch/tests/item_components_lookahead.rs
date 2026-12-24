@@ -640,3 +640,76 @@ async fn opening_paired_jsonl_stream_invalidates_nested_pre_open_adapter_eof()
     assert_eq!(outer.read(context).await?, ReadOutcome::EndOfInput);
     Ok(())
 }
+
+#[tokio::test]
+async fn opening_paired_jsonl_invalidates_forwarded_item_after_inner_peeks_again()
+-> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let namespace = ComponentStreamIdentity::new("test.lookahead.preopen.forwarded")?;
+
+    // Check both a subsequent item and EOF cached by the inner decorator.
+    for bytes in [b"1\n22\n".as_slice(), b"1\n22\n333\n".as_slice()] {
+        let (delegate, stream, _) = jsonl_reader::<Value, _>(
+            Cursor::new(bytes),
+            JsonLinesFormat::new(),
+            namespace.clone(),
+        );
+        let mut reader = PeekReader::new(PeekBeforeReturning(PeekReader::new(delegate)));
+        assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+        assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(22)));
+        stream.open(StreamOpenContext::new(None, &stop)).await?;
+        assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+        assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 2);
+        assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+        assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 5);
+        if bytes.len() > 5 {
+            assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(333)));
+            assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 9);
+        }
+        assert_eq!(reader.read(context).await?, ReadOutcome::EndOfInput);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restoring_jsonl_offset_rereads_forwarded_buffer_even_when_item_matches()
+-> Result<(), Box<dyn Error>> {
+    let (_, stop) = StopSource::new();
+    let context = ReadContext::new(&stop);
+    let update = StreamUpdateContext::new(&stop);
+    let namespace = ComponentStreamIdentity::new("test.lookahead.preopen.forwarded.restore")?;
+    let bytes = b"1\n22\n333\n";
+    let (mut donor, donor_stream, _) = jsonl_reader::<Value, _>(
+        Cursor::new(bytes),
+        JsonLinesFormat::new(),
+        namespace.clone(),
+    );
+    donor_stream
+        .open(StreamOpenContext::new(None, &stop))
+        .await?;
+    assert_eq!(donor.read(context).await?, ReadOutcome::Item(json!(1)));
+    let committed = donor_stream.update(update).await?;
+    assert_eq!(checkpoint_byte(&committed)?, 2);
+
+    let (delegate, stream, _) =
+        jsonl_reader::<Value, _>(Cursor::new(bytes), JsonLinesFormat::new(), namespace);
+    let mut reader = PeekReader::new(PeekBeforeReturning(PeekReader::new(BoxedReader::new(
+        delegate,
+    ))));
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(1)));
+    assert_eq!(reader.peek(context).await?, PeekOutcome::Item(&json!(22)));
+    stream
+        .open(StreamOpenContext::new(Some(&committed), &stop))
+        .await?;
+
+    // Merely returning 22 is insufficient: it must be physically reread
+    // from the restored position and its logical consumption advance to 5.
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(22)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 5);
+    assert_eq!(reader.read(context).await?, ReadOutcome::Item(json!(333)));
+    assert_eq!(checkpoint_byte(&stream.update(update).await?)?, 9);
+    assert_eq!(reader.read(context).await?, ReadOutcome::EndOfInput);
+    Ok(())
+}

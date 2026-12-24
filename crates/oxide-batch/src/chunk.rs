@@ -76,7 +76,8 @@ struct LookaheadProgress {
     observed: AtomicU64,
     consumed: AtomicU64,
     invalidated: AtomicU64,
-    forwarded: Mutex<Option<(u64, ReadLookahead)>>,
+    // One live forwarding bound per downstream decorator, not one per peek.
+    forwarded: Mutex<Vec<(u64, ReadLookahead)>>,
 }
 
 // One shared progress allocation per decorator, with monotonically identified
@@ -129,26 +130,57 @@ impl ReadLookahead {
     }
 
     pub(crate) fn forward_invalidation(&self, downstream: &Self) {
-        *self
+        let mut forwarded = self
             .progress
             .forwarded
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((self.generation, downstream.clone()));
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_invalidated() {
+            // If the paired stream was opened in the meantime, the newly
+            // forwarded buffer belongs to the invalidated read as well.
+            drop(forwarded);
+            downstream.invalidate();
+            return;
+        }
+        if let Some((generation, existing)) = forwarded
+            .iter_mut()
+            .find(|(_, existing)| existing.same_decorator(downstream))
+        {
+            // A newer destination ticket invalidates that decorator's older
+            // generations too. If several source reads contribute to the
+            // same destination ticket, retain the earliest forwarding bound.
+            if existing.generation < downstream.generation {
+                *generation = self.generation;
+                *existing = downstream.clone();
+            } else if existing.generation == downstream.generation {
+                *generation = (*generation).min(self.generation);
+            }
+        } else {
+            forwarded.push((self.generation, downstream.clone()));
+        }
     }
 
     pub(crate) fn invalidate(&self) {
-        self.progress
+        // The stream retains only the latest source ticket per decorator.
+        // Its reset covers older generations too, including any forwarding
+        // link whose source generation preceded a subsequent inner peek.
+        // Older tickets must neither lower this high-water mark nor take a
+        // forwarding link belonging to a newer generation.
+        let invalidated_through = self
+            .progress
             .invalidated
-            .store(self.generation, Ordering::Release);
-        let forwarded = self
+            .fetch_max(self.generation, Ordering::AcqRel)
+            .max(self.generation);
+        let forwarded: Vec<_> = self
             .progress
             .forwarded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some((generation, downstream)) = forwarded
-            && generation == self.generation
-        {
+            .extract_if(.., |(generation, _)| *generation <= invalidated_through)
+            .map(|(_, downstream)| downstream)
+            .collect();
+        // Don't hold the progress mutex while walking a forwarding chain.
+        for downstream in forwarded {
             downstream.invalidate();
         }
     }
@@ -159,6 +191,90 @@ impl ReadLookahead {
 
     pub(crate) fn same_decorator(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.progress, &other.progress)
+    }
+}
+
+#[cfg(test)]
+mod lookahead_invalidation_tests {
+    use super::*;
+
+    #[test]
+    fn newer_ticket_invalidates_older_forwarding_chain() -> Result<(), ReaderError> {
+        let mut source = ReadLookahead::new();
+        let mut middle = ReadLookahead::new();
+        let outer = ReadLookahead::new();
+        source.forward_invalidation(&middle);
+        middle.forward_invalidation(&outer);
+        source.consume();
+        middle.consume();
+        source.prepare()?;
+        middle.prepare()?;
+        source.forward_invalidation(&middle);
+
+        source.invalidate();
+        assert!(middle.is_invalidated());
+        assert!(outer.is_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn older_ticket_cannot_erase_a_newer_link_or_lower_the_invalidated_bound()
+    -> Result<(), ReaderError> {
+        let mut source = ReadLookahead::new();
+        let old = source.clone();
+        let first = ReadLookahead::new();
+        source.forward_invalidation(&first);
+        source.consume();
+        source.prepare()?;
+        let second = ReadLookahead::new();
+        source.forward_invalidation(&second);
+
+        old.invalidate();
+        assert!(first.is_invalidated());
+        assert!(!second.is_invalidated());
+        assert!(!source.is_invalidated());
+        source.invalidate();
+        assert!(second.is_invalidated());
+        old.invalidate();
+        assert!(source.is_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_forwarding_reuses_one_slot_per_destination_decorator() -> Result<(), ReaderError> {
+        let mut source = ReadLookahead::new();
+        let mut destination = ReadLookahead::new();
+        let other = ReadLookahead::new();
+        source.forward_invalidation(&other);
+        for _ in 0..128 {
+            source.forward_invalidation(&destination);
+            source.consume();
+            destination.consume();
+            source.prepare()?;
+            destination.prepare()?;
+        }
+        source.forward_invalidation(&destination);
+        assert_eq!(
+            source
+                .progress
+                .forwarded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            2
+        );
+        source.invalidate();
+        assert!(destination.is_invalidated());
+        assert!(other.is_invalidated());
+        assert!(
+            source
+                .progress
+                .forwarded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        Ok(())
     }
 }
 
