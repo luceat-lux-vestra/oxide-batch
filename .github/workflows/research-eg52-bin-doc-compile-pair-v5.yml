@@ -1,0 +1,26 @@
+name: EG52 isolated bin compile-only pair and doc qualification v5 (research only)
+# lifecycle-owner: engineering-governance#52
+# lifecycle-retire: Remove research workflow branch after evidence is recorded and cleanup authorized.
+
+on:
+  push:
+    branches:
+      - exp/eg52-bin-doc-compile-pair-v5
+
+permissions:
+  contents: read
+
+jobs:
+  bin-doc-compile-pair:
+    if: github.repository == 'luceat-lux-vestra/oxide-batch' && github.ref == 'refs/heads/exp/eg52-bin-doc-compile-pair-v5' && github.run_attempt == 1 && github.event_name == 'push'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact research revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Measure isolated bin cold compiles and qualify all targets
+        shell: bash
+        run: python3 .github/research/eg52-bin-doc-compile-pair-v5.py
