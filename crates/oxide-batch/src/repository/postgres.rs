@@ -7233,10 +7233,16 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .await
             {
                 Ok(counts) => {
-                    sqlx::query("RELEASE SAVEPOINT oxide_batch_apply_purge")
+                    if sqlx::query("RELEASE SAVEPOINT oxide_batch_apply_purge")
                         .execute(&mut **self.transaction()?)
                         .await
-                        .map_err(|_| RepositoryError::Unavailable)?;
+                        .is_err()
+                    {
+                        // Fail closed if releasing the savepoint fails so a
+                        // subsequent commit cannot persist uncommitted deletes.
+                        self.connection.take();
+                        return Err(RepositoryError::Unavailable);
+                    }
                     Ok(counts)
                 }
                 Err(error) => {
