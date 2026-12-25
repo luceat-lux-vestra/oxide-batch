@@ -1321,9 +1321,12 @@ impl InMemoryUnitOfWork<'_> {
     fn scope_source_referenced_by_other_execution(
         &self,
         execution_id: JobExecutionId,
+        excluded_owners: &BTreeSet<JobExecutionId>,
     ) -> Result<bool, RepositoryError> {
         for provenance in self.staged.scope_resolution_provenance.values() {
-            if provenance.owner_job_execution_id() == execution_id {
+            if provenance.owner_job_execution_id() == execution_id
+                || excluded_owners.contains(&provenance.owner_job_execution_id())
+            {
                 continue;
             }
             let references = match provenance.source() {
@@ -1429,9 +1432,6 @@ impl InMemoryUnitOfWork<'_> {
                     .unwrap_or(Duration::ZERO);
                 if request.statuses().contains(status)
                     && age >= request.minimum_age()
-                    && !self
-                        .scope_source_referenced_by_other_execution(execution.id())
-                        .unwrap_or(true)
                     && !self.has_fork_lineage_protection(execution.id(), *instance_id)
                     && !self.has_nested_child_reference(execution.id())
                 {
@@ -1439,8 +1439,10 @@ impl InMemoryUnitOfWork<'_> {
                 }
             }
             // Fixed-point closure: drop any ancestor whose restart successor
-            // is excluded, and drop any Completed/Abandoned execution (and
-            // therefore its ancestors) if a Failed/Stopped sibling stays kept.
+            // is excluded, drop any source referenced by a surviving scope
+            // provenance owner outside `selected`, and drop any
+            // Completed/Abandoned execution (and therefore its ancestors) if a
+            // Failed/Stopped sibling stays kept.
             loop {
                 let kept_restartable = executions.iter().any(|execution| {
                     !selected.contains(&execution.id())
@@ -1456,6 +1458,12 @@ impl InMemoryUnitOfWork<'_> {
                         return false;
                     };
                     if self.has_restart_successor(*id, &snapshot) {
+                        return false;
+                    }
+                    if self
+                        .scope_source_referenced_by_other_execution(*id, &snapshot)
+                        .unwrap_or(true)
+                    {
                         return false;
                     }
                     if kept_restartable
@@ -1475,7 +1483,6 @@ impl InMemoryUnitOfWork<'_> {
             if selected.is_empty() {
                 continue;
             }
-            let remaining = limit - candidates.len();
             let atomic_group = selected.iter().any(|id| {
                 self.staged.job_executions.get(id).is_some_and(|e| {
                     matches!(
@@ -1491,6 +1498,30 @@ impl InMemoryUnitOfWork<'_> {
                     )
                 })
             });
+            if !atomic_group {
+                // Preserve the non-atomic (e.g. Stopped -> Stopped) contract
+                // where an execution referenced by another execution's scope
+                // provenance stays excluded while the owner remains
+                // independently purgeable.
+                let empty_owners = BTreeSet::new();
+                selected.retain(|id| {
+                    !self
+                        .scope_source_referenced_by_other_execution(*id, &empty_owners)
+                        .unwrap_or(true)
+                });
+                loop {
+                    let before = selected.len();
+                    let snapshot = selected.clone();
+                    selected.retain(|id| !self.has_restart_successor(*id, &snapshot));
+                    if selected.len() == before {
+                        break;
+                    }
+                }
+                if selected.is_empty() {
+                    continue;
+                }
+            }
+            let remaining = limit - candidates.len();
             let chosen = if selected.len() <= remaining {
                 selected
             } else if atomic_group {
@@ -4368,7 +4399,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 if !siblings_resolved
                     || resurrects_restartable
                     || self
-                        .scope_source_referenced_by_other_execution(execution.id())
+                        .scope_source_referenced_by_other_execution(execution.id(), &batch_ids)
                         .unwrap_or(true)
                     || self.has_restart_successor(execution.id(), &batch_ids)
                     || self.has_fork_lineage_protection(execution.id(), candidate.job_instance_id())

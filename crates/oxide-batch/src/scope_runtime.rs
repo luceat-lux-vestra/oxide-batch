@@ -1174,6 +1174,214 @@ mod tests {
     }
 
     #[test]
+    fn atomic_restart_chain_with_internal_scope_provenance_purges_atomically() {
+        block_on(async {
+            let tenant = ParameterName::new("tenant").expect("tenant");
+            let scoped = component(
+                "resolver-v1",
+                vec![LateBoundInput::new(
+                    tenant.clone(),
+                    LateBoundSource::JobParameter(tenant.clone()),
+                    ParameterValueKind::String,
+                    ParameterCoercion::Exact,
+                    MissingParameterPolicy::Fail,
+                )],
+            );
+            let plan = plan(scoped.clone());
+            let mut parameters_a = JobParameters::new();
+            parameters_a
+                .insert(
+                    tenant.clone(),
+                    parameter(
+                        ParameterValue::string("chain-a").expect("tenant value"),
+                        ParameterRole::Identifying,
+                    ),
+                )
+                .expect("tenant parameter");
+            let mut parameters_b = JobParameters::new();
+            parameters_b
+                .insert(
+                    tenant,
+                    parameter(
+                        ParameterValue::string("standalone-b").expect("tenant value"),
+                        ParameterRole::Identifying,
+                    ),
+                )
+                .expect("tenant parameter");
+
+            let clock = AdjustableClock::new(SystemTime::UNIX_EPOCH + Duration::from_hours(2));
+            let repository = InMemoryJobRepository::new(
+                Arc::new(clock.clone()),
+                Arc::new(SequentialIdGenerator::new(NonZeroU64::MIN)),
+            );
+
+            // Instance A: Stopped E1 with scope provenance, restarted to Completed E2.
+            let (instance_a, e1_id) = create_execution(&repository, &plan, &parameters_a).await;
+            resolve_scoped_component_inputs(
+                &repository,
+                &plan,
+                &scoped,
+                instance_a,
+                e1_id,
+                ExecutionAttempt::new(NonZeroU64::MIN),
+                None,
+            )
+            .await
+            .expect("first resolution");
+            stop_execution(&repository, e1_id).await;
+
+            let (_, e2_id) = create_execution(&repository, &plan, &parameters_a).await;
+            let mut unit = repository.begin().await.expect("begin complete e2");
+            let e2 = unit
+                .get_job_execution(e2_id)
+                .await
+                .expect("read e2")
+                .expect("e2");
+            let at = e2.metadata().timestamps().created_at();
+            let e2_started = unit
+                .transition_job_execution(
+                    e2.id(),
+                    e2.version(),
+                    LifecycleTransition::new(BatchStatus::Started, at),
+                )
+                .await
+                .expect("start e2");
+            let e2_done = unit
+                .transition_job_execution(
+                    e2_started.id(),
+                    e2_started.version(),
+                    LifecycleTransition::new(BatchStatus::Completed, at),
+                )
+                .await
+                .expect("complete e2");
+            let e1 = unit
+                .get_job_execution(e1_id)
+                .await
+                .expect("read e1")
+                .expect("e1");
+            unit.commit().await.expect("commit complete e2");
+
+            // Instance B: standalone Completed E3 on the same job.
+            let (_instance_b, e3_id) = create_execution(&repository, &plan, &parameters_b).await;
+            let mut unit = repository.begin().await.expect("begin complete e3");
+            let e3 = unit
+                .get_job_execution(e3_id)
+                .await
+                .expect("read e3")
+                .expect("e3");
+            let e3_started = unit
+                .transition_job_execution(
+                    e3.id(),
+                    e3.version(),
+                    LifecycleTransition::new(BatchStatus::Started, at),
+                )
+                .await
+                .expect("start e3");
+            unit.transition_job_execution(
+                e3_started.id(),
+                e3_started.version(),
+                LifecycleTransition::new(BatchStatus::Completed, at),
+            )
+            .await
+            .expect("complete e3");
+            unit.commit().await.expect("commit complete e3");
+
+            clock.advance(Duration::from_hours(2));
+            let retention =
+                crate::RetentionService::new(repository.clone(), Arc::new(clock.clone()));
+            let actor = crate::ActorRef::new("operator:754-prov").expect("actor");
+            let reason = crate::ReasonCode::new("PROVENANCE_CHAIN").expect("reason");
+
+            // With batch = 1, oversized atomic [E1, E2] is skipped and E3 is purged.
+            let req_one = PurgePlanRequest::new(
+                JobName::new("scope_job").expect("job"),
+                TerminalStatusSet::all(),
+                Duration::from_hours(1),
+                PurgeBatchBound::new(1).expect("batch"),
+            )
+            .expect("request 1");
+            let plan_one = retention.plan_purge(&req_one).await.expect("plan 1");
+            assert_eq!(plan_one.candidates().len(), 1);
+            assert_eq!(plan_one.candidates()[0].job_execution_id(), e3_id);
+            let report_one = retention
+                .apply_purge(
+                    crate::OperationId::new("prov-apply-e3").expect("op"),
+                    actor.clone(),
+                    reason.clone(),
+                    &plan_one,
+                )
+                .await
+                .expect("apply 1");
+            assert_eq!(report_one.counts().job_executions(), 1);
+            assert_eq!(report_one.counts().job_instances(), 1);
+
+            // Stale partial plans targeting only E1 or only E2 must fail closed.
+            for (op, candidate) in [
+                (
+                    "prov-partial-e1",
+                    crate::PurgeCandidate::new(instance_a, e1.id(), e1.version()),
+                ),
+                (
+                    "prov-partial-e2",
+                    crate::PurgeCandidate::new(instance_a, e2_done.id(), e2_done.version()),
+                ),
+            ] {
+                let partial = crate::PurgePlan::new(
+                    req_one.clone(),
+                    crate::PurgeSurvey::new(vec![candidate], crate::PurgeCounts::default()),
+                );
+                let result = retention
+                    .apply_purge(
+                        crate::OperationId::new(op).expect("op"),
+                        actor.clone(),
+                        reason.clone(),
+                        &partial,
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(crate::RetentionError::RetentionPlanStale)
+                ));
+            }
+
+            // With batch = 2, the atomic [E1, E2] chain with internal provenance
+            // is selected and purged completely instead of being stranded.
+            let req_two = PurgePlanRequest::new(
+                JobName::new("scope_job").expect("job"),
+                TerminalStatusSet::all(),
+                Duration::from_hours(1),
+                PurgeBatchBound::new(2).expect("batch"),
+            )
+            .expect("request 2");
+            let plan_two = retention.plan_purge(&req_two).await.expect("plan 2");
+            assert_eq!(plan_two.candidates().len(), 2);
+            assert!(
+                plan_two
+                    .candidates()
+                    .iter()
+                    .any(|c| c.job_execution_id() == e1_id)
+            );
+            assert!(
+                plan_two
+                    .candidates()
+                    .iter()
+                    .any(|c| c.job_execution_id() == e2_id)
+            );
+            let report_two = retention
+                .apply_purge(
+                    crate::OperationId::new("prov-apply-chain").expect("op"),
+                    actor,
+                    reason,
+                    &plan_two,
+                )
+                .await
+                .expect("apply 2");
+            assert_eq!(report_two.counts().job_executions(), 2);
+            assert_eq!(report_two.counts().job_instances(), 1);
+        });
+    }
+
+    #[test]
     fn compatible_restart_with_existing_provenance_fails_closed() {
         block_on(async {
             let tenant = ParameterName::new("tenant").expect("tenant");
