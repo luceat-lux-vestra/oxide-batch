@@ -338,6 +338,106 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 }
 
+#[derive(Default)]
+struct JsonLinesReaderPosition {
+    // Before the paired stream is opened, retain ordinary same-attempt
+    // reads: no runtime has registered a durable checkpoint boundary.
+    checkpointing: bool,
+    // Only a successful stream open requests a fresh physical seek.
+    seek_on_read: bool,
+    checkpoint: u64,
+    tentative: Option<(u64, crate::chunk::ReadLookahead)>,
+    // Most recent ticket per represented decorator (including pre-open, nested
+    // pre-open, and EOF peeks). Retire abandoned decorator progress on later reads,
+    // preserving any covered forwarded tickets for stream open.
+    lookahead_tickets: Vec<crate::chunk::ReadLookahead>,
+}
+
+impl JsonLinesReaderPosition {
+    fn checkpoint(&self) -> u64 {
+        self.tentative
+            .as_ref()
+            .filter(|(_, ticket)| ticket.is_consumed())
+            .map_or(self.checkpoint, |(after, _)| *after)
+    }
+
+    fn begin_read(&mut self) -> Result<u64, ReaderError> {
+        if self
+            .tentative
+            .as_ref()
+            .is_some_and(|(_, ticket)| !ticket.is_consumed())
+        {
+            // A checkpointed JSONL reader can have at most one outstanding
+            // item. In particular, a speculative aggregate cannot silently
+            // advance past further records using one item ticket.
+            return Err(ReaderError::with_category(
+                FailureCategory::UnsupportedCapability,
+            ));
+        }
+        self.checkpoint = self.checkpoint();
+        self.tentative = None;
+        Ok(self.checkpoint)
+    }
+
+    fn remember_lookahead(&mut self, ticket: crate::chunk::ReadLookahead) {
+        if let Some(slot) = self
+            .lookahead_tickets
+            .iter_mut()
+            .find(|existing| existing.same_decorator(&ticket))
+        {
+            // A promoted forwarding link may be older than a ticket the
+            // reader already tracked directly. Never lower its generation.
+            if ticket.newer_generation_than(slot) {
+                *slot = ticket;
+            }
+        } else {
+            self.lookahead_tickets.push(ticket);
+        }
+    }
+
+    fn prune_retired_lookaheads(&mut self) {
+        let mut index = 0;
+        while index < self.lookahead_tickets.len() {
+            if !self.lookahead_tickets[index].may_retire() {
+                index += 1;
+                continue;
+            }
+            let retired = self.lookahead_tickets.swap_remove(index);
+            match retired.retire() {
+                Ok(forwarded) => {
+                    for downstream in forwarded {
+                        self.remember_lookahead(downstream);
+                    }
+                    // Inspect the swapped-in entry, including newly promoted
+                    // destinations, before advancing. Nothing is invalidated
+                    // here: this is reclamation, not a stream reopen.
+                }
+                Err(shared) => {
+                    // Retain the root if safe reclamation is not established.
+                    self.lookahead_tickets.push(shared);
+                    let last = self.lookahead_tickets.len() - 1;
+                    self.lookahead_tickets.swap(index, last);
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    fn track_lookahead(&mut self, ticket: &crate::chunk::ReadLookahead) {
+        self.prune_retired_lookaheads();
+        self.remember_lookahead(ticket.clone());
+    }
+
+    fn record_item(&mut self, after: u64, lookahead: Option<&crate::chunk::ReadLookahead>) {
+        if let Some(ticket) = lookahead {
+            ticket.observe();
+            self.tentative = Some((after, ticket.clone()));
+        } else {
+            self.checkpoint = after;
+        }
+    }
+}
+
 /// A restartable [`crate::ItemReader`] over any `Read + Seek` JSON Lines
 /// source.
 ///
@@ -353,7 +453,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 ///   this position, and forces the *next* call to re-seek to it (even when
 ///   it is byte 0) before reading anything -- a retry never continues from
 ///   an unconfirmed mid-line source position, so it can neither duplicate a
-///   committed line nor resume inside one.
+///   committed line nor resume inside one. When explicitly looked ahead by
+///   [`crate::item_components::PeekReader`], the physical cursor can move
+///   without updating the saved position. A fresh reader still sees an
+///   outstanding item first; the durable state remains only a byte offset.
 /// - **Ordering**: preserves file order.
 /// - **Thread safety**: `Send`; used exclusively (`&mut self`).
 /// - **Reentrancy**: not reentrant.
@@ -376,15 +479,17 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 ///   content, and is declared [`crate::StateSensitivity::NonSensitive`].
 /// - **Malformed input**: a line whose content does not parse as one JSON
 ///   value (including an empty line, and a line whose raw byte length
-///   exceeds the configured bound) is a [`ReaderError`] in
-///   [`crate::FailureCategory::UserComponent`] with
+///   exceeds the configured bound) on an ordinary read is a [`ReaderError`]
+///   in [`crate::FailureCategory::UserComponent`] with
 ///   [`ReaderError::has_checkpoint_advanced`] `true`: the line's bytes
 ///   (through the next line terminator, or end of input) are always consumed
 ///   before the parse is attempted, so the next record's boundary is
 ///   independently knowable regardless of whether this line parses --
 ///   configure skip or fail for this failure class, not retry (a retry
 ///   re-invokes the reader against the *next* line, not the same one). A
-///   file's final line is a record whether or not it carries a trailing
+///   failed speculative read instead retains the last logical position
+///   and cannot supply checkpoint advancement for a read skip. A file's
+///   final line is a record whether or not it carries a trailing
 ///   terminator; a file that ends exactly after a terminator produces no
 ///   phantom trailing empty record.
 /// - **Support tier**: first-party.
@@ -393,7 +498,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 pub struct JsonLinesReader<Src> {
     source: BufReader<Src>,
     max_record_bytes: usize,
-    position: Arc<Mutex<u64>>,
+    position: Arc<Mutex<JsonLinesReaderPosition>>,
     /// `true` until the source's physical position is *confirmed* to match
     /// the authoritative `position`: armed initially, and re-armed by any
     /// operation that leaves that match unproven (a failed seek, or a read
@@ -405,11 +510,10 @@ pub struct JsonLinesReader<Src> {
 }
 
 impl<Src: Read + Seek> JsonLinesReader<Src> {
-    fn seek_if_needed(&mut self) -> Result<(), ReaderError> {
+    fn seek_if_needed(&mut self, target: u64) -> Result<(), ReaderError> {
         if !self.needs_seek {
             return Ok(());
         }
-        let target = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
         self.source
             .seek(SeekFrom::Start(target))
             .map_err(|_| ReaderError::with_category(FailureCategory::TransientInfrastructure))?;
@@ -423,10 +527,31 @@ where
     I: From<Value> + 'static,
     Src: Read + Seek + Send,
 {
-    async fn read(&mut self, _context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
+    async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<I>, ReaderError> {
         std::future::ready(()).await;
-        self.seek_if_needed()?;
-        let before = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let (before, lookahead, seek_on_read) = {
+            let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+            let lookahead = match (position.checkpointing, context.lookahead()) {
+                (true, Some(crate::chunk::ReadLookaheadMode::Direct(ticket))) => Some(ticket),
+                (true, Some(crate::chunk::ReadLookaheadMode::Nested(_))) => {
+                    return Err(ReaderError::with_category(
+                        FailureCategory::UnsupportedCapability,
+                    ));
+                }
+                _ => None,
+            };
+            let before = position.begin_read()?;
+            if let Some(mode) = context.lookahead() {
+                position.track_lookahead(mode.ticket());
+            }
+            (
+                before,
+                lookahead,
+                std::mem::take(&mut position.seek_on_read),
+            )
+        };
+        self.needs_seek |= seek_on_read;
+        self.seek_if_needed(before)?;
         let Ok(outcome) = read_bounded_line(&mut self.source, self.max_record_bytes) else {
             // The line may be partially consumed into the buffered reader
             // at an arbitrary mid-record position with no matching
@@ -439,26 +564,46 @@ where
                 FailureCategory::TransientInfrastructure,
             ));
         };
-        match outcome {
-            BoundedLine::Eof => Ok(ReadOutcome::EndOfInput),
-            BoundedLine::TooLong { consumed } => {
-                *self.position.lock().unwrap_or_else(PoisonError::into_inner) = before + consumed;
-                Err(ReaderError::new().with_checkpoint_advanced(true))
-            }
+        let (item, consumed) = match outcome {
+            BoundedLine::Eof => return Ok(ReadOutcome::EndOfInput),
+            BoundedLine::TooLong { consumed } => (None, consumed),
             BoundedLine::Line { bytes, consumed } => {
-                *self.position.lock().unwrap_or_else(PoisonError::into_inner) = before + consumed;
-                let value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| ReaderError::new().with_checkpoint_advanced(true))?;
-                Ok(ReadOutcome::Item(value.into()))
+                (serde_json::from_slice::<Value>(&bytes).ok(), consumed)
             }
+        };
+        if item.is_none() && lookahead.is_some() {
+            // A failed peek did not consume an item or produce checkpoint
+            // advancement proof. Re-seek to the previous logical byte on
+            // retry; an ordinary read can still consume a known bad line.
+            self.needs_seek = true;
+            return Err(ReaderError::new());
         }
+        self.position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_item(before + consumed, lookahead);
+        item.map_or_else(
+            || Err(ReaderError::new().with_checkpoint_advanced(true)),
+            |value| Ok(ReadOutcome::Item(value.into())),
+        )
     }
 }
 
 /// The [`crate::ItemStream`] half of a [`JsonLinesReader`].
 pub struct JsonLinesReaderStream {
-    position: Arc<Mutex<u64>>,
+    position: Arc<Mutex<JsonLinesReaderPosition>>,
     namespace: ComponentStreamIdentity,
+}
+
+#[cfg(test)]
+impl JsonLinesReaderStream {
+    pub(crate) fn tracked_lookahead_count(&self) -> usize {
+        self.position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookahead_tickets
+            .len()
+    }
 }
 
 impl crate::ItemStream for JsonLinesReaderStream {
@@ -468,16 +613,31 @@ impl crate::ItemStream for JsonLinesReaderStream {
     ) -> Result<StreamOpenOutcome, StreamOpenError> {
         std::future::ready(()).await;
         let codec = reader_position_codec();
-        if let Some(envelope) = context.inherited_state() {
+        let (restored, outcome) = if let Some(envelope) = context.inherited_state() {
             let restored = envelope
                 .decode::<u64>(&codec)
                 .map_err(|_| StreamOpenError::new())?;
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) = restored;
-            Ok(StreamOpenOutcome::Restored)
+            (restored, StreamOpenOutcome::Restored)
         } else {
-            *self.position.lock().unwrap_or_else(PoisonError::into_inner) = 0;
-            Ok(StreamOpenOutcome::Initial)
+            (0, StreamOpenOutcome::Initial)
+        };
+        let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, ticket)) = position.tentative.take()
+            && !ticket.is_consumed()
+        {
+            ticket.invalidate();
         }
+        for ticket in position.lookahead_tickets.drain(..) {
+            ticket.invalidate();
+        }
+        *position = JsonLinesReaderPosition {
+            checkpointing: true,
+            seek_on_read: true,
+            checkpoint: restored,
+            tentative: None,
+            lookahead_tickets: Vec::new(),
+        };
+        Ok(outcome)
     }
 
     async fn update(
@@ -486,7 +646,11 @@ impl crate::ItemStream for JsonLinesReaderStream {
     ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
         std::future::ready(()).await;
         let codec = reader_position_codec();
-        let current = *self.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkpoint();
         ComponentStateEnvelope::encode(
             self.namespace.clone(),
             &current,
@@ -520,7 +684,7 @@ where
     I: From<Value> + 'static,
     Src: Read + Seek + Send,
 {
-    let position = Arc::new(Mutex::new(0));
+    let position = Arc::new(Mutex::new(JsonLinesReaderPosition::default()));
     let reader = JsonLinesReader {
         source: BufReader::new(source),
         max_record_bytes: format.max_record_bytes,
@@ -781,6 +945,252 @@ mod tests {
             .get("committed_bytes")
             .and_then(Value::as_u64)
             .expect("writer checkpoint committed_bytes")
+    }
+
+    // A user-defined reader can borrow an existing delegate, so short-lived
+    // PeekReader wrappers are valid even though PeekReader itself owns R.
+    struct BorrowedReader<'a, R>(&'a mut R);
+
+    impl<R: crate::ItemReader<Value>> crate::ItemReader<Value> for BorrowedReader<'_, R> {
+        async fn read(
+            &mut self,
+            context: ReadContext<'_>,
+        ) -> Result<ReadOutcome<Value>, ReaderError> {
+            self.0.read(context).await
+        }
+    }
+
+    #[tokio::test]
+    async fn short_lived_adapters_keep_only_current_jsonl_lookahead_ticket() {
+        use crate::ItemReader;
+        use crate::item_components::{PeekOutcome, PeekReader};
+        let (_, stop) = StopSource::new();
+        let context = ReadContext::new(&stop);
+        let (mut delegate, stream, _) = jsonl_reader::<Value, _>(
+            std::io::Cursor::new(b"1\n2\n3\n4\n5\n6\n7\n8\n"),
+            JsonLinesFormat::new(),
+            identity(),
+        );
+        stream
+            .open(StreamOpenContext::new(None, &stop))
+            .await
+            .unwrap();
+        for index in 1..=8 {
+            {
+                let mut peek = PeekReader::new(BorrowedReader(&mut delegate));
+                assert_eq!(
+                    peek.peek(context).await.unwrap(),
+                    PeekOutcome::Item(&json!(index))
+                );
+                assert_eq!(
+                    peek.read(context).await.unwrap(),
+                    ReadOutcome::Item(json!(index))
+                );
+            }
+            let position = stream
+                .position
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(position.checkpoint(), index * 2);
+        }
+        let position = stream
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(position.lookahead_tickets.len(), 1);
+    }
+
+    struct ShortLivedPeekThenEof<R>(R);
+
+    impl<R: crate::ItemReader<Value>> crate::ItemReader<Value> for ShortLivedPeekThenEof<R> {
+        async fn read(
+            &mut self,
+            context: ReadContext<'_>,
+        ) -> Result<ReadOutcome<Value>, ReaderError> {
+            use crate::item_components::{PeekOutcome, PeekReader};
+            let outcome = {
+                let mut inner = PeekReader::new(BorrowedReader(&mut self.0));
+                inner.peek(context).await?;
+                inner.read(context).await?
+            };
+            if let ReadOutcome::Item(_) = outcome {
+                // This one-record fixture also checks EOF. The first inner
+                // wrapper was dropped after handing the item to the outer peek.
+                let mut inner = PeekReader::new(BorrowedReader(&mut self.0));
+                assert_eq!(inner.peek(context).await?, PeekOutcome::EndOfInput);
+            }
+            Ok(outcome)
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_forwarding_adapter_before_open_still_invalidates_outer_buffer() {
+        use crate::ItemReader;
+        use crate::item_components::{PeekOutcome, PeekReader};
+        let (_, stop) = StopSource::new();
+        let context = ReadContext::new(&stop);
+        let (delegate, stream, _) = jsonl_reader::<Value, _>(
+            std::io::Cursor::new(b"1\n"),
+            JsonLinesFormat::new(),
+            identity(),
+        );
+        let mut reader = PeekReader::new(ShortLivedPeekThenEof(delegate));
+        assert_eq!(
+            reader.peek(context).await.unwrap(),
+            PeekOutcome::Item(&json!(1))
+        );
+        stream
+            .open(StreamOpenContext::new(None, &stop))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read(context).await.unwrap(),
+            ReadOutcome::Item(json!(1))
+        );
+        assert_eq!(
+            stream
+                .position
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkpoint(),
+            2
+        );
+        assert_eq!(reader.read(context).await.unwrap(), ReadOutcome::EndOfInput);
+    }
+
+    #[tokio::test]
+    async fn dropping_outstanding_checkpointed_adapter_does_not_acknowledge_item() {
+        use crate::ItemReader;
+        use crate::item_components::{PeekOutcome, PeekReader};
+        let (_, stop) = StopSource::new();
+        let context = ReadContext::new(&stop);
+        let (mut delegate, stream, _) = jsonl_reader::<Value, _>(
+            std::io::Cursor::new(b"1\n2\n"),
+            JsonLinesFormat::new(),
+            identity(),
+        );
+        stream
+            .open(StreamOpenContext::new(None, &stop))
+            .await
+            .unwrap();
+        {
+            let mut inner = PeekReader::new(BorrowedReader(&mut delegate));
+            assert_eq!(
+                inner.peek(context).await.unwrap(),
+                PeekOutcome::Item(&json!(1))
+            );
+        }
+        let result: Result<ReadOutcome<Value>, ReaderError> = delegate.read(context).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.category(), FailureCategory::UnsupportedCapability);
+        assert_eq!(
+            stream
+                .position
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkpoint(),
+            0
+        );
+        stream
+            .open(StreamOpenContext::new(None, &stop))
+            .await
+            .unwrap();
+        let next: ReadOutcome<Value> = delegate.read(context).await.unwrap();
+        assert_eq!(next, ReadOutcome::Item(json!(1)));
+        assert_eq!(
+            stream
+                .position
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkpoint(),
+            2
+        );
+    }
+
+    #[test]
+    fn dropped_shared_destination_promotes_live_target_in_either_prune_order() {
+        use crate::chunk::ReadLookaheadOwner;
+
+        for roots_first in [true, false] {
+            let mut position = JsonLinesReaderPosition::default();
+            let mut source = ReadLookaheadOwner::new();
+            let middle = ReadLookaheadOwner::new();
+            let outer = ReadLookaheadOwner::new();
+            source.ticket().forward_invalidation(middle.ticket());
+            middle.ticket().forward_invalidation(outer.ticket());
+            position.track_lookahead(middle.ticket());
+            let old = source.ticket().clone();
+            source.ticket().consume();
+            source.ticket_mut().prepare().unwrap();
+            let other_root = ReadLookaheadOwner::new();
+            let later_destination = ReadLookaheadOwner::new();
+            drop(middle);
+
+            // The dropped middle progress is held by both lists. Removing
+            // it from either cannot take the forwarding path from the other.
+            if roots_first {
+                position.track_lookahead(other_root.ticket());
+                source
+                    .ticket()
+                    .forward_invalidation(later_destination.ticket());
+            } else {
+                source
+                    .ticket()
+                    .forward_invalidation(later_destination.ticket());
+                position.track_lookahead(other_root.ticket());
+            }
+            assert_eq!(position.lookahead_tickets.len(), 2);
+            assert!(
+                position
+                    .lookahead_tickets
+                    .iter()
+                    .any(|ticket| { ticket.same_decorator(outer.ticket()) })
+            );
+            assert!(!outer.ticket().is_invalidated());
+
+            if roots_first {
+                // The old source still reaches the promoted live outer,
+                // and cannot touch its newer destination.
+                old.invalidate();
+                assert!(!later_destination.ticket().is_invalidated());
+            } else {
+                // Conversely the reader's promoted root remains sufficient.
+                for root in &position.lookahead_tickets {
+                    root.invalidate();
+                }
+            }
+            assert!(outer.ticket().is_invalidated());
+        }
+    }
+
+    #[test]
+    fn pruning_retired_chain_preserves_newer_tracked_destination() {
+        use crate::chunk::ReadLookahead;
+        let mut position = JsonLinesReaderPosition::default();
+        let mut outer = ReadLookahead::new();
+        let old_outer = outer.clone();
+        let middle = ReadLookahead::new();
+        let inner = ReadLookahead::new();
+        inner.forward_invalidation(&middle);
+        middle.forward_invalidation(&old_outer);
+        outer.consume();
+        outer.prepare().unwrap();
+        position.track_lookahead(&outer);
+        position.track_lookahead(&inner);
+        drop(inner);
+        drop(middle);
+        drop(old_outer);
+
+        // Retire both abandoned intermediates. The old forwarded outer
+        // generation must not replace the newer ticket already in the list.
+        let other = ReadLookahead::new();
+        position.track_lookahead(&other);
+        assert_eq!(position.lookahead_tickets.len(), 2);
+        for ticket in &position.lookahead_tickets {
+            ticket.invalidate();
+        }
+        assert!(outer.is_invalidated());
+        assert!(other.is_invalidated());
     }
 
     /// Proves the writer's physical write and its committed-byte update

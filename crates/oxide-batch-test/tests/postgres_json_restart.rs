@@ -24,15 +24,16 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use oxide_batch::item_components::{
-    IterReader, JsonArrayFormat, JsonLinesFormat, json_array_file_reader, json_array_writer,
-    jsonl_file_reader, jsonl_writer,
+    IterReader, JsonArrayFormat, JsonLinesFormat, PeekReader, json_array_file_reader,
+    json_array_writer, jsonl_file_reader, jsonl_writer,
 };
 use oxide_batch::{
-    BatchStatus, Checkpoint, ChunkCommitReceipt, ChunkCounts, ChunkDeliveryMode, ChunkJob,
-    ChunkSize, ChunkStep, ChunkTransactionManager, ComponentRevision, ComponentStreamIdentity,
-    DefinitionRevision, ExecutionContext, ExecutionCounts, ItemProcessor, ItemWriter, JobName,
-    JobParameters, PostgresChunkStateError, PostgresChunkStateProvider, ProcessContext,
-    ProcessOutcome, ProcessorError, StateLimits, WriteContext, WriteOutcome, WriterError,
+    BatchStatus, BusinessStatement, BusinessValue, Checkpoint, ChunkCommitReceipt, ChunkCounts,
+    ChunkDeliveryMode, ChunkJob, ChunkSize, ChunkStep, ChunkTransactionManager, ComponentRevision,
+    ComponentStreamIdentity, DefinitionRevision, ExecutionContext, ExecutionCounts, ItemProcessor,
+    ItemReader, ItemWriter, JobName, JobParameters, PostgresChunkStateError,
+    PostgresChunkStateProvider, ProcessContext, ProcessOutcome, ProcessorError, ReadContext,
+    ReadOutcome, ReaderError, StateLimits, WriteContext, WriteOutcome, WriterError,
 };
 use oxide_batch_test::inject::{
     ComponentAction, InjectedReader, InjectedTransactions, InjectionId, InjectionLog,
@@ -262,6 +263,478 @@ async fn jsonl_reader_restarts_after_the_last_committed_line() -> Result<(), Box
 
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+/// Exercise the same-resource commit boundary with an outstanding lookahead.
+/// The second chunk has written its output in the real PostgreSQL transaction
+/// when injection rejects the candidate before issuing checkpoint SQL. The
+/// rollback removes that output, and a fresh reader resumes from the prior
+/// durable byte offset.
+#[tokio::test]
+async fn jsonl_peek_preserves_prior_checkpoint_after_enlisted_write_rollback()
+-> Result<(), Box<dyn Error>> {
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    PostgresFixture::migrate(url.clone()).await?;
+    let fixture = PostgresFixture::connect(url.clone()).await?;
+    let inspector = prepare_peek_output(&url).await?;
+    let input = temp_path("jsonl-peek-checkpoint", "jsonl");
+    let _input_guard = RemoveFileOnDrop(&input);
+    std::fs::write(&input, b"1\n22\n333\n")?;
+    let job_name = JobName::new(format!("oxide_batch_753_jsonl_peek_{}", nonce()))?;
+    let namespace = ComponentStreamIdentity::new("oxide-batch-test.jsonl-peek-checkpoint")?;
+    let revisions =
+        chunk_component_revisions_with_delivery_mode(ChunkDeliveryMode::AtomicSameResource)
+            .with_stream_revision(namespace.clone(), ComponentRevision::new("jsonl-peek-v1")?);
+    let log = InjectionLog::new();
+    let parameters = JobParameters::new();
+
+    for fail_second_chunk in [true, false] {
+        let (reader, stream, contract) =
+            jsonl_file_reader::<Value>(&input, JsonLinesFormat::new(), namespace.clone())?;
+        let postgres = fixture.transaction_manager(state_provider());
+        let transactions: Arc<dyn ChunkTransactionManager> = if fail_second_chunk {
+            Arc::new(InjectedTransactions::new(
+                postgres,
+                2,
+                PreCommitAction::Fail,
+                InjectionId::new(1),
+                log.clone(),
+            ))
+        } else {
+            Arc::new(postgres)
+        };
+        let step = ChunkStep::new(
+            oxide_batch::StepName::new("jsonl_peek")?,
+            ChunkSize::new(1)?,
+            PeekBeforeReturning(PeekReader::new(reader)),
+            Identity,
+            EnlistedPeekWriter(job_name.as_str().to_owned()),
+            transactions,
+            Arc::new(NoCompletion),
+        )
+        .with_item_stream(namespace.clone(), stream, contract);
+        let definition = ChunkJob::new(
+            job_name.clone(),
+            step,
+            DefinitionRevision::new("jsonl-peek-v1")?,
+            &revisions,
+        )?;
+        let mut job = TestJob::new(
+            definition,
+            fixture.repository().clone(),
+            fixture.clock().clone(),
+            fixture.ids().clone(),
+        );
+        let report = job.launch(&parameters).await?;
+
+        let status = report.launch().job_execution().metadata().status();
+        let (output, offsets) = peek_output(&inspector, &job_name, &namespace).await?;
+
+        if fail_second_chunk {
+            assert!(log.fired(InjectionId::new(1)));
+            assert_eq!(status, BatchStatus::Failed);
+            assert_eq!(output, vec![1]);
+            assert_eq!(offsets, vec![2]);
+        } else {
+            assert_eq!(status, BatchStatus::Completed);
+            assert_eq!(output, vec![1, 22, 333]);
+            assert_eq!(offsets, vec![2, 9]);
+        }
+    }
+    inspector.close().await;
+    Ok(())
+}
+
+async fn prepare_peek_output(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+    let inspector = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await?;
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS oxide_batch_business")
+        .execute(&inspector)
+        .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS oxide_batch_business.jsonl_peek_ordered_output (\
+         job_name text NOT NULL, item bigint NOT NULL, \
+         write_order bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY (job_name, item))",
+    )
+    .execute(&inspector)
+    .await?;
+
+    Ok(inspector)
+}
+
+async fn peek_output(
+    inspector: &sqlx::PgPool,
+    job_name: &JobName,
+    namespace: &ComponentStreamIdentity,
+) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
+    let output: Vec<i64> = sqlx::query_scalar(
+        "SELECT item FROM oxide_batch_business.jsonl_peek_ordered_output WHERE job_name = $1 ORDER BY write_order",
+    )
+    .bind(job_name.as_str())
+    .fetch_all(inspector)
+    .await?;
+    let offsets: Vec<i64> = sqlx::query_scalar(
+        "SELECT (convert_from(c.payload, 'UTF8')::jsonb ->> 'byte')::bigint \
+             FROM oxide_batch.ob_component_state c \
+             JOIN oxide_batch.ob_step_execution s ON s.id = c.step_execution_id \
+             JOIN oxide_batch.ob_job_execution j ON j.id = s.job_execution_id \
+             JOIN oxide_batch.ob_job_instance i ON i.id = j.job_instance_id \
+             WHERE i.job_name = $1 AND c.namespace = $2 ORDER BY s.id",
+    )
+    .bind(job_name.as_str())
+    .bind(namespace.as_str())
+    .fetch_all(inspector)
+    .await?;
+
+    Ok((output, offsets))
+}
+
+#[cfg(unix)]
+mod jsonl_hard_stop {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    use oxide_batch::{
+        ActorRef, BoxedReader, BoxedStream, FailureCategory, FailureId, FailureSummary, ItemStream,
+        JobExecutionId, JobOperator, OperationId, OperatorOutcomeClass, OperatorRequest,
+        OwnerToken, PostgresExplorer, ReasonCode, RecoveryDirective, RecoveryProposer,
+        StaleThreshold, StreamStateContract, SystemClock, SystemMonotonicClock,
+    };
+
+    use super::*;
+
+    const CHILD_DIR: &str = "OXIDEBATCH_JSONL_HARD_STOP_CHILD_DIR";
+    const CHILD_JOB: &str = "OXIDEBATCH_JSONL_HARD_STOP_CHILD_JOB";
+    const NAMESPACE: &str = "oxide-batch-test.jsonl-peek-hard-stop";
+    const REACHED: &str = "second-write-staged";
+    const INPUT: &str = "input.jsonl";
+    const SIGKILL: i32 = 9; // std::process::Child::kill on the hosted Unix runner.
+
+    fn disposable_ci_url() -> Result<Option<String>, Box<dyn Error>> {
+        // This test deliberately hard-stops its own worker: never select a
+        // locally configured or shared database, even when other PG tests use it.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return Ok(None);
+        }
+        let requires_db = matches!(
+            std::env::var("GITHUB_JOB").as_deref(),
+            Ok("postgres-item-components" | "m6-conformance-shard")
+        );
+        let Some(url) = runtime_url() else {
+            if requires_db {
+                return Err(
+                    "dedicated hosted PostgreSQL job did not configure OXIDEBATCH_POSTGRES_TEST_URL"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        if options.get_host() != "127.0.0.1"
+            || options.get_port() != 5432
+            || options.get_socket().is_some()
+            || !matches!(
+                options.get_database(),
+                Some("oxide_batch_item_components" | "oxide_batch_m6_conformance")
+            )
+        {
+            return Err(
+                "hard-stop validation requires a disposable hosted CI PostgreSQL DB".into(),
+            );
+        }
+        Ok(Some(url))
+    }
+
+    struct TrialDirectory(PathBuf);
+    impl Drop for TrialDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    struct ParkAfterSecondWrite {
+        writer: EnlistedPeekWriter,
+        marker: PathBuf,
+    }
+
+    impl ItemWriter<Value> for ParkAfterSecondWrite {
+        async fn write<'a>(
+            &'a self,
+            items: &'a [Value],
+            context: WriteContext<'a>,
+        ) -> Result<WriteOutcome, WriterError> {
+            let outcome = self.writer.write(items, context).await?;
+            if items == [json!(22)] {
+                // PostgreSQL acknowledged this INSERT inside an open chunk
+                // transaction. This writer has not returned to the commit path.
+                std::fs::write(&self.marker, b"enlisted insert acknowledged\n")
+                    .map_err(|_| WriterError::new())?;
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                return Err(WriterError::new());
+            }
+            Ok(outcome)
+        }
+    }
+
+    async fn launch(
+        fixture: &PostgresFixture,
+        job_name: &JobName,
+        reader: impl ItemReader<Value> + 'static,
+        stream: impl ItemStream + 'static,
+        contract: StreamStateContract,
+        writer: impl ItemWriter<Value> + 'static,
+    ) -> Result<BatchStatus, Box<dyn Error>> {
+        let namespace = ComponentStreamIdentity::new(NAMESPACE)?;
+        let revisions =
+            chunk_component_revisions_with_delivery_mode(ChunkDeliveryMode::AtomicSameResource)
+                .with_stream_revision(namespace.clone(), ComponentRevision::new("jsonl-peek-v1")?);
+        let step = ChunkStep::new(
+            oxide_batch::StepName::new("jsonl_peek")?,
+            ChunkSize::new(1)?,
+            reader,
+            Identity,
+            writer,
+            Arc::new(fixture.transaction_manager(state_provider())),
+            Arc::new(NoCompletion),
+        )
+        .with_item_stream(namespace, stream, contract);
+        let definition = ChunkJob::new(
+            job_name.clone(),
+            step,
+            DefinitionRevision::new("jsonl-peek-v1")?,
+            &revisions,
+        )?;
+        let mut job = TestJob::new(
+            definition,
+            fixture.repository().clone(),
+            fixture.clock().clone(),
+            fixture.ids().clone(),
+        );
+        let report = job.launch(&JobParameters::new()).await?;
+        Ok(report.launch().job_execution().metadata().status())
+    }
+
+    async fn resolve_killed_attempt(
+        fixture: &PostgresFixture,
+        execution: JobExecutionId,
+    ) -> Result<(), Box<dyn Error>> {
+        // The fixture intentionally timestamps metadata at its epoch; use
+        // real wall and monotonic clocks for normal database staleness checks.
+        let repository = fixture.repository();
+        let proposal = RecoveryProposer::new(
+            PostgresExplorer::new(repository.clone()),
+            Arc::new(SystemClock),
+            Arc::new(SystemMonotonicClock::new()),
+            OwnerToken::from_bytes([5; 16]),
+        )
+        .with_stale_threshold(StaleThreshold::new(Duration::from_mins(1))?)
+        .propose(execution)
+        .await?;
+        assert_eq!(proposal.evidence().status(), BatchStatus::Started);
+        assert!(!proposal.evidence().unknown_commit());
+        let request = OperatorRequest::recover(
+            OperationId::new(format!("jsonl-hard-stop-{}", execution.get()))?,
+            ActorRef::new("operator:test-jsonl-hard-stop")?,
+            ReasonCode::new("PROCESS_KILL_INSPECTED")?,
+            RecoveryDirective::MarkFailed(FailureSummary::new(
+                FailureCategory::PermanentInfrastructure,
+                FailureId::new(1)?,
+            )),
+            &proposal,
+        );
+        fixture.clock().advance(Duration::from_secs(1))?;
+        let operator = JobOperator::new(repository.clone(), Arc::new(fixture.clock().clone()));
+        let outcome = operator.execute(&request).await?;
+        assert_eq!(outcome.class(), OperatorOutcomeClass::Applied);
+        assert_eq!(outcome.record().result_status(), Some(BatchStatus::Failed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jsonl_peek_restarts_exactly_once_after_worker_sigkill() -> Result<(), Box<dyn Error>> {
+        let Some(url) = disposable_ci_url()? else {
+            eprintln!(
+                "skipped: hard-stop test requires the GitHub-hosted disposable PostgreSQL fixture"
+            );
+            return Ok(());
+        };
+        PostgresFixture::migrate(url.clone()).await?;
+        let fixture = PostgresFixture::connect(url.clone()).await?;
+        let inspector = prepare_peek_output(&url).await?;
+        let path = temp_path("jsonl-hard-stop", "dir");
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let trial = TrialDirectory(path);
+        let input = trial.0.join(INPUT);
+        std::fs::write(&input, b"1\n22\n333\n")?;
+        let job_name = JobName::new(format!("oxide_batch_753_jsonl_sigkill_{}", nonce()))?;
+        let namespace = ComponentStreamIdentity::new(NAMESPACE)?;
+        let mut worker = OwnedChild(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "jsonl_hard_stop::jsonl_hard_stop_worker",
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, &trial.0)
+                .env(CHILD_JOB, job_name.as_str())
+                .stdin(Stdio::null())
+                .spawn()?,
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(status) = worker.0.try_wait()? {
+                    return Err(std::io::Error::other(format!(
+                        "worker exited before acknowledgment: {status}"
+                    )));
+                }
+                if trial.0.join(REACHED).is_file() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
+
+        let started: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT j.id, j.status FROM oxide_batch.ob_job_execution j
+             JOIN oxide_batch.ob_job_instance i ON i.id = j.job_instance_id
+             WHERE i.job_name = $1 ORDER BY j.attempt",
+        )
+        .bind(job_name.as_str())
+        .fetch_all(&inspector)
+        .await?;
+        let [(id, status)] = started.as_slice() else {
+            return Err("expected exactly one execution owned by the trial worker".into());
+        };
+        assert_eq!(status, "STARTED");
+        assert_eq!(
+            peek_output(&inspector, &job_name, &namespace).await?,
+            (vec![1], vec![2])
+        );
+
+        worker.0.kill()?;
+        assert_eq!(worker.0.wait()?.signal(), Some(SIGKILL));
+        assert_eq!(
+            peek_output(&inspector, &job_name, &namespace).await?,
+            (vec![1], vec![2])
+        );
+        resolve_killed_attempt(&fixture, JobExecutionId::new(u64::try_from(*id)?)?).await?;
+        assert_eq!(
+            peek_output(&inspector, &job_name, &namespace).await?,
+            (vec![1], vec![2])
+        );
+
+        let (delegate, stream, contract) =
+            jsonl_file_reader::<Value>(&input, JsonLinesFormat::new(), namespace.clone())?;
+        let result = launch(
+            &fixture,
+            &job_name,
+            PeekBeforeReturning(PeekReader::new(BoxedReader::<Value>::new(delegate))),
+            BoxedStream::new(stream),
+            contract,
+            EnlistedPeekWriter(job_name.as_str().to_owned()),
+        )
+        .await?;
+        assert_eq!(result, BatchStatus::Completed);
+        assert_eq!(
+            peek_output(&inspector, &job_name, &namespace).await?,
+            (vec![1, 22, 333], vec![2, 9])
+        );
+        inspector.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jsonl_hard_stop_worker() -> Result<(), Box<dyn Error>> {
+        let Some(directory) = std::env::var_os(CHILD_DIR) else {
+            return Ok(());
+        };
+        let job_name = JobName::new(std::env::var(CHILD_JOB)?)?;
+        let url = disposable_ci_url()?.ok_or("worker requires hosted disposable fixture")?;
+        let fixture = PostgresFixture::connect(url).await?;
+        let directory = Path::new(&directory);
+        let (reader, stream, contract) = jsonl_file_reader::<Value>(
+            directory.join(INPUT),
+            JsonLinesFormat::new(),
+            ComponentStreamIdentity::new(NAMESPACE)?,
+        )?;
+        let result = launch(
+            &fixture,
+            &job_name,
+            PeekBeforeReturning(PeekReader::new(reader)),
+            stream,
+            contract,
+            ParkAfterSecondWrite {
+                writer: EnlistedPeekWriter(job_name.as_str().to_owned()),
+                marker: directory.join(REACHED),
+            },
+        )
+        .await?;
+        Err(format!("hard-stop worker returned instead of receiving SIGKILL: {result:?}").into())
+    }
+}
+
+struct PeekBeforeReturning<R>(PeekReader<Value, R>);
+
+impl<R: ItemReader<Value>> ItemReader<Value> for PeekBeforeReturning<R> {
+    async fn read(&mut self, context: ReadContext<'_>) -> Result<ReadOutcome<Value>, ReaderError> {
+        let read = self.0.read(context).await?;
+        if matches!(read, ReadOutcome::Item(_)) {
+            self.0.peek(context).await?;
+        }
+        Ok(read)
+    }
+}
+
+struct EnlistedPeekWriter(String);
+
+impl ItemWriter<Value> for EnlistedPeekWriter {
+    async fn write(
+        &self,
+        items: &[Value],
+        mut context: WriteContext<'_>,
+    ) -> Result<WriteOutcome, WriterError> {
+        let transaction = context.transaction().ok_or_else(WriterError::new)?;
+        for item in items {
+            let bindings = [
+                BusinessValue::text(&self.0),
+                BusinessValue::i64(item.as_i64().ok_or_else(WriterError::new)?),
+            ];
+            transaction.execute(BusinessStatement::new(
+                "INSERT INTO oxide_batch_business.jsonl_peek_ordered_output (job_name, item) VALUES ($1, $2)",
+                &bindings,
+            )).await.map_err(WriterError::from_business_transaction)?;
+        }
+        Ok(WriteOutcome::Written)
+    }
+}
+
+struct RemoveFileOnDrop<'a>(&'a std::path::Path);
+
+impl Drop for RemoveFileOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
 }
 
 /// Proves the JSONL writer truncates a physically-present but
