@@ -2595,7 +2595,14 @@ impl PostgresUnitOfWork<'_> {
                        ON source_step.id = provenance.source_step_execution_id \
                      WHERE provenance.owner_job_execution_id <> candidate.id \
                        AND (provenance.source_job_execution_id = candidate.id \
-                         OR source_step.job_execution_id = candidate.id))",
+                         OR source_step.job_execution_id = candidate.id)) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM oxide_batch.ob_flow_decision decision \
+                     JOIN oxide_batch.ob_step_execution cited \
+                       ON cited.id = decision.source_step_execution_id \
+                     WHERE cited.job_execution_id = candidate.id \
+                       AND decision.job_execution_id <> candidate.id)",
             )
             .bind(&remaining_ids)
             .fetch_all(&mut **self.transaction()?)
@@ -2707,6 +2714,13 @@ impl PostgresUnitOfWork<'_> {
                        AND (provenance.source_job_execution_id = execution.id \
                          OR source_step.job_execution_id = execution.id)) \
                    AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM oxide_batch.ob_flow_decision decision \
+                     JOIN oxide_batch.ob_step_execution cited \
+                       ON cited.id = decision.source_step_execution_id \
+                     WHERE cited.job_execution_id = execution.id \
+                       AND decision.job_execution_id <> execution.id) \
+                   AND NOT EXISTS ( \
                      SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
                      WHERE lineage.source_job_execution_id = execution.id \
                         OR lineage.target_job_execution_id = execution.id \
@@ -2725,7 +2739,9 @@ impl PostgresUnitOfWork<'_> {
             .await
             {
                 Ok(rows) => rows,
-                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                Err(sqlx::Error::Database(db))
+                    if matches!(db.code().as_deref(), Some("23001" | "23503")) =>
+                {
                     return Err(RepositoryError::RetentionPlanStale);
                 }
                 Err(_) => return Err(RepositoryError::Unavailable),
@@ -2822,7 +2838,9 @@ impl PostgresUnitOfWork<'_> {
             .await
         {
             Ok(done) => Ok(done.rows_affected()),
-            Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+            Err(sqlx::Error::Database(db))
+                if matches!(db.code().as_deref(), Some("23001" | "23503")) =>
+            {
                 Err(RepositoryError::RetentionPlanStale)
             }
             Err(_) => Err(RepositoryError::Unavailable),
@@ -6908,6 +6926,14 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                    JOIN job_executions src \
                      ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
                    WHERE provenance.owner_job_execution_id <> src.id \
+                   UNION \
+                   SELECT decision.job_execution_id, cited.job_execution_id \
+                   FROM oxide_batch.ob_flow_decision decision \
+                   JOIN oxide_batch.ob_step_execution cited \
+                     ON cited.id = decision.source_step_execution_id \
+                   JOIN job_executions src \
+                     ON src.id = cited.job_execution_id \
+                   WHERE decision.job_execution_id <> cited.job_execution_id \
                  ), \
                  eligible_delete_dep_edges(blocker_id, blocked_id) AS ( \
                    SELECT edge.blocker_id, edge.blocked_id \
@@ -6956,6 +6982,15 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                      ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
                    WHERE provenance.owner_job_execution_id <> src.id \
                      AND provenance.owner_job_execution_id NOT IN (SELECT id FROM base_eligible) \
+                   UNION \
+                   SELECT decision.job_execution_id \
+                   FROM oxide_batch.ob_flow_decision decision \
+                   JOIN oxide_batch.ob_step_execution cited \
+                     ON cited.id = decision.source_step_execution_id \
+                   JOIN job_executions src \
+                     ON src.id = cited.job_execution_id \
+                   WHERE decision.job_execution_id <> cited.job_execution_id \
+                     AND decision.job_execution_id NOT IN (SELECT id FROM base_eligible) \
                  ), \
                  blocked(id) AS ( \
                    SELECT id FROM initial_blocked \
@@ -6987,7 +7022,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                    SELECT ce.id \
                    FROM closed_with_atomicity ce \
                    WHERE NOT ce.atomic_group \
-                     AND EXISTS ( \
+                     AND (EXISTS ( \
                        SELECT 1 \
                        FROM oxide_batch.ob_scope_resolution_provenance provenance \
                        LEFT JOIN oxide_batch.ob_step_execution source_step \
@@ -6995,6 +7030,13 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        WHERE provenance.owner_job_execution_id <> ce.id \
                          AND (provenance.source_job_execution_id = ce.id \
                            OR source_step.job_execution_id = ce.id)) \
+                       OR EXISTS ( \
+                         SELECT 1 \
+                         FROM oxide_batch.ob_flow_decision decision \
+                         JOIN oxide_batch.ob_step_execution cited \
+                           ON cited.id = decision.source_step_execution_id \
+                         WHERE cited.job_execution_id = ce.id \
+                           AND decision.job_execution_id <> ce.id)) \
                    UNION \
                    SELECT child.restart_of_execution_id \
                    FROM closed_with_atomicity child \
@@ -7231,6 +7273,13 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                      WHERE provenance.owner_job_execution_id <> ALL($2) \
                        AND (provenance.source_job_execution_id = execution.id \
                          OR source_step.job_execution_id = execution.id)) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM oxide_batch.ob_flow_decision decision \
+                     JOIN oxide_batch.ob_step_execution cited \
+                       ON cited.id = decision.source_step_execution_id \
+                     WHERE cited.job_execution_id = execution.id \
+                       AND decision.job_execution_id <> ALL($2)) \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
                      WHERE lineage.source_job_execution_id = execution.id \

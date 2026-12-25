@@ -21,15 +21,16 @@ use oxide_batch::{
     ActorRef, BatchStatus, Clock, ComponentRevision, DefinitionIdentity, DefinitionNodeUpgrade,
     DefinitionRevision, DefinitionStateKind, DefinitionStateTransform, DefinitionStateTransformId,
     DefinitionUpgrade, DefinitionUpgradeExecution, DefinitionUpgradeKey, DefinitionUpgradeRevision,
-    ExecutionVersion, ExplorerRepository, FailureCategory, FailureId, FailureSummary,
+    ExecutionVersion, ExitCode, ExplorerRepository, FailureCategory, FailureId, FailureSummary,
+    FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget, FlowTransitionKind,
     InMemoryExplorer, InMemoryJobRepository, JobInstanceId, JobInstanceKey, JobName, JobOperator,
     JobParameter, JobParameters, JobRepository, LifecycleTransition, MonotonicClock,
     MonotonicInstant, NodeId, OperationId, OperatorAction, OperatorError, OperatorOutcomeClass,
     OperatorRecordDraft, OperatorRejection, OperatorRequest, OwnerToken, ParameterName,
     ParameterRole, ParameterValue, PurgeBatchBound, PurgePlanRequest, ReasonCode,
     RecoveryDirective, RecoveryProposer, RepositoryError, RequestField, RequestFieldError,
-    RetentionError, RetentionService, StateSchemaId, StateSchemaVersion, StepDefinitionUpgrade,
-    StepName, TerminalStatusSet,
+    RetentionError, RetentionService, StateSchemaId, StateSchemaVersion, StepComponents,
+    StepDefinitionUpgrade, StepName, StepNode, TerminalKind, TerminalStatusSet,
 };
 
 #[derive(Debug)]
@@ -1192,5 +1193,263 @@ fn memory_purge_survey_handles_long_blocked_restart_chain_linearly() -> Result<(
         plan.candidates()[0].job_execution_id(),
         other_completed.id()
     );
+    Ok(())
+}
+
+#[test]
+fn memory_flow_decision_citing_later_execution_step_protects_from_purge_and_cycles()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_flow_step_citation")?;
+    let node = NodeId::new("only")?;
+    let step_name = StepName::new("only")?;
+    let compiled = FlowGraph::new(node.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            node.clone(),
+            step_name.clone(),
+            StepComponents::Tasklet(ComponentRevision::new("tasklet-v1")?),
+        )))
+        .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&job, DefinitionRevision::new("v1")?)?;
+    let definition = compiled.definition_identity().clone();
+    let fingerprint = *compiled.fingerprint();
+    let t0 = clock.now();
+
+    // Case 1 (cycle): E1 (Failed) -> E2 (Completed, step S2) plus E1-owned
+    // flow decision citing S2.
+    let key_cyc = key_named(job.as_str(), "cyclic")?;
+    let key_free = key_named(job.as_str(), "free")?;
+    let key_na = key_named(job.as_str(), "nonatomic")?;
+    let mut setup = block_on(repository.begin())?;
+    let inst_cyc = block_on(setup.select_or_create_job_instance(&key_cyc))?
+        .instance()
+        .clone();
+    let e1 = block_on(setup.create_job_execution_with_definition(inst_cyc.id(), &definition))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::failed(
+            t0,
+            FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+        ),
+    ))?;
+    let e2 = block_on(setup.create_job_execution_with_definition(inst_cyc.id(), &definition))?;
+    let s2 = block_on(setup.create_step_execution(e2.id(), &step_name))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let cyc_decision = FlowDecisionRequest::new(
+        e1.id(),
+        FlowDecisionSequence::new(1)?,
+        node.clone(),
+        Some(s2.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [1_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&cyc_decision))?;
+
+    // Standalone eligible E3 (Completed) with same-execution decision citing S3.
+    let inst_free = block_on(setup.select_or_create_job_instance(&key_free))?
+        .instance()
+        .clone();
+    let e3 = block_on(setup.create_job_execution_with_definition(inst_free.id(), &definition))?;
+    let s3 = block_on(setup.create_step_execution(e3.id(), &step_name))?;
+    let s3 = block_on(setup.transition_step_execution(
+        s3.id(),
+        s3.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s3 = block_on(setup.transition_step_execution(
+        s3.id(),
+        s3.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e3 = block_on(setup.transition_job_execution(
+        e3.id(),
+        e3.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e3 = block_on(setup.transition_job_execution(
+        e3.id(),
+        e3.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let self_decision = FlowDecisionRequest::new(
+        e3.id(),
+        FlowDecisionSequence::new(1)?,
+        node.clone(),
+        Some(s3.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [2_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&self_decision))?;
+
+    // Case 2 (non-atomic): E4 (Stopped, step S4) -> E5 (Stopped) with E5 citing S4.
+    let inst_na = block_on(setup.select_or_create_job_instance(&key_na))?
+        .instance()
+        .clone();
+    let e4 = block_on(setup.create_job_execution_with_definition(inst_na.id(), &definition))?;
+    let s4 = block_on(setup.create_step_execution(e4.id(), &step_name))?;
+    let s4 = block_on(setup.transition_step_execution(
+        s4.id(),
+        s4.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s4 = block_on(setup.transition_step_execution(
+        s4.id(),
+        s4.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e4 = block_on(setup.transition_job_execution(
+        e4.id(),
+        e4.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e4 = block_on(setup.transition_job_execution(
+        e4.id(),
+        e4.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e5 = block_on(setup.create_job_execution_with_definition(inst_na.id(), &definition))?;
+    let e5 = block_on(setup.transition_job_execution(
+        e5.id(),
+        e5.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e5 = block_on(setup.transition_job_execution(
+        e5.id(),
+        e5.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let na_decision = FlowDecisionRequest::new(
+        e5.id(),
+        FlowDecisionSequence::new(1)?,
+        node,
+        Some(s4.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [3_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&na_decision))?;
+    block_on(setup.commit())?;
+
+    clock.advance(Duration::from_hours(2));
+    let req_ten = PurgePlanRequest::new(
+        job.clone(),
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    // Cyclic {E1, E2} and cited-source E4 must be excluded; {E3, E5} selected.
+    let plan = block_on(retention.plan_purge(&req_ten))?;
+    let planned_ids = plan
+        .candidates()
+        .iter()
+        .map(oxide_batch::PurgeCandidate::job_execution_id)
+        .collect::<Vec<_>>();
+    assert_eq!(planned_ids.len(), 2, "got {planned_ids:?}");
+    assert!(planned_ids.contains(&e3.id()));
+    assert!(planned_ids.contains(&e5.id()));
+    assert!(!planned_ids.contains(&e1.id()));
+    assert!(!planned_ids.contains(&e2.id()));
+    assert!(!planned_ids.contains(&e4.id()));
+
+    // Crafted stale plans targeting [E2], [E1, E2], or [E4] alone must fail closed.
+    let actor = ActorRef::new("operator:flow-cite")?;
+    let reason = ReasonCode::new("FLOW_CITE")?;
+    for (op, candidates) in [
+        (
+            "flow-cite-e2",
+            vec![oxide_batch::PurgeCandidate::new(
+                inst_cyc.id(),
+                e2.id(),
+                e2.version(),
+            )],
+        ),
+        (
+            "flow-cite-cyc",
+            vec![
+                oxide_batch::PurgeCandidate::new(inst_cyc.id(), e1.id(), e1.version()),
+                oxide_batch::PurgeCandidate::new(inst_cyc.id(), e2.id(), e2.version()),
+            ],
+        ),
+        (
+            "flow-cite-e4",
+            vec![oxide_batch::PurgeCandidate::new(
+                inst_na.id(),
+                e4.id(),
+                e4.version(),
+            )],
+        ),
+    ] {
+        let crafted = oxide_batch::PurgePlan::new(
+            req_ten.clone(),
+            oxide_batch::PurgeSurvey::new(candidates, oxide_batch::PurgeCounts::default()),
+        );
+        let result = block_on(retention.apply_purge(
+            OperationId::new(op)?,
+            actor.clone(),
+            reason.clone(),
+            &crafted,
+        ));
+        assert!(
+            matches!(result, Err(RetentionError::RetentionPlanStale)),
+            "{op}: expected RetentionPlanStale, got {result:?}"
+        );
+    }
+
+    // Applying the valid plan removes E3 + E5 cleanly; E1, E2, S2, E4, S4 survive.
+    let report =
+        block_on(retention.apply_purge(OperationId::new("flow-cite-ok")?, actor, reason, &plan))?;
+    assert_eq!(report.counts().job_executions(), 2);
+    let mut verify = block_on(repository.begin())?;
+    assert!(block_on(verify.get_job_execution(e1.id()))?.is_some());
+    assert!(block_on(verify.get_job_execution(e2.id()))?.is_some());
+    assert!(block_on(verify.get_step_execution(s2.id()))?.is_some());
+    assert!(block_on(verify.get_job_execution(e4.id()))?.is_some());
+    assert!(block_on(verify.get_step_execution(s4.id()))?.is_some());
+    block_on(verify.rollback())?;
     Ok(())
 }

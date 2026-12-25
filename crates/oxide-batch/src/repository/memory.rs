@@ -1363,6 +1363,31 @@ impl InMemoryUnitOfWork<'_> {
         Ok(false)
     }
 
+    fn flow_source_referenced_by_other_execution(
+        &self,
+        execution_id: JobExecutionId,
+        excluded_owners: &BTreeSet<JobExecutionId>,
+    ) -> Result<bool, RepositoryError> {
+        for decision in self.staged.flow_decisions.values() {
+            if decision.job_execution_id() == execution_id
+                || excluded_owners.contains(&decision.job_execution_id())
+            {
+                continue;
+            }
+            if let Some(step_id) = decision.source_step_execution_id() {
+                let step = self
+                    .staged
+                    .step_executions
+                    .get(&step_id)
+                    .ok_or(RepositoryError::RetentionPlanStale)?;
+                if step.job_execution_id() == execution_id {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn has_restart_successor(
         &self,
         execution_id: JobExecutionId,
@@ -1508,6 +1533,26 @@ impl InMemoryUnitOfWork<'_> {
                     .entry(source_exec)
                     .or_default()
                     .push(owner);
+            }
+        }
+        for decision in self.staged.flow_decisions.values() {
+            if let Some(step_id) = decision.source_step_execution_id() {
+                let Some(step) = self.staged.step_executions.get(&step_id) else {
+                    return Vec::new();
+                };
+                let source_exec = step.job_execution_id();
+                let owner = decision.job_execution_id();
+                if source_exec != owner {
+                    delete_dep_blocked_by
+                        .entry(owner)
+                        .or_default()
+                        .push(source_exec);
+                    prov_referenced_sources.insert(source_exec);
+                    prov_owners_by_source
+                        .entry(source_exec)
+                        .or_default()
+                        .push(owner);
+                }
             }
         }
         let mut fork_protected_instances = BTreeSet::new();
@@ -4602,6 +4647,9 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     || self
                         .scope_source_referenced_by_other_execution(execution.id(), &batch_ids)
                         .unwrap_or(true)
+                    || self
+                        .flow_source_referenced_by_other_execution(execution.id(), &batch_ids)
+                        .unwrap_or(true)
                     || self.has_restart_successor(execution.id(), &batch_ids)
                     || self.has_fork_lineage_protection(execution.id(), candidate.job_instance_id())
                     || self.has_nested_child_reference(execution.id())
@@ -4666,6 +4714,26 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                         .entry(owner)
                         .or_default()
                         .push(source_exec);
+                }
+            }
+            for decision in self.staged.flow_decisions.values() {
+                let owner = decision.job_execution_id();
+                if !batch_ids.contains(&owner) {
+                    continue;
+                }
+                if let Some(step_id) = decision.source_step_execution_id() {
+                    let source_exec = self
+                        .staged
+                        .step_executions
+                        .get(&step_id)
+                        .ok_or(RepositoryError::RetentionPlanStale)?
+                        .job_execution_id();
+                    if source_exec != owner && batch_ids.contains(&source_exec) {
+                        batch_dep_blocked_by
+                            .entry(owner)
+                            .or_default()
+                            .push(source_exec);
+                    }
                 }
             }
             if Self::acyclic_subset(&batch_ids, &batch_dep_blocked_by).len() != batch_ids.len() {

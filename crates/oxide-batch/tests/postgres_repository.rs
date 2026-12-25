@@ -29,24 +29,24 @@ use oxide_batch::{
     DefinitionStateKind, DefinitionStateTransform, DefinitionStateTransformError,
     DefinitionStateTransformId, DefinitionStateTransformer, DefinitionUpgrade,
     DefinitionUpgradeExecution, DefinitionUpgradeKey, DefinitionUpgradeRevision, ExecutionContext,
-    FailureCategory, FailureId, FailureSummary, FaultAction, FaultClassifier, FaultPhase,
-    FaultPolicy, FaultRule, FaultStateError, FaultStateFormatError, FaultStateStore, FlowGraph,
-    FlowNode, FlowTarget, ItemProcessor, ItemReader, ItemWriter, JobInstanceKey, JobLauncher,
-    JobName, JobParameter, JobParameters, JobRepository, LifecycleTransition, NodeId, OperationId,
-    ParameterName, ParameterRole, ParameterValue, PostgresChunkStateError,
-    PostgresChunkStateProvider, PostgresChunkTransactionManager, PostgresConfig,
-    PostgresConfigError, PostgresExplorer, PostgresFaultState, PostgresJobRepository,
-    PostgresMigrator, ProcessContext, ProcessOutcome, ProcessorError, PurgeBatchBound,
-    PurgeCandidate, PurgeCounts, PurgePlan, PurgePlanRequest, PurgeSurvey, ReadContext,
-    ReadOutcome, ReaderError, ReasonCode, RecoveryRequest, RepeatCommitRequest, RepeatDecision,
-    RepeatDefinition, RepeatId, RepeatOrdinal, RepeatPolicyConfiguration, RepeatPolicyDefinition,
-    RepeatPolicyKind, RepeatStateSchema, RepositoryError, RestartabilityDeclaration,
-    RetentionAction, RetentionError, RetentionOutcome, RetentionRecordDraft, RetentionService,
-    RetryKey, RetryLimit, RetryOrdinal, RetryReservation, RetryStateLimit, ScopeKind,
-    ScopedComponentId, SequentialIdGenerator, SkipCounts, SkipLimit, StartLimit, StateCodecError,
-    StateLimits, StateSchemaId, StateSchemaVersion, StepComponents, StepExecutionId, StepName,
-    StepNode, StopSource, TerminalKind, TerminalStatusSet, TlsMode, VersionedStateCodec,
-    WriteContext, WriteOutcome, WriterError,
+    ExitCode, FailureCategory, FailureId, FailureSummary, FaultAction, FaultClassifier, FaultPhase,
+    FaultPolicy, FaultRule, FaultStateError, FaultStateFormatError, FaultStateStore,
+    FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget, FlowTransitionKind,
+    ItemProcessor, ItemReader, ItemWriter, JobInstanceKey, JobLauncher, JobName, JobParameter,
+    JobParameters, JobRepository, LifecycleTransition, NodeId, OperationId, ParameterName,
+    ParameterRole, ParameterValue, PostgresChunkStateError, PostgresChunkStateProvider,
+    PostgresChunkTransactionManager, PostgresConfig, PostgresConfigError, PostgresExplorer,
+    PostgresFaultState, PostgresJobRepository, PostgresMigrator, ProcessContext, ProcessOutcome,
+    ProcessorError, PurgeBatchBound, PurgeCandidate, PurgeCounts, PurgePlan, PurgePlanRequest,
+    PurgeSurvey, ReadContext, ReadOutcome, ReaderError, ReasonCode, RecoveryRequest,
+    RepeatCommitRequest, RepeatDecision, RepeatDefinition, RepeatId, RepeatOrdinal,
+    RepeatPolicyConfiguration, RepeatPolicyDefinition, RepeatPolicyKind, RepeatStateSchema,
+    RepositoryError, RestartabilityDeclaration, RetentionAction, RetentionError, RetentionOutcome,
+    RetentionRecordDraft, RetentionService, RetryKey, RetryLimit, RetryOrdinal, RetryReservation,
+    RetryStateLimit, ScopeKind, ScopedComponentId, SequentialIdGenerator, SkipCounts, SkipLimit,
+    StartLimit, StateCodecError, StateLimits, StateSchemaId, StateSchemaVersion, StepComponents,
+    StepExecutionId, StepName, StepNode, StopSource, TerminalKind, TerminalStatusSet, TlsMode,
+    VersionedStateCodec, WriteContext, WriteOutcome, WriterError,
 };
 use oxide_batch_repository::{ScopeResolutionProvenance, ScopeResolutionSource};
 use sqlx::postgres::PgPoolOptions;
@@ -2889,6 +2889,11 @@ async fn cleanup_retention_754_rows(
             continue;
         }
         for stmt in [
+            "DELETE FROM oxide_batch.ob_flow_decision \
+             WHERE job_execution_id IN ( \
+               SELECT execution.id FROM oxide_batch.ob_job_execution execution \
+               JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
+               WHERE instance.job_name = $1)",
             "DELETE FROM oxide_batch.ob_scope_resolution_provenance \
              WHERE owner_job_execution_id IN ( \
                SELECT execution.id FROM oxide_batch.ob_job_execution execution \
@@ -4318,6 +4323,299 @@ fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_af
         assert!(ids.contains(&g3_e1.id()));
         assert!(!ids.contains(&g2_e1.id()));
         assert!(!ids.contains(&g2_e2.id()));
+
+        repo.close().await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+        pool.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn shared_service_contract_passes_on_postgres_retention_accounts_for_cross_execution_flow_decision_step_citations()
+-> Result<(), Box<dyn Error>> {
+    const JOB: &str = "pg_754_flow_cite";
+    const OP_PREFIX: &str = "pg754-fc-";
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_hours(2);
+        let seed_repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let job_name = JobName::new(JOB)?;
+        let node = NodeId::new("only")?;
+        let step_name = StepName::new("only")?;
+        let compiled = FlowGraph::new(node.clone())
+            .with_node(FlowNode::step(StepNode::new(
+                node.clone(),
+                step_name.clone(),
+                StepComponents::Tasklet(ComponentRevision::new("tasklet-v1")?),
+            )))
+            .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+            .compile(&job_name, DefinitionRevision::new("v1")?)?;
+        let def = compiled.definition_identity().clone();
+        let fingerprint = *compiled.fingerprint();
+        let run_param = ParameterName::new("run")?;
+
+        // Instance A (cyclic): Failed E1 -> Completed E2 (step S2) with
+        // E1-owned flow decision citing S2.
+        let mut pa = JobParameters::new();
+        pa.insert(
+            run_param.clone(),
+            JobParameter::new(
+                ParameterValue::string("cyc-flow")?,
+                ParameterRole::Identifying,
+            ),
+        )?;
+        let mut unit = seed_repo.begin().await?;
+        let inst_a = unit
+            .select_or_create_job_instance(&JobInstanceKey::new(job_name.clone(), &pa))
+            .await?
+            .instance()
+            .clone();
+        let e1 = unit
+            .create_job_execution_with_definition_and_parameters(inst_a.id(), &def, &pa)
+            .await?;
+        let s1 = unit.create_step_execution(e1.id(), &step_name).await?;
+        let s1 = unit
+            .transition_step_execution(
+                s1.id(),
+                s1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        unit.transition_step_execution(
+            s1.id(),
+            s1.version(),
+            LifecycleTransition::failed(
+                t0,
+                FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+            ),
+        )
+        .await?;
+        let e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::failed(
+                    t0,
+                    FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+                ),
+            )
+            .await?;
+        let e2 = unit
+            .create_job_execution_with_definition_and_parameters(inst_a.id(), &def, &pa)
+            .await?;
+        let s2 = unit.create_step_execution(e2.id(), &step_name).await?;
+        let s2 = unit
+            .transition_step_execution(
+                s2.id(),
+                s2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let s2 = unit
+            .transition_step_execution(
+                s2.id(),
+                s2.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let cyc_decision = FlowDecisionRequest::new(
+            e1.id(),
+            FlowDecisionSequence::new(1)?,
+            node.clone(),
+            Some(s2.id()),
+            FlowTransitionKind::StepExit,
+            ExitCode::new("COMPLETED")?,
+            FlowTarget::Terminal(TerminalKind::Complete),
+            fingerprint,
+            [1_u8; 32],
+            None,
+            t0,
+        );
+        let d1 = unit.append_flow_decision(&cyc_decision).await?;
+
+        // Instance B (free): Completed E3 (step S3) with same-execution decision.
+        let mut pb = JobParameters::new();
+        pb.insert(
+            run_param,
+            JobParameter::new(
+                ParameterValue::string("free-flow")?,
+                ParameterRole::Identifying,
+            ),
+        )?;
+        let inst_b = unit
+            .select_or_create_job_instance(&JobInstanceKey::new(job_name.clone(), &pb))
+            .await?
+            .instance()
+            .clone();
+        let e3 = unit
+            .create_job_execution_with_definition_and_parameters(inst_b.id(), &def, &pb)
+            .await?;
+        let s3 = unit.create_step_execution(e3.id(), &step_name).await?;
+        let s3 = unit
+            .transition_step_execution(
+                s3.id(),
+                s3.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let s3 = unit
+            .transition_step_execution(
+                s3.id(),
+                s3.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let e3 = unit
+            .transition_job_execution(
+                e3.id(),
+                e3.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e3 = unit
+            .transition_job_execution(
+                e3.id(),
+                e3.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let self_decision = FlowDecisionRequest::new(
+            e3.id(),
+            FlowDecisionSequence::new(1)?,
+            node,
+            Some(s3.id()),
+            FlowTransitionKind::StepExit,
+            ExitCode::new("COMPLETED")?,
+            FlowTarget::Terminal(TerminalKind::Complete),
+            fingerprint,
+            [2_u8; 32],
+            None,
+            t0,
+        );
+        unit.append_flow_decision(&self_decision).await?;
+        unit.commit().await?;
+        seed_repo.close().await?;
+
+        let repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t1)),
+        )
+        .await?;
+        let retention = RetentionService::new(repo.clone(), Arc::new(FixedClock(t1)));
+        let req = PurgePlanRequest::new(
+            job_name,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(10)?,
+        )?;
+        let plan = retention.plan_purge(&req).await?;
+        assert_eq!(plan.candidates().len(), 1);
+        assert_eq!(plan.candidates()[0].job_execution_id(), e3.id());
+
+        let report = retention
+            .apply_purge(
+                OperationId::new("pg754-fc-apply-ok")?,
+                ActorRef::new("operator:754-fc")?,
+                ReasonCode::new("FLOW_CITE_SKIP")?,
+                &plan,
+            )
+            .await?;
+        assert_eq!(report.counts().flow_decisions(), 1);
+        assert_eq!(report.counts().step_executions(), 1);
+        assert_eq!(report.counts().job_executions(), 1);
+        assert_eq!(report.counts().job_instances(), 1);
+
+        // Crafted plans targeting [E2] or cyclic [E1, E2] fail closed.
+        for (op, candidates) in [
+            (
+                "pg754-fc-apply-e2",
+                vec![PurgeCandidate::new(inst_a.id(), e2.id(), e2.version())],
+            ),
+            (
+                "pg754-fc-apply-cyc",
+                vec![
+                    PurgeCandidate::new(inst_a.id(), e1.id(), e1.version()),
+                    PurgeCandidate::new(inst_a.id(), e2.id(), e2.version()),
+                ],
+            ),
+        ] {
+            let crafted = PurgePlan::new(
+                req.clone(),
+                PurgeSurvey::new(candidates, PurgeCounts::default()),
+            );
+            let err = retention
+                .apply_purge(
+                    OperationId::new(op)?,
+                    ActorRef::new("operator:754-fc")?,
+                    ReasonCode::new("FLOW_CITE_BLOCK")?,
+                    &crafted,
+                )
+                .await;
+            assert!(matches!(err, Err(RetentionError::RetentionPlanStale)));
+        }
+
+        let execs_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM oxide_batch.ob_job_execution WHERE id = ANY($1)",
+        )
+        .bind(vec![
+            i64::try_from(e1.id().get())?,
+            i64::try_from(e2.id().get())?,
+        ])
+        .fetch_one(&pool)
+        .await?;
+        let step_left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oxide_batch.ob_step_execution WHERE id = $1)",
+        )
+        .bind(i64::try_from(s2.id().get())?)
+        .fetch_one(&pool)
+        .await?;
+        let dec_left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oxide_batch.ob_flow_decision WHERE id = $1)",
+        )
+        .bind(i64::try_from(d1.id().get())?)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(execs_left, 2);
+        assert!(step_left && dec_left);
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
