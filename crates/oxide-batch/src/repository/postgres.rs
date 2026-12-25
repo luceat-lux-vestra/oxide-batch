@@ -8970,46 +8970,6 @@ fn decode_failure_category(value: &str) -> Result<FailureCategory, RepositoryErr
     FailureCategory::from_durable_code(value).ok_or(RepositoryError::Unavailable)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_instance_key_matches_version_one_golden_vector() -> Result<(), Box<dyn Error>> {
-        let parameters = JobParameters::try_from_iter([
-            (
-                ParameterName::new("region")?,
-                JobParameter::new(ParameterValue::string("서울")?, ParameterRole::Identifying),
-            ),
-            (
-                ParameterName::new("limit")?,
-                JobParameter::new(
-                    ParameterValue::from(1_u64 << 63),
-                    ParameterRole::Identifying,
-                ),
-            ),
-            (
-                ParameterName::new("count")?,
-                JobParameter::new(ParameterValue::from(-2_i64), ParameterRole::Identifying),
-            ),
-            (
-                ParameterName::new("active")?,
-                JobParameter::new(ParameterValue::from(true), ParameterRole::Identifying),
-            ),
-        ])?;
-        let key = JobInstanceKey::new(JobName::new("golden_job")?, &parameters);
-        assert_eq!(
-            key.digest(),
-            [
-                0x71, 0xf1, 0x2d, 0xb9, 0xe3, 0x88, 0x7d, 0xe2, 0xcf, 0x92, 0xe9, 0x3b, 0xb6, 0x3f,
-                0xd4, 0xe9, 0xe7, 0xc5, 0x36, 0xdf, 0x8f, 0xa2, 0x02, 0x21, 0x24, 0x45, 0xd1, 0x8b,
-                0xf2, 0xe4, 0x36, 0x04,
-            ]
-        );
-        Ok(())
-    }
-}
-
 fn candidate_execution_ids(candidates: &[PurgeCandidate]) -> Result<Vec<i64>, RepositoryError> {
     candidates
         .iter()
@@ -10687,5 +10647,45 @@ impl crate::RecoveryRepository for PostgresExplorer {
                     ),
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_instance_key_matches_version_one_golden_vector() -> Result<(), Box<dyn Error>> {
+        let parameters = JobParameters::try_from_iter([
+            (
+                ParameterName::new("region")?,
+                JobParameter::new(ParameterValue::string("서울")?, ParameterRole::Identifying),
+            ),
+            (
+                ParameterName::new("limit")?,
+                JobParameter::new(
+                    ParameterValue::from(1_u64 << 63),
+                    ParameterRole::Identifying,
+                ),
+            ),
+            (
+                ParameterName::new("count")?,
+                JobParameter::new(ParameterValue::from(-2_i64), ParameterRole::Identifying),
+            ),
+            (
+                ParameterName::new("active")?,
+                JobParameter::new(ParameterValue::from(true), ParameterRole::Identifying),
+            ),
+        ])?;
+        let key = JobInstanceKey::new(JobName::new("golden_job")?, &parameters);
+        assert_eq!(
+            key.digest(),
+            [
+                0x71, 0xf1, 0x2d, 0xb9, 0xe3, 0x88, 0x7d, 0xe2, 0xcf, 0x92, 0xe9, 0x3b, 0xb6, 0x3f,
+                0xd4, 0xe9, 0xe7, 0xc5, 0x36, 0xdf, 0x8f, 0xa2, 0x02, 0x21, 0x24, 0x45, 0xd1, 0x8b,
+                0xf2, 0xe4, 0x36, 0x04,
+            ]
+        );
+        Ok(())
     }
 }
