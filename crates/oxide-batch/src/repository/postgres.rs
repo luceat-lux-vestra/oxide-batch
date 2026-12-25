@@ -2564,6 +2564,250 @@ impl PostgresUnitOfWork<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn apply_purge_mutations(
+        &mut self,
+        mut remaining: Vec<(i64, i64, i64)>,
+        instances: &[i64],
+        statuses: &[String],
+        threshold_ms: i64,
+        minimum_age: Duration,
+    ) -> Result<PurgeCounts, RepositoryError> {
+        let mut flow_decisions = 0_u64;
+        let mut recovery_decisions = 0_u64;
+        let mut operator_requests = 0_u64;
+        let mut step_partitions = 0_u64;
+        let mut step_executions = 0_u64;
+        let mut job_executions = 0_u64;
+        let mut max_deleted_updated_us: Option<i64> = None;
+        while !remaining.is_empty() {
+            let remaining_ids = remaining.iter().map(|(_, id, _)| *id).collect::<Vec<_>>();
+            let ready_rows = sqlx::query(
+                "SELECT candidate.id \
+                 FROM unnest($1::bigint[]) AS candidate(id) \
+                 WHERE NOT EXISTS ( \
+                   SELECT 1 FROM oxide_batch.ob_job_execution child \
+                   WHERE child.restart_of_execution_id = candidate.id) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                     LEFT JOIN oxide_batch.ob_step_execution source_step \
+                       ON source_step.id = provenance.source_step_execution_id \
+                     WHERE provenance.owner_job_execution_id <> candidate.id \
+                       AND (provenance.source_job_execution_id = candidate.id \
+                         OR source_step.job_execution_id = candidate.id))",
+            )
+            .bind(&remaining_ids)
+            .fetch_all(&mut **self.transaction()?)
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+            let mut ready = BTreeSet::new();
+            for row in ready_rows {
+                let id = row
+                    .try_get::<i64, _>("id")
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                ready.insert(id);
+            }
+            if ready.is_empty() {
+                return Err(RepositoryError::RetentionPlanStale);
+            }
+            let mut wave_instances = Vec::new();
+            let mut wave_ids = Vec::new();
+            let mut wave_versions = Vec::new();
+            let mut next_remaining = Vec::new();
+            for (instance_id, id, version) in remaining {
+                if ready.contains(&id) {
+                    wave_instances.push(instance_id);
+                    wave_ids.push(id);
+                    wave_versions.push(version);
+                } else {
+                    next_remaining.push((instance_id, id, version));
+                }
+            }
+            // A surviving decision may cite a purged decision as its reused
+            // provenance. The citation is cleared before the target row is
+            // removed, because the evidence it names no longer exists.
+            sqlx::query(
+                "UPDATE oxide_batch.ob_flow_decision SET reused_decision_id = NULL \
+                 WHERE reused_decision_id IN ( \
+                   SELECT id FROM oxide_batch.ob_flow_decision \
+                   WHERE job_execution_id = ANY($1)) \
+                   AND job_execution_id <> ALL($1)",
+            )
+            .bind(&wave_ids)
+            .execute(&mut **self.transaction()?)
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+            flow_decisions = flow_decisions.saturating_add(
+                self.purge_delete(
+                    "DELETE FROM oxide_batch.ob_flow_decision WHERE job_execution_id = ANY($1)",
+                    &wave_ids,
+                )
+                .await?,
+            );
+            recovery_decisions = recovery_decisions.saturating_add(
+                self.purge_delete(
+                    "DELETE FROM oxide_batch.ob_recovery_decision WHERE job_execution_id = ANY($1)",
+                    &wave_ids,
+                )
+                .await?,
+            );
+            operator_requests = operator_requests.saturating_add(
+                self.purge_delete(
+                    "DELETE FROM oxide_batch.ob_operator_request WHERE job_execution_id = ANY($1)",
+                    &wave_ids,
+                )
+                .await?,
+            );
+            step_partitions = step_partitions.saturating_add(
+                self.purge_delete(
+                    "DELETE FROM oxide_batch.ob_step_partition WHERE step_execution_id IN ( \
+                     SELECT id FROM oxide_batch.ob_step_execution \
+                     WHERE job_execution_id = ANY($1))",
+                    &wave_ids,
+                )
+                .await?,
+            );
+            // `ob_component_state` (M6 #144) references `ob_step_execution`
+            // with `ON DELETE RESTRICT`, the same as `ob_step_partition`
+            // above: a purged step execution's committed `ItemStream` state
+            // is deleted with it rather than left as an orphaned reference.
+            self.purge_delete(
+                "DELETE FROM oxide_batch.ob_component_state WHERE step_execution_id IN ( \
+                 SELECT id FROM oxide_batch.ob_step_execution \
+                 WHERE job_execution_id = ANY($1))",
+                &wave_ids,
+            )
+            .await?;
+            step_executions = step_executions.saturating_add(
+                self.purge_delete(
+                    "DELETE FROM oxide_batch.ob_step_execution WHERE job_execution_id = ANY($1)",
+                    &wave_ids,
+                )
+                .await?,
+            );
+            let deleted_rows = match sqlx::query(
+                "DELETE FROM oxide_batch.ob_job_execution execution \
+                 USING unnest($1::bigint[], $2::bigint[], $3::bigint[]) \
+                   AS candidate(instance_id, id, version) \
+                 WHERE execution.id = candidate.id \
+                   AND execution.job_instance_id = candidate.instance_id \
+                   AND execution.version = candidate.version \
+                   AND execution.status = ANY($4) \
+                   AND execution.updated_at <= to_timestamp($5::double precision / 1000.0) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_execution child \
+                     WHERE child.restart_of_execution_id = execution.id) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 \
+                     FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                     LEFT JOIN oxide_batch.ob_step_execution source_step \
+                       ON source_step.id = provenance.source_step_execution_id \
+                     WHERE provenance.owner_job_execution_id <> execution.id \
+                       AND (provenance.source_job_execution_id = execution.id \
+                         OR source_step.job_execution_id = execution.id)) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                     WHERE lineage.source_job_execution_id = execution.id \
+                        OR lineage.target_job_execution_id = execution.id \
+                        OR lineage.target_job_instance_id = execution.job_instance_id) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                     WHERE link.child_job_execution_id = execution.id) \
+                 RETURNING round(extract(epoch FROM execution.updated_at) * 1000000)::bigint AS updated_us",
+            )
+            .bind(&wave_instances)
+            .bind(&wave_ids)
+            .bind(&wave_versions)
+            .bind(statuses)
+            .bind(threshold_ms)
+            .fetch_all(&mut **self.transaction()?)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
+                    return Err(RepositoryError::RetentionPlanStale);
+                }
+                Err(_) => return Err(RepositoryError::Unavailable),
+            };
+            if deleted_rows.len() != wave_ids.len() {
+                return Err(RepositoryError::RetentionPlanStale);
+            }
+            for row in &deleted_rows {
+                let updated_us = row
+                    .try_get::<i64, _>("updated_us")
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                max_deleted_updated_us =
+                    Some(max_deleted_updated_us.map_or(updated_us, |prev| prev.max(updated_us)));
+            }
+            job_executions = job_executions
+                .saturating_add(u64::try_from(deleted_rows.len()).unwrap_or(u64::MAX));
+            remaining = next_remaining;
+        }
+        // Revalidate execution age after all execution-row lock waits have
+        // completed: if the clock regressed while waiting on a row lock,
+        // fail closed with RetentionPlanStale so the savepoint rolls back.
+        let now_after_delete = self.repository.clock.now();
+        let Some(cutoff_after_millis) = purge_cutoff_millis(now_after_delete, minimum_age)? else {
+            return Err(RepositoryError::RetentionPlanStale);
+        };
+        let cutoff_after_micros = cutoff_after_millis
+            .checked_mul(1_000)
+            .ok_or(RepositoryError::Unavailable)?;
+        if max_deleted_updated_us.is_some_and(|updated_us| updated_us > cutoff_after_micros) {
+            return Err(RepositoryError::RetentionPlanStale);
+        }
+        let orphaned_requests = self
+            .purge_delete(
+                "DELETE FROM oxide_batch.ob_operator_request \
+                 WHERE job_execution_id IS NULL AND job_instance_id = ANY($1) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_execution execution \
+                     WHERE execution.job_instance_id \
+                       = oxide_batch.ob_operator_request.job_instance_id)",
+                instances,
+            )
+            .await?;
+        // Retention audit outlives the instance it protected, so its
+        // reference is cleared rather than cascading the row away.
+        sqlx::query(
+            "UPDATE oxide_batch.ob_retention_action SET job_instance_id = NULL \
+             WHERE job_instance_id = ANY($1) AND NOT EXISTS ( \
+               SELECT 1 FROM oxide_batch.ob_job_execution execution \
+               WHERE execution.job_instance_id \
+                 = oxide_batch.ob_retention_action.job_instance_id)",
+        )
+        .bind(instances)
+        .execute(&mut **self.transaction()?)
+        .await
+        .map_err(|_| RepositoryError::Unavailable)?;
+        let job_instances = self
+            .purge_delete(
+                "DELETE FROM oxide_batch.ob_job_instance WHERE id = ANY($1) \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM oxide_batch.ob_job_execution execution \
+                   WHERE execution.job_instance_id = oxide_batch.ob_job_instance.id) \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                   WHERE link.parent_job_instance_id = oxide_batch.ob_job_instance.id \
+                      OR link.child_job_instance_id = oxide_batch.ob_job_instance.id) \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                   WHERE lineage.target_job_instance_id = oxide_batch.ob_job_instance.id)",
+                instances,
+            )
+            .await?;
+        Ok(PurgeCounts::new(
+            flow_decisions,
+            recovery_decisions,
+            operator_requests.saturating_add(orphaned_requests),
+            step_partitions,
+            step_executions,
+            job_executions,
+            job_instances,
+        ))
+    }
+
     async fn purge_delete(
         &mut self,
         statement: &'static str,
@@ -6964,255 +7208,61 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             {
                 return Err(RepositoryError::RetentionPlanStale);
             }
-            // Delete wave-by-wave leaf/owner-first while re-asserting candidate
-            // identity, version, status, age, and lineage guards. Deleting
-            // provenance owners before their referenced sources lets the schema
-            // FK cascade remove internal provenance rows under the
-            // least-privilege retention role (`DELETE` only on
-            // `ob_job_execution`). SQLSTATE 23503 (e.g. a concurrent restart
-            // inserting a referencing child) fails closed with
-            // `RetentionPlanStale` so the caller rolls back the transaction.
-            let mut flow_decisions = 0_u64;
-            let mut recovery_decisions = 0_u64;
-            let mut operator_requests = 0_u64;
-            let mut step_partitions = 0_u64;
-            let mut step_executions = 0_u64;
-            let mut job_executions = 0_u64;
-            let mut max_deleted_updated_us: Option<i64> = None;
-            let mut remaining = candidate_instances
+            // Guard all purge mutations with a savepoint so any post-mutation
+            // failure (including `RetentionPlanStale` from clock regression
+            // after execution-row lock waits or SQLSTATE 23503) rolls back
+            // every partial delete even if a direct `RepositoryUnitOfWork`
+            // caller subsequently commits the unit.
+            let remaining = candidate_instances
                 .into_iter()
                 .zip(executions.into_iter().zip(versions))
                 .map(|(instance_id, (id, version))| (instance_id, id, version))
                 .collect::<Vec<_>>();
-            while !remaining.is_empty() {
-                let remaining_ids = remaining.iter().map(|(_, id, _)| *id).collect::<Vec<_>>();
-                let ready_rows = sqlx::query(
-                    "SELECT candidate.id \
-                     FROM unnest($1::bigint[]) AS candidate(id) \
-                     WHERE NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_execution child \
-                       WHERE child.restart_of_execution_id = candidate.id) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 \
-                         FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                         LEFT JOIN oxide_batch.ob_step_execution source_step \
-                           ON source_step.id = provenance.source_step_execution_id \
-                         WHERE provenance.owner_job_execution_id <> candidate.id \
-                           AND (provenance.source_job_execution_id = candidate.id \
-                             OR source_step.job_execution_id = candidate.id))",
-                )
-                .bind(&remaining_ids)
-                .fetch_all(&mut **self.transaction()?)
-                .await
-                .map_err(|_| RepositoryError::Unavailable)?;
-                let mut ready = BTreeSet::new();
-                for row in ready_rows {
-                    let id = row
-                        .try_get::<i64, _>("id")
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    ready.insert(id);
-                }
-                if ready.is_empty() {
-                    return Err(RepositoryError::RetentionPlanStale);
-                }
-                let mut wave_instances = Vec::new();
-                let mut wave_ids = Vec::new();
-                let mut wave_versions = Vec::new();
-                let mut next_remaining = Vec::new();
-                for (instance_id, id, version) in remaining {
-                    if ready.contains(&id) {
-                        wave_instances.push(instance_id);
-                        wave_ids.push(id);
-                        wave_versions.push(version);
-                    } else {
-                        next_remaining.push((instance_id, id, version));
-                    }
-                }
-                // A surviving decision may cite a purged decision as its reused
-                // provenance. The citation is cleared before the target row is
-                // removed, because the evidence it names no longer exists.
-                sqlx::query(
-                    "UPDATE oxide_batch.ob_flow_decision SET reused_decision_id = NULL \
-                     WHERE reused_decision_id IN ( \
-                       SELECT id FROM oxide_batch.ob_flow_decision \
-                       WHERE job_execution_id = ANY($1)) \
-                       AND job_execution_id <> ALL($1)",
-                )
-                .bind(&wave_ids)
+            sqlx::query("SAVEPOINT oxide_batch_apply_purge")
                 .execute(&mut **self.transaction()?)
                 .await
                 .map_err(|_| RepositoryError::Unavailable)?;
-                flow_decisions = flow_decisions.saturating_add(
-                    self.purge_delete(
-                        "DELETE FROM oxide_batch.ob_flow_decision WHERE job_execution_id = ANY($1)",
-                        &wave_ids,
-                    )
-                    .await?,
-                );
-                recovery_decisions = recovery_decisions.saturating_add(
-                    self.purge_delete(
-                        "DELETE FROM oxide_batch.ob_recovery_decision WHERE job_execution_id = ANY($1)",
-                        &wave_ids,
-                    )
-                    .await?,
-                );
-                operator_requests = operator_requests.saturating_add(
-                    self.purge_delete(
-                        "DELETE FROM oxide_batch.ob_operator_request WHERE job_execution_id = ANY($1)",
-                        &wave_ids,
-                    )
-                    .await?,
-                );
-                step_partitions = step_partitions.saturating_add(
-                    self.purge_delete(
-                        "DELETE FROM oxide_batch.ob_step_partition WHERE step_execution_id IN ( \
-                         SELECT id FROM oxide_batch.ob_step_execution \
-                         WHERE job_execution_id = ANY($1))",
-                        &wave_ids,
-                    )
-                    .await?,
-                );
-                // `ob_component_state` (M6 #144) references `ob_step_execution`
-                // with `ON DELETE RESTRICT`, the same as `ob_step_partition`
-                // above: a purged step execution's committed `ItemStream` state
-                // is deleted with it rather than left as an orphaned reference.
-                self.purge_delete(
-                    "DELETE FROM oxide_batch.ob_component_state WHERE step_execution_id IN ( \
-                     SELECT id FROM oxide_batch.ob_step_execution \
-                     WHERE job_execution_id = ANY($1))",
-                    &wave_ids,
+            match self
+                .apply_purge_mutations(
+                    remaining,
+                    &instances,
+                    &statuses,
+                    threshold_ms,
+                    plan.request().minimum_age(),
                 )
-                .await?;
-                step_executions = step_executions.saturating_add(
-                    self.purge_delete(
-                        "DELETE FROM oxide_batch.ob_step_execution WHERE job_execution_id = ANY($1)",
-                        &wave_ids,
-                    )
-                    .await?,
-                );
-                let deleted_rows = match sqlx::query(
-                    "DELETE FROM oxide_batch.ob_job_execution execution \
-                     USING unnest($1::bigint[], $2::bigint[], $3::bigint[]) \
-                       AS candidate(instance_id, id, version) \
-                     WHERE execution.id = candidate.id \
-                       AND execution.job_instance_id = candidate.instance_id \
-                       AND execution.version = candidate.version \
-                       AND execution.status = ANY($4) \
-                       AND execution.updated_at <= to_timestamp($5::double precision / 1000.0) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM oxide_batch.ob_job_execution child \
-                         WHERE child.restart_of_execution_id = execution.id) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 \
-                         FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                         LEFT JOIN oxide_batch.ob_step_execution source_step \
-                           ON source_step.id = provenance.source_step_execution_id \
-                         WHERE provenance.owner_job_execution_id <> execution.id \
-                           AND (provenance.source_job_execution_id = execution.id \
-                             OR source_step.job_execution_id = execution.id)) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
-                         WHERE lineage.source_job_execution_id = execution.id \
-                            OR lineage.target_job_execution_id = execution.id \
-                            OR lineage.target_job_instance_id = execution.job_instance_id) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM oxide_batch.ob_nested_job_link link \
-                         WHERE link.child_job_execution_id = execution.id) \
-                     RETURNING round(extract(epoch FROM execution.updated_at) * 1000000)::bigint AS updated_us",
-                )
-                .bind(&wave_instances)
-                .bind(&wave_ids)
-                .bind(&wave_versions)
-                .bind(&statuses)
-                .bind(threshold_ms)
-                .fetch_all(&mut **self.transaction()?)
                 .await
-                {
-                    Ok(rows) => rows,
-                    Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23503") => {
-                        return Err(RepositoryError::RetentionPlanStale);
-                    }
-                    Err(_) => return Err(RepositoryError::Unavailable),
-                };
-                if deleted_rows.len() != wave_ids.len() {
-                    return Err(RepositoryError::RetentionPlanStale);
-                }
-                for row in &deleted_rows {
-                    let updated_us = row
-                        .try_get::<i64, _>("updated_us")
+            {
+                Ok(counts) => {
+                    sqlx::query("RELEASE SAVEPOINT oxide_batch_apply_purge")
+                        .execute(&mut **self.transaction()?)
+                        .await
                         .map_err(|_| RepositoryError::Unavailable)?;
-                    max_deleted_updated_us = Some(
-                        max_deleted_updated_us.map_or(updated_us, |prev| prev.max(updated_us)),
-                    );
+                    Ok(counts)
                 }
-                job_executions = job_executions
-                    .saturating_add(u64::try_from(deleted_rows.len()).unwrap_or(u64::MAX));
-                remaining = next_remaining;
+                Err(error) => {
+                    let rolled_back = match self.transaction() {
+                        Ok(tx) => sqlx::query("ROLLBACK TO SAVEPOINT oxide_batch_apply_purge")
+                            .execute(&mut **tx)
+                            .await
+                            .is_ok(),
+                        Err(_) => false,
+                    };
+                    let released = rolled_back
+                        && match self.transaction() {
+                            Ok(tx) => sqlx::query("RELEASE SAVEPOINT oxide_batch_apply_purge")
+                                .execute(&mut **tx)
+                                .await
+                                .is_ok(),
+                            Err(_) => false,
+                        };
+                    if !released {
+                        // Fail closed if savepoint restoration failed so a
+                        // subsequent commit cannot persist partial deletes.
+                        self.connection.take();
+                    }
+                    Err(error)
+                }
             }
-            // Revalidate execution age after all execution-row lock waits have
-            // completed: if the clock regressed while waiting on a row lock,
-            // fail closed with RetentionPlanStale so the transaction rolls back.
-            let now_after_delete = self.repository.clock.now();
-            let Some(cutoff_after_millis) =
-                purge_cutoff_millis(now_after_delete, plan.request().minimum_age())?
-            else {
-                return Err(RepositoryError::RetentionPlanStale);
-            };
-            let cutoff_after_micros = cutoff_after_millis
-                .checked_mul(1_000)
-                .ok_or(RepositoryError::Unavailable)?;
-            if max_deleted_updated_us.is_some_and(|updated_us| updated_us > cutoff_after_micros) {
-                return Err(RepositoryError::RetentionPlanStale);
-            }
-            let orphaned_requests = self
-                .purge_delete(
-                    "DELETE FROM oxide_batch.ob_operator_request \
-                     WHERE job_execution_id IS NULL AND job_instance_id = ANY($1) \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM oxide_batch.ob_job_execution execution \
-                         WHERE execution.job_instance_id \
-                           = oxide_batch.ob_operator_request.job_instance_id)",
-                    &instances,
-                )
-                .await?;
-            // Retention audit outlives the instance it protected, so its
-            // reference is cleared rather than cascading the row away.
-            sqlx::query(
-                "UPDATE oxide_batch.ob_retention_action SET job_instance_id = NULL \
-                 WHERE job_instance_id = ANY($1) AND NOT EXISTS ( \
-                   SELECT 1 FROM oxide_batch.ob_job_execution execution \
-                   WHERE execution.job_instance_id \
-                     = oxide_batch.ob_retention_action.job_instance_id)",
-            )
-            .bind(&instances)
-            .execute(&mut **self.transaction()?)
-            .await
-            .map_err(|_| RepositoryError::Unavailable)?;
-            let job_instances = self
-                .purge_delete(
-                    "DELETE FROM oxide_batch.ob_job_instance WHERE id = ANY($1) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_execution execution \
-                       WHERE execution.job_instance_id = oxide_batch.ob_job_instance.id) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_nested_job_link link \
-                       WHERE link.parent_job_instance_id = oxide_batch.ob_job_instance.id \
-                          OR link.child_job_instance_id = oxide_batch.ob_job_instance.id) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
-                       WHERE lineage.target_job_instance_id = oxide_batch.ob_job_instance.id)",
-                    &instances,
-                )
-                .await?;
-            Ok(PurgeCounts::new(
-                flow_decisions,
-                recovery_decisions,
-                operator_requests.saturating_add(orphaned_requests),
-                step_partitions,
-                step_executions,
-                job_executions,
-                job_instances,
-            ))
         })
     }
 

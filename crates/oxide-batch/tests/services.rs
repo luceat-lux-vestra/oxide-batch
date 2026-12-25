@@ -21,13 +21,15 @@ use oxide_batch::{
     ActorRef, BatchStatus, Clock, ComponentRevision, DefinitionIdentity, DefinitionNodeUpgrade,
     DefinitionRevision, DefinitionStateKind, DefinitionStateTransform, DefinitionStateTransformId,
     DefinitionUpgrade, DefinitionUpgradeExecution, DefinitionUpgradeKey, DefinitionUpgradeRevision,
-    ExecutionVersion, FailureCategory, FailureId, FailureSummary, InMemoryExplorer,
-    InMemoryJobRepository, JobInstanceId, JobInstanceKey, JobName, JobOperator, JobParameter,
-    JobParameters, JobRepository, LifecycleTransition, MonotonicClock, MonotonicInstant, NodeId,
-    OperationId, OperatorAction, OperatorError, OperatorOutcomeClass, OperatorRecordDraft,
-    OperatorRejection, OperatorRequest, OwnerToken, ParameterName, ParameterRole, ParameterValue,
-    ReasonCode, RecoveryDirective, RecoveryProposer, RepositoryError, RequestField,
-    RequestFieldError, StateSchemaId, StateSchemaVersion, StepDefinitionUpgrade, StepName,
+    ExecutionVersion, ExplorerRepository, FailureCategory, FailureId, FailureSummary,
+    InMemoryExplorer, InMemoryJobRepository, JobInstanceId, JobInstanceKey, JobName, JobOperator,
+    JobParameter, JobParameters, JobRepository, LifecycleTransition, MonotonicClock,
+    MonotonicInstant, NodeId, OperationId, OperatorAction, OperatorError, OperatorOutcomeClass,
+    OperatorRecordDraft, OperatorRejection, OperatorRequest, OwnerToken, ParameterName,
+    ParameterRole, ParameterValue, PurgeBatchBound, PurgePlanRequest, ReasonCode,
+    RecoveryDirective, RecoveryProposer, RepositoryError, RequestField, RequestFieldError,
+    RetentionError, RetentionService, StateSchemaId, StateSchemaVersion, StepDefinitionUpgrade,
+    StepName, TerminalStatusSet,
 };
 
 #[derive(Debug)]
@@ -931,4 +933,86 @@ impl oxide_batch::RepositoryUnitOfWork for FaultingUnit<'_> {
     {
         self.inner.rollback()
     }
+}
+
+#[test]
+fn memory_purge_age_uses_stored_update_time_matching_projection() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let explorer = InMemoryExplorer::new(&repository);
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_purge_stop_age")?;
+    let key = key_named(job.as_str(), "stop-age")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let mut setup = block_on(repository.begin())?;
+    let instance = block_on(setup.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let created = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let started = block_on(setup.transition_job_execution(
+        created.id(),
+        created.version(),
+        LifecycleTransition::new(BatchStatus::Started, clock.now()),
+    ))?;
+    let completed = block_on(setup.transition_job_execution(
+        started.id(),
+        started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, clock.now()),
+    ))?;
+    block_on(setup.commit())?;
+
+    // Advance past minimum_age and capture an eligible purge plan.
+    clock.advance(Duration::from_hours(2));
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let plan = block_on(retention.plan_purge(&request))?;
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(plan.candidates()[0].job_execution_id(), completed.id());
+
+    // Direct request_execution_stop advances execution_updated_at (projection time).
+    let stop_time = clock.now();
+    let actor = ActorRef::new("operator:one")?;
+    let mut stop_unit = block_on(repository.begin())?;
+    block_on(stop_unit.request_execution_stop(
+        completed.id(),
+        completed.version(),
+        &actor,
+        stop_time,
+    ))?;
+    block_on(stop_unit.commit())?;
+
+    let projection =
+        block_on(explorer.execution(completed.id()))?.ok_or(RepositoryError::Unavailable)?;
+    assert_eq!(projection.updated_at(), stop_time);
+
+    // Survey and apply must both agree with the projection's updated_at.
+    let resampled = block_on(retention.plan_purge(&request))?;
+    assert_eq!(resampled.candidates(), []);
+
+    let apply_result = block_on(retention.apply_purge(
+        OperationId::new("stop-age-apply")?,
+        actor,
+        ReasonCode::new("AGE_CHECK")?,
+        &plan,
+    ));
+    assert!(matches!(
+        apply_result,
+        Err(RetentionError::RetentionPlanStale)
+    ));
+    assert!(block_on(explorer.execution(completed.id()))?.is_some());
+    Ok(())
 }

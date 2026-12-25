@@ -3849,6 +3849,68 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
             "rolled-back purge must preserve execution, step, and instance rows"
         );
 
+        // Direct RepositoryUnitOfWork caller: even if the caller commits after
+        // apply_purge returns RetentionPlanStale, the savepoint rollback keeps
+        // execution, step, and instance rows intact.
+        clock.set(t1);
+        let mut locker_uow = pool.begin().await?;
+        sqlx::query("SELECT id FROM oxide_batch.ob_job_execution WHERE id = $1 FOR UPDATE")
+            .bind(i64::try_from(exec.id().get())?)
+            .fetch_one(&mut *locker_uow)
+            .await?;
+
+        let repo_uow = repo.clone();
+        let plan_uow = plan.clone();
+        let uow_handle = tokio::spawn(async move {
+            let mut unit = repo_uow.begin().await?;
+            let result = unit.apply_purge(&plan_uow).await;
+            let commit_result = unit.commit().await;
+            Ok::<_, RepositoryError>((result, commit_result))
+        });
+
+        wait_for_lock_waiter(&pool, "DELETE FROM oxide_batch.ob_job_execution").await?;
+        clock.set(t_regressed);
+        locker_uow.rollback().await?;
+
+        let (apply_err, commit_ok) = uow_handle.await??;
+        assert!(
+            matches!(apply_err, Err(RepositoryError::RetentionPlanStale)),
+            "expected direct uow RetentionPlanStale, got {apply_err:?}"
+        );
+        commit_ok?;
+
+        let exec_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oxide_batch.ob_job_execution WHERE id = $1)",
+        )
+        .bind(i64::try_from(exec.id().get())?)
+        .fetch_one(&pool)
+        .await?;
+        let step_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oxide_batch.ob_step_execution WHERE id = $1)",
+        )
+        .bind(i64::try_from(step.id().get())?)
+        .fetch_one(&pool)
+        .await?;
+        let inst_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oxide_batch.ob_job_instance WHERE id = $1)",
+        )
+        .bind(i64::try_from(instance.id().get())?)
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            exec_exists && step_exists && inst_exists,
+            "committing unit after RetentionPlanStale must preserve execution, step, and instance rows"
+        );
+
+        // Once the clock is eligible again, a fresh apply_purge commits cleanly.
+        clock.set(t1);
+        let mut ok_unit = repo.begin().await?;
+        let ok_counts = ok_unit.apply_purge(&plan).await?;
+        ok_unit.commit().await?;
+        assert_eq!(ok_counts.job_executions(), 1);
+        assert_eq!(ok_counts.step_executions(), 1);
+        assert_eq!(ok_counts.job_instances(), 1);
+
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
         pool.close().await;

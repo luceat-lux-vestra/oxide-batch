@@ -1398,6 +1398,14 @@ impl InMemoryUnitOfWork<'_> {
         })
     }
 
+    fn execution_updated_at(&self, execution: &JobExecution) -> SystemTime {
+        self.staged
+            .execution_updated_at
+            .get(&execution.id())
+            .copied()
+            .unwrap_or_else(|| updated_at(execution))
+    }
+
     fn purge_eligible(&self, request: &PurgePlanRequest, now: SystemTime) -> Vec<PurgeCandidate> {
         let limit = usize::try_from(request.batch().get()).unwrap_or(usize::MAX);
         let mut candidates = Vec::new();
@@ -1428,7 +1436,7 @@ impl InMemoryUnitOfWork<'_> {
             for execution in &executions {
                 let status = execution.metadata().status();
                 let age = now
-                    .duration_since(updated_at(execution))
+                    .duration_since(self.execution_updated_at(execution))
                     .unwrap_or(Duration::ZERO);
                 if request.statuses().contains(status)
                     && age >= request.minimum_age()
@@ -4361,7 +4369,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .ok_or(RepositoryError::RetentionPlanStale)?;
                 let status = execution.metadata().status();
                 let age = now
-                    .duration_since(updated_at(execution))
+                    .duration_since(self.execution_updated_at(execution))
                     .unwrap_or(Duration::ZERO);
                 if execution.job_instance_id() != candidate.job_instance_id()
                     || instance.key().job_name() != plan.request().job_name()
