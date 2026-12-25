@@ -3489,15 +3489,12 @@ fn shared_service_contract_passes_on_postgres_retention_least_privilege_role_app
             Arc::new(FixedClock(t0)),
         )
         .await?;
-        let (_purged_inst, purged_exec) =
-            seed_completed_execution_at(&runtime_repo, JOB, "purge-me", t0).await?;
-        let (held_inst, _held_exec) =
-            seed_completed_execution_at(&runtime_repo, JOB, "hold-me", t0).await?;
-
-        // Seed an atomic Stopped (step S1) -> Completed chain with internal
-        // scope provenance referencing both E1 (JobParameter) and S1
-        // (StepContext) to prove owner-first wave deletion cascades provenance
-        // and succeeds under `oxide_batch_m5_retention` with no extra grants.
+        // Seed the oversized atomic Stopped (step S1) -> Completed chain FIRST
+        // (lower job_instance_id than `purged_exec`) with internal scope
+        // provenance referencing both E1 (JobParameter) and S1 (StepContext)
+        // so batch=1 genuinely proves skipping an earlier oversized chain and
+        // owner-first wave deletion cascades provenance under
+        // `oxide_batch_m5_retention` with no extra grants.
         let tenant = ParameterName::new("tenant")?;
         let mut chain_params = JobParameters::new();
         chain_params.insert(
@@ -3609,6 +3606,12 @@ fn shared_service_contract_passes_on_postgres_retention_least_privilege_role_app
             )
             .await?;
         chain_unit.commit().await?;
+
+        let (purged_inst, purged_exec) =
+            seed_completed_execution_at(&runtime_repo, JOB, "purge-me", t0).await?;
+        assert!(chain_inst.id() < purged_inst.id());
+        let (held_inst, _held_exec) =
+            seed_completed_execution_at(&runtime_repo, JOB, "hold-me", t0).await?;
         runtime_repo.close().await?;
 
         let retention_role_url =
@@ -4146,6 +4149,175 @@ fn shared_service_contract_passes_on_postgres_retention_excludes_cyclic_provenan
         .fetch_one(&pool)
         .await?;
         assert_eq!(remaining, 2);
+
+        repo.close().await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+        pool.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_after_skipped_atomic_group()
+-> Result<(), Box<dyn Error>> {
+    const JOB: &str = "pg_754_cap_fill";
+    const OP_PREFIX: &str = "pg754-cf-";
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_hours(2);
+        let seed_repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let job_name = JobName::new(JOB)?;
+        let def = DefinitionIdentity::tasklet(
+            &job_name,
+            &StepName::new("only")?,
+            DefinitionRevision::new("v1")?,
+            &ComponentRevision::new("tasklet-1")?,
+        )?;
+        let run_param = ParameterName::new("run")?;
+
+        // Instance 1: 2 eligible Stopped executions (non-atomic, size 2).
+        let mut p1 = JobParameters::new();
+        p1.insert(
+            run_param.clone(),
+            JobParameter::new(ParameterValue::string("g1")?, ParameterRole::Identifying),
+        )?;
+        let mut unit = seed_repo.begin().await?;
+        let i1 = unit
+            .select_or_create_job_instance(&JobInstanceKey::new(job_name.clone(), &p1))
+            .await?
+            .instance()
+            .clone();
+        let g1_e1 = unit
+            .create_job_execution_with_definition_and_parameters(i1.id(), &def, &p1)
+            .await?;
+        let g1_e1 = unit
+            .transition_job_execution(
+                g1_e1.id(),
+                g1_e1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let g1_e1 = unit
+            .transition_job_execution(
+                g1_e1.id(),
+                g1_e1.version(),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
+            )
+            .await?;
+        let g1_e2 = unit
+            .create_job_execution_with_definition_and_parameters(i1.id(), &def, &p1)
+            .await?;
+        let g1_e2 = unit
+            .transition_job_execution(
+                g1_e2.id(),
+                g1_e2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let g1_e2 = unit
+            .transition_job_execution(
+                g1_e2.id(),
+                g1_e2.version(),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
+            )
+            .await?;
+
+        // Instance 2: 2 eligible executions Failed -> Completed (atomic, size 2).
+        let mut p2 = JobParameters::new();
+        p2.insert(
+            run_param,
+            JobParameter::new(ParameterValue::string("g2")?, ParameterRole::Identifying),
+        )?;
+        let i2 = unit
+            .select_or_create_job_instance(&JobInstanceKey::new(job_name.clone(), &p2))
+            .await?
+            .instance()
+            .clone();
+        let g2_e1 = unit
+            .create_job_execution_with_definition_and_parameters(i2.id(), &def, &p2)
+            .await?;
+        let g2_e1 = unit
+            .transition_job_execution(
+                g2_e1.id(),
+                g2_e1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let g2_e1 = unit
+            .transition_job_execution(
+                g2_e1.id(),
+                g2_e1.version(),
+                LifecycleTransition::failed(
+                    t0,
+                    FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+                ),
+            )
+            .await?;
+        let g2_e2 = unit
+            .create_job_execution_with_definition_and_parameters(i2.id(), &def, &p2)
+            .await?;
+        let g2_e2 = unit
+            .transition_job_execution(
+                g2_e2.id(),
+                g2_e2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let g2_e2 = unit
+            .transition_job_execution(
+                g2_e2.id(),
+                g2_e2.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        unit.commit().await?;
+
+        // Instance 3: 1 eligible Completed execution (standalone, size 1).
+        let (i3, g3_e1) = seed_completed_execution_at(&seed_repo, JOB, "g3", t0).await?;
+        assert!(i1.id() < i2.id() && i2.id() < i3.id());
+        seed_repo.close().await?;
+
+        let repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t1)),
+        )
+        .await?;
+        let retention = RetentionService::new(repo.clone(), Arc::new(FixedClock(t1)));
+        let req = PurgePlanRequest::new(
+            job_name,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(3)?,
+        )?;
+        let plan = retention.plan_purge(&req).await?;
+        let ids = plan
+            .candidates()
+            .iter()
+            .map(PurgeCandidate::job_execution_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3, "expected [g1_e1, g1_e2, g3_e1], got {ids:?}");
+        assert!(ids.contains(&g1_e1.id()));
+        assert!(ids.contains(&g1_e2.id()));
+        assert!(ids.contains(&g3_e1.id()));
+        assert!(!ids.contains(&g2_e1.id()));
+        assert!(!ids.contains(&g2_e2.id()));
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;

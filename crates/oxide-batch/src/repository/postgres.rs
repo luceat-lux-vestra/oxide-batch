@@ -7007,28 +7007,48 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                  ), \
                  eligible_instances AS ( \
                    SELECT job_instance_id, \
-                          count(*) AS group_size, \
+                          count(*)::bigint AS group_size, \
                           bool_or(atomic_group) AS atomic_group \
                    FROM final_eligible \
                    GROUP BY job_instance_id \
                  ), \
-                 bounded_instances AS ( \
-                   SELECT job_instance_id, group_size, atomic_group, \
-                          sum(LEAST(group_size, $4)) OVER ( \
-                            ORDER BY job_instance_id \
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING \
-                          ) AS prior_rows \
+                 ordered_instances AS ( \
+                   SELECT row_number() OVER (ORDER BY job_instance_id) AS seq, \
+                          job_instance_id, group_size, atomic_group \
                    FROM eligible_instances \
                    WHERE NOT atomic_group OR group_size <= $4 \
                  ), \
+                 walk_instances(seq, job_instance_id, atomic_group, used_rows, take_rows) AS ( \
+                   SELECT oi.seq, oi.job_instance_id, oi.atomic_group, \
+                          LEAST(oi.group_size, $4)::bigint, \
+                          LEAST(oi.group_size, $4)::bigint \
+                   FROM ordered_instances oi \
+                   WHERE oi.seq = 1 \
+                   UNION ALL \
+                   SELECT oi.seq, oi.job_instance_id, oi.atomic_group, \
+                          CASE \
+                            WHEN oi.atomic_group AND w.used_rows + oi.group_size > $4 \
+                              THEN w.used_rows \
+                            ELSE LEAST(w.used_rows + oi.group_size, $4)::bigint \
+                          END, \
+                          CASE \
+                            WHEN oi.atomic_group AND w.used_rows + oi.group_size > $4 \
+                              THEN 0::bigint \
+                            ELSE LEAST(oi.group_size, $4 - w.used_rows)::bigint \
+                          END \
+                   FROM walk_instances w \
+                   JOIN ordered_instances oi ON oi.seq = w.seq + 1 \
+                   WHERE w.used_rows < $4 \
+                 ), \
                  picked_instances AS ( \
-                   SELECT job_instance_id \
-                   FROM bounded_instances \
-                   WHERE COALESCE(prior_rows, 0) < $4 \
+                   SELECT job_instance_id, take_rows \
+                   FROM walk_instances \
+                   WHERE take_rows > 0 \
                  ), \
                  ranked_rows AS ( \
                    SELECT fe.job_instance_id, fe.id, fe.version, \
                           fe.restart_of_execution_id, fe.atomic_group, \
+                          pi.take_rows, \
                           row_number() OVER ( \
                             PARTITION BY fe.job_instance_id \
                             ORDER BY fe.id DESC \
@@ -7038,7 +7058,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                  ) \
                  SELECT job_instance_id, id, version, restart_of_execution_id, atomic_group \
                  FROM ranked_rows \
-                 WHERE atomic_group OR rn <= $4 \
+                 WHERE atomic_group OR rn <= take_rows \
                  ORDER BY job_instance_id, id",
             )
             .bind(request.job_name().as_str())
@@ -7266,7 +7286,9 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     {
                         // Fail closed if releasing the savepoint fails so a
                         // subsequent commit cannot persist uncommitted deletes.
-                        self.connection.take();
+                        if let Some(mut connection) = self.connection.take() {
+                            connection.close_on_drop();
+                        }
                         return Err(RepositoryError::Unavailable);
                     }
                     Ok(counts)
@@ -7290,7 +7312,9 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     if !released {
                         // Fail closed if savepoint restoration failed so a
                         // subsequent commit cannot persist partial deletes.
-                        self.connection.take();
+                        if let Some(mut connection) = self.connection.take() {
+                            connection.close_on_drop();
+                        }
                     }
                     Err(error)
                 }
