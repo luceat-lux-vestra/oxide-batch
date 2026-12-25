@@ -1478,21 +1478,6 @@ mod tests {
             )
             .await
             .expect("complete e2");
-            let cyclic_prov = ScopeResolutionProvenance::new(
-                ScopeKind::Job,
-                crate::ScopedComponentId::new("client").expect("comp"),
-                tenant,
-                e1_id,
-                None,
-                ScopeResolutionSource::JobParameter {
-                    job_execution_id: e2_id,
-                    parameter: ParameterName::new("tenant").expect("tenant"),
-                },
-            )
-            .expect("prov");
-            unit.store_scope_resolution_provenance(&[cyclic_prov])
-                .await
-                .expect("store cyclic prov");
             unit.commit().await.expect("commit e2");
 
             // Instance B: standalone Completed E3.
@@ -1530,6 +1515,73 @@ mod tests {
                 PurgeBatchBound::new(10).expect("batch"),
             )
             .expect("req");
+
+            // Plan before the cyclic provenance exists: includes E1, E2, and E3.
+            let stale_plan = retention.plan_purge(&req).await.expect("stale plan");
+            assert!(
+                stale_plan
+                    .candidates()
+                    .iter()
+                    .any(|c| c.job_execution_id() == e1_id)
+            );
+            assert!(
+                stale_plan
+                    .candidates()
+                    .iter()
+                    .any(|c| c.job_execution_id() == e2_id)
+            );
+
+            // Insert cyclic E1-owned provenance citing E2 after planning.
+            let mut cyc_unit = repository.begin().await.expect("begin cyc");
+            let cyclic_prov = ScopeResolutionProvenance::new(
+                ScopeKind::Job,
+                crate::ScopedComponentId::new("client").expect("comp"),
+                tenant,
+                e1_id,
+                None,
+                ScopeResolutionSource::JobParameter {
+                    job_execution_id: e2_id,
+                    parameter: ParameterName::new("tenant").expect("tenant"),
+                },
+            )
+            .expect("prov");
+            cyc_unit
+                .store_scope_resolution_provenance(&[cyclic_prov])
+                .await
+                .expect("store cyclic prov");
+            cyc_unit.commit().await.expect("commit cyc");
+
+            // Applying the pre-cycle plan must fail closed with RetentionPlanStale.
+            let apply_err = retention
+                .apply_purge(
+                    crate::OperationId::new("cyc-stale-apply").expect("op"),
+                    crate::ActorRef::new("operator:cyc").expect("actor"),
+                    crate::ReasonCode::new("CYCLIC_STALE").expect("reason"),
+                    &stale_plan,
+                )
+                .await;
+            assert!(matches!(
+                apply_err,
+                Err(crate::RetentionError::RetentionPlanStale)
+            ));
+            let mut check = repository.begin().await.expect("check");
+            assert!(
+                check
+                    .get_job_execution(e1_id)
+                    .await
+                    .expect("get e1")
+                    .is_some()
+            );
+            assert!(
+                check
+                    .get_job_execution(e2_id)
+                    .await
+                    .expect("get e2")
+                    .is_some()
+            );
+            check.rollback().await.expect("rollback check");
+
+            // Replanning excludes cyclic {E1, E2} and selects only E3.
             let survey = retention.plan_purge(&req).await.expect("plan");
             assert_eq!(survey.candidates().len(), 1);
             assert_eq!(survey.candidates()[0].job_execution_id(), e3_id);

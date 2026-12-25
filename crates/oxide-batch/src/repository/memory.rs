@@ -1398,6 +1398,47 @@ impl InMemoryUnitOfWork<'_> {
         })
     }
 
+    fn acyclic_subset(
+        nodes: &BTreeSet<JobExecutionId>,
+        blocked_by: &BTreeMap<JobExecutionId, Vec<JobExecutionId>>,
+    ) -> BTreeSet<JobExecutionId> {
+        let mut in_degree: BTreeMap<JobExecutionId, usize> =
+            nodes.iter().map(|id| (*id, 0)).collect();
+        let mut edges: BTreeMap<JobExecutionId, Vec<JobExecutionId>> = BTreeMap::new();
+        let mut seen_edges = BTreeSet::new();
+        for &blocker in nodes {
+            if let Some(targets) = blocked_by.get(&blocker) {
+                for &blocked in targets {
+                    if nodes.contains(&blocked) && seen_edges.insert((blocker, blocked)) {
+                        edges.entry(blocker).or_default().push(blocked);
+                        if let Some(deg) = in_degree.get_mut(&blocked) {
+                            *deg += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut queue: VecDeque<JobExecutionId> = in_degree
+            .iter()
+            .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+            .collect();
+        let mut acyclic = BTreeSet::new();
+        while let Some(node) = queue.pop_front() {
+            acyclic.insert(node);
+            if let Some(targets) = edges.get(&node) {
+                for &blocked in targets {
+                    if let Some(deg) = in_degree.get_mut(&blocked) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push_back(blocked);
+                        }
+                    }
+                }
+            }
+        }
+        acyclic
+    }
+
     fn execution_updated_at(&self, execution: &JobExecution) -> SystemTime {
         self.staged
             .execution_updated_at
@@ -1531,41 +1572,7 @@ impl InMemoryUnitOfWork<'_> {
 
             // Exclude any cyclic dependency nodes (and nodes blocked by them)
             // inside `selected` via Kahn's O(N + E) topological sweep.
-            let mut in_degree: BTreeMap<JobExecutionId, usize> =
-                selected.iter().map(|id| (*id, 0)).collect();
-            let mut selected_edges: BTreeMap<JobExecutionId, Vec<JobExecutionId>> = BTreeMap::new();
-            let mut seen_edges = BTreeSet::new();
-            for &blocker in &selected {
-                if let Some(targets) = delete_dep_blocked_by.get(&blocker) {
-                    for &blocked in targets {
-                        if selected.contains(&blocked) && seen_edges.insert((blocker, blocked)) {
-                            selected_edges.entry(blocker).or_default().push(blocked);
-                            if let Some(deg) = in_degree.get_mut(&blocked) {
-                                *deg += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut kahn_queue: VecDeque<JobExecutionId> = in_degree
-                .iter()
-                .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
-                .collect();
-            let mut acyclic = BTreeSet::new();
-            while let Some(node) = kahn_queue.pop_front() {
-                acyclic.insert(node);
-                if let Some(targets) = selected_edges.get(&node) {
-                    for &blocked in targets {
-                        if let Some(deg) = in_degree.get_mut(&blocked) {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                kahn_queue.push_back(blocked);
-                            }
-                        }
-                    }
-                }
-            }
-            selected = acyclic;
+            selected = Self::acyclic_subset(&selected, &delete_dep_blocked_by);
 
             // Fixed-point closure via O(N + E) work queue: propagate exclusions
             // from any kept/cyclic/external execution across restart and scope
@@ -4601,6 +4608,68 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 {
                     return Err(RepositoryError::RetentionPlanStale);
                 }
+            }
+            // Verify the candidate batch has an acyclic owner-first/leaf-first
+            // deletion order before mutating any state (matching PostgreSQL's
+            // wave-loop stale check).
+            let mut batch_dep_blocked_by: BTreeMap<JobExecutionId, Vec<JobExecutionId>> =
+                BTreeMap::new();
+            for (child, parent) in self
+                .staged
+                .restart_sources
+                .iter()
+                .chain(self.staged.upgrade_sources.iter())
+            {
+                if batch_ids.contains(child) && batch_ids.contains(parent) {
+                    batch_dep_blocked_by
+                        .entry(*child)
+                        .or_default()
+                        .push(*parent);
+                }
+            }
+            for provenance in self.staged.scope_resolution_provenance.values() {
+                let owner = provenance.owner_job_execution_id();
+                if !batch_ids.contains(&owner) {
+                    continue;
+                }
+                let source_exec = match provenance.source() {
+                    ScopeResolutionSource::JobParameter {
+                        job_execution_id, ..
+                    }
+                    | ScopeResolutionSource::JobContext {
+                        job_execution_id, ..
+                    }
+                    | ScopeResolutionSource::Framework {
+                        job_execution_id, ..
+                    } => Some(*job_execution_id),
+                    ScopeResolutionSource::StepContext {
+                        step_execution_id: Some(step_id),
+                        ..
+                    } => Some(
+                        self.staged
+                            .step_executions
+                            .get(step_id)
+                            .ok_or(RepositoryError::RetentionPlanStale)?
+                            .job_execution_id(),
+                    ),
+                    ScopeResolutionSource::StepContext {
+                        step_execution_id: None,
+                        ..
+                    } => None,
+                    _ => return Err(RepositoryError::RetentionPlanStale),
+                };
+                if let Some(source_exec) = source_exec
+                    && source_exec != owner
+                    && batch_ids.contains(&source_exec)
+                {
+                    batch_dep_blocked_by
+                        .entry(owner)
+                        .or_default()
+                        .push(source_exec);
+                }
+            }
+            if Self::acyclic_subset(&batch_ids, &batch_dep_blocked_by).len() != batch_ids.len() {
+                return Err(RepositoryError::RetentionPlanStale);
             }
             let counts = self.purge_counts(plan.candidates());
             for candidate in plan.candidates() {
