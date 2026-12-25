@@ -4740,6 +4740,42 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 return Err(RepositoryError::RetentionPlanStale);
             }
             let counts = self.purge_counts(plan.candidates());
+            // Clear surviving flow decisions' `reused_decision_id` citations
+            // pointing at purged decisions, matching PostgreSQL's apply_purge.
+            let mut removed_decision_ids = BTreeSet::new();
+            for candidate in plan.candidates() {
+                if let Some(decision_ids) = self
+                    .staged
+                    .flow_decisions_by_job
+                    .get(&candidate.job_execution_id())
+                {
+                    removed_decision_ids.extend(decision_ids.iter().copied());
+                }
+            }
+            if !removed_decision_ids.is_empty() {
+                for decision in self.staged.flow_decisions.values_mut() {
+                    if !batch_ids.contains(&decision.job_execution_id())
+                        && decision
+                            .reused_decision_id()
+                            .is_some_and(|reused| removed_decision_ids.contains(&reused))
+                    {
+                        *decision = FlowDecision::new(
+                            decision.id(),
+                            decision.job_execution_id(),
+                            decision.sequence(),
+                            decision.source_node_id().clone(),
+                            decision.source_step_execution_id(),
+                            decision.kind(),
+                            decision.observed_outcome().clone(),
+                            decision.target().clone(),
+                            *decision.plan_fingerprint(),
+                            *decision.input_digest(),
+                            None,
+                            decision.decided_at(),
+                        );
+                    }
+                }
+            }
             for candidate in plan.candidates() {
                 let execution_id = candidate.job_execution_id();
                 for decision_id in self
