@@ -1,5 +1,7 @@
 //! Public domain-value, identity, execution-record, and redaction contracts.
 
+use std::fmt::Debug;
+use std::str::FromStr;
 use std::time::{Duration, UNIX_EPOCH};
 
 use oxide_batch::{
@@ -83,6 +85,102 @@ fn validated_names_and_ids_reject_invalid_construction() -> Result<(), DomainErr
     let step_execution_id = StepExecutionId::new(7)?;
     assert_eq!(instance_id.get(), execution_id.get());
     assert_eq!(execution_id.get(), step_execution_id.get());
+
+    Ok(())
+}
+
+fn assert_name_parse_parity<T>(
+    constructor: impl Fn(&str) -> Result<T, DomainError>,
+    kind: NameKind,
+    max_bytes: usize,
+) where
+    T: FromStr<Err = DomainError>
+        + for<'a> TryFrom<&'a str, Error = DomainError>
+        + TryFrom<String, Error = DomainError>
+        + AsRef<str>
+        + Debug
+        + PartialEq,
+{
+    let ascii_limit = "a".repeat(max_bytes);
+    let utf8_limit = "é".repeat(max_bytes / 2);
+    for value in ["valid", "a b", "éclair", &ascii_limit, &utf8_limit] {
+        let expected = constructor(value);
+        assert!(matches!(&expected, Ok(name) if name.as_ref() == value));
+        assert_eq!(value.parse::<T>(), expected);
+        assert_eq!(T::try_from(value), expected);
+        assert_eq!(T::try_from(value.to_owned()), expected);
+    }
+
+    let ascii_over = "x".repeat(max_bytes + 1);
+    let utf8_over = format!("{utf8_limit}x");
+    for (value, error) in [
+        ("", DomainError::EmptyName { kind }),
+        (
+            " leading",
+            DomainError::NameHasSurroundingWhitespace { kind },
+        ),
+        (
+            "trailing ",
+            DomainError::NameHasSurroundingWhitespace { kind },
+        ),
+        (
+            "é\0z",
+            DomainError::NameContainsControl {
+                kind,
+                character_index: 1,
+            },
+        ),
+        (&ascii_over, DomainError::NameTooLong { kind, max_bytes }),
+        (&utf8_over, DomainError::NameTooLong { kind, max_bytes }),
+    ] {
+        assert_eq!(constructor(value), Err(error.clone()));
+        assert_eq!(value.parse::<T>(), Err(error.clone()));
+        assert_eq!(T::try_from(value), Err(error.clone()));
+        assert_eq!(T::try_from(value.to_owned()), Err(error));
+    }
+}
+
+#[test]
+fn name_from_str_preserves_existing_conversions_and_validation() {
+    assert_name_parse_parity(|value| JobName::new(value), NameKind::Job, 128);
+    assert_name_parse_parity(|value| StepName::new(value), NameKind::Step, 128);
+    assert_name_parse_parity(|value| ParameterName::new(value), NameKind::Parameter, 128);
+    assert_name_parse_parity(|value| ExitCode::new(value), NameKind::ExitCode, 64);
+}
+
+#[test]
+fn parameter_value_from_str_preserves_literal_string_and_redaction() -> Result<(), DomainError> {
+    let ascii_limit = "s".repeat(65_536);
+    let utf8_limit = "é".repeat(32_768);
+    for value in [
+        "",
+        "42",
+        "true",
+        "  value  ",
+        "é\0\n",
+        &ascii_limit,
+        &utf8_limit,
+    ] {
+        let parsed = value.parse::<ParameterValue>()?;
+        assert_eq!(parsed, ParameterValue::string(value)?);
+        assert_eq!(parsed, ParameterValue::try_from(value)?);
+        assert_eq!(parsed, ParameterValue::try_from(value.to_owned())?);
+        assert_eq!(parsed.kind(), ParameterValueKind::String);
+        assert_eq!(parsed.as_str(), Some(value));
+        assert_eq!(parsed.as_i64(), None);
+        assert_eq!(parsed.as_u64(), None);
+        assert_eq!(parsed.as_bool(), None);
+        assert_eq!(parsed.to_string(), "<redacted>");
+        assert_eq!(format!("{parsed:?}"), "String(<redacted>)");
+    }
+
+    for value in ["s".repeat(65_537), format!("{utf8_limit}x")] {
+        let expected = Err(DomainError::ParameterStringTooLong { max_bytes: 65_536 });
+        assert_eq!(ParameterValue::string(value.as_str()), expected);
+        assert_eq!(value.parse::<ParameterValue>(), expected);
+        assert_eq!(ParameterValue::try_from(value.as_str()), expected);
+        assert_eq!(ParameterValue::try_from(value), expected);
+    }
 
     Ok(())
 }

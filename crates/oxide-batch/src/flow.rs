@@ -2218,312 +2218,6 @@ impl FlowRuntimeError {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod uncertainty_priority_tests {
-    use super::*;
-
-    #[test]
-    fn joined_partition_diagnostic_survives_existing_parallel_uncertainty() {
-        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
-        let primary = FlowRuntimeError::UnresolvedPartitionOutcome {
-            step_execution_id: id,
-        };
-        let secondary = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-        let diagnostic = FlowFailure::CustomLeafState {
-            node: NodeId::new("joined-worker").expect("fixture node"),
-        };
-        let combined = FlowRuntimeError::merge_parallel_error(Some(secondary), primary);
-        assert!(combined.carries_confirmed_unknown());
-        assert!(combined.unknown_diagnostic().is_none());
-
-        let with_joined_diagnostic = combined
-            .clone()
-            .with_partition_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
-
-        assert!(with_joined_diagnostic.carries_confirmed_unknown());
-        assert_eq!(
-            with_joined_diagnostic.unknown_diagnostic(),
-            Some(&diagnostic)
-        );
-        assert!(matches!(
-            with_joined_diagnostic,
-            FlowRuntimeError::ParallelChildUnknown { cause, .. } if *cause == combined
-        ));
-    }
-
-    #[test]
-    fn joined_partition_diagnostic_does_not_replace_already_preserved_evidence() {
-        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
-        let diagnostic = |name| FlowFailure::CustomLeafState {
-            node: NodeId::new(name).expect("fixture node"),
-        };
-        let plain = FlowRuntimeError::UnresolvedPartitionOutcome {
-            step_execution_id: id,
-        };
-        assert_eq!(plain.clone().with_partition_unknown_diagnostic(None), plain);
-
-        let enriched = plain.with_partition_unknown_diagnostic(Some(Box::new(diagnostic("first"))));
-        assert!(matches!(
-            enriched,
-            FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic { step_execution_id, .. }
-                if step_execution_id == id
-        ));
-        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic("first")));
-        assert_eq!(
-            enriched
-                .clone()
-                .with_partition_unknown_diagnostic(Some(Box::new(diagnostic("later")))),
-            enriched
-        );
-    }
-
-    #[test]
-    fn joined_split_diagnostic_survives_confirmed_nested_launch_uncertainty() {
-        let job_id = JobExecutionId::new(1).expect("nonzero fixture ID");
-        let step_id = StepExecutionId::new(2).expect("nonzero fixture ID");
-        let nested = FlowRuntimeError::NestedLaunchUncertainty {
-            cause: Box::new(crate::LaunchError::UnknownJobFinalization {
-                job_execution_id: job_id,
-                step_execution_id: step_id,
-                cause: Box::new(crate::LaunchError::Repository(RepositoryError::Unavailable)),
-            }),
-        };
-        assert!(nested.carries_confirmed_unknown());
-        assert!(nested.unknown_diagnostic().is_none());
-        assert_eq!(nested.clone().with_split_unknown_diagnostic(None), nested);
-
-        let diagnostic = FlowFailure::CustomLeafState {
-            node: NodeId::new("joined-branch").expect("fixture node"),
-        };
-        let enriched = nested
-            .clone()
-            .with_split_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
-        assert!(enriched.carries_confirmed_unknown());
-        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic));
-        assert!(matches!(
-            enriched,
-            FlowRuntimeError::SplitSiblingUnknown { ref sibling, .. } if sibling.as_ref() == &nested
-        ));
-
-        let later = FlowFailure::CustomLeafState {
-            node: NodeId::new("later-branch").expect("fixture node"),
-        };
-        assert_eq!(
-            enriched
-                .clone()
-                .with_split_unknown_diagnostic(Some(Box::new(later))),
-            enriched
-        );
-    }
-
-    #[test]
-    fn priority_zero_parallel_merge_preserves_retirement_failure_in_either_order() {
-        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
-        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
-            node: NodeId::new("leaf").expect("fixture node"),
-            error: crate::FaultStateError::Unavailable,
-            sibling: Box::new(ordinary.clone()),
-        };
-        for (first, second) in [
-            (ordinary.clone(), retirement.clone()),
-            (retirement.clone(), ordinary),
-        ] {
-            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-            assert_eq!(merged, retirement);
-        }
-    }
-
-    #[test]
-    fn uncertainty_retains_priority_zero_retirement_failure_as_secondary_in_either_order() {
-        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
-        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
-            node: NodeId::new("leaf").expect("fixture node"),
-            error: crate::FaultStateError::Unavailable,
-            sibling: Box::new(ordinary),
-        };
-        let confirmed_unknown = FlowRuntimeError::UnresolvedPartitionOutcome {
-            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
-        };
-        let commit_unknown = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-
-        for uncertain in [confirmed_unknown, commit_unknown] {
-            let expected = FlowRuntimeError::ParallelUncertainty {
-                primary: Box::new(uncertain.clone()),
-                secondary: Box::new(retirement.clone()),
-            };
-            for (first, second) in [
-                (uncertain.clone(), retirement.clone()),
-                (retirement.clone(), uncertain.clone()),
-            ] {
-                let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-                assert_eq!(merged, expected);
-                assert_eq!(
-                    merged.uncertainty_priority(),
-                    uncertain.uncertainty_priority()
-                );
-                assert_eq!(
-                    merged.carries_confirmed_unknown(),
-                    uncertain.carries_confirmed_unknown()
-                );
-                assert!(merged.carries_retirement_failure());
-            }
-        }
-    }
-
-    #[test]
-    fn split_sibling_unknown_falls_back_to_sibling_diagnostic_when_outer_is_absent() {
-        let sibling_diag = FlowFailure::CustomLeafState {
-            node: NodeId::new("sibling-branch").expect("fixture node"),
-        };
-        let outer_diag = FlowFailure::CustomLeafState {
-            node: NodeId::new("outer-branch").expect("fixture node"),
-        };
-        let sibling = FlowRuntimeError::UnknownStepPersistence {
-            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
-            diagnostic: Some(Box::new(sibling_diag.clone())),
-            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
-        };
-        let without_outer = FlowRuntimeError::SplitSiblingUnknown {
-            diagnostic: None,
-            sibling: Box::new(sibling.clone()),
-        };
-        assert_eq!(without_outer.unknown_diagnostic(), Some(&sibling_diag));
-
-        let with_outer = FlowRuntimeError::SplitSiblingUnknown {
-            diagnostic: Some(Box::new(outer_diag.clone())),
-            sibling: Box::new(sibling),
-        };
-        assert_eq!(with_outer.unknown_diagnostic(), Some(&outer_diag));
-    }
-
-    #[test]
-    fn raw_commit_uncertainty_outranks_ordinary_error_in_either_order() {
-        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
-        for (first, second) in [
-            (ordinary.clone(), uncertain.clone()),
-            (uncertain.clone(), ordinary),
-        ] {
-            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-            assert_eq!(merged, uncertain);
-            assert!(!merged.carries_confirmed_unknown());
-        }
-    }
-
-    #[test]
-    fn unresolved_nested_split_retains_fail_closed_disposition_without_confirming_unknown() {
-        let unresolved = FlowRuntimeError::SplitSiblingUnresolved {
-            sibling: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
-        };
-        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-        for (first, second) in [
-            (unresolved.clone(), uncertain.clone()),
-            (uncertain.clone(), unresolved.clone()),
-        ] {
-            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-            assert!(merged.requires_unresolved_nested_finalization());
-            assert!(!merged.carries_confirmed_unknown());
-        }
-    }
-
-    #[test]
-    fn split_selection_retains_unknown_diagnostic_and_failed_precedence() {
-        let node = NodeId::new("leaf").expect("fixture node");
-        let diagnostic = FlowFailure::CustomLeafState { node: node.clone() };
-        let blocked = FlowFailure::CustomLeafRetryAdmission {
-            node,
-            error: crate::FaultStateError::StaleReservation,
-        };
-        let branch = |index, status, flow_failure| SplitBranchRun {
-            index,
-            confirmed_unknown: status == BatchStatus::Unknown,
-            status,
-            exit_status: ExitStatus::unknown(),
-            failure: None,
-            flow_failure,
-            states: Vec::new(),
-            step_executions: Vec::new(),
-            decisions: Vec::new(),
-            listener_failures: Vec::new(),
-        };
-        let branches = [
-            branch(0, BatchStatus::Unknown, None),
-            branch(1, BatchStatus::Unknown, Some(diagnostic.clone())),
-            branch(2, BatchStatus::Unknown, Some(blocked.clone())),
-            branch(3, BatchStatus::Failed, Some(blocked.clone())),
-        ];
-        let selected =
-            select_split_branch(&branches, BatchStatus::Unknown).expect("an UNKNOWN branch");
-        assert_eq!(selected.index, 1);
-        assert_eq!(selected.flow_failure.as_ref(), Some(&diagnostic));
-
-        let branches = [
-            branch(0, BatchStatus::Failed, Some(diagnostic)),
-            branch(1, BatchStatus::Failed, Some(blocked)),
-        ];
-        assert_eq!(
-            select_split_branch(&branches, BatchStatus::Failed)
-                .expect("a FAILED branch")
-                .index,
-            1
-        );
-        let branches = [
-            branch(0, BatchStatus::Unknown, None),
-            branch(1, BatchStatus::Unknown, None),
-        ];
-        assert_eq!(
-            select_split_branch(&branches, BatchStatus::Unknown)
-                .expect("an UNKNOWN branch")
-                .index,
-            0
-        );
-    }
-
-    #[test]
-    fn reported_unknown_survives_an_unrelated_commit_uncertainty_in_either_order() {
-        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
-        let reported = FlowRuntimeError::UnknownStepPersistence {
-            step_execution_id: id,
-            diagnostic: None,
-            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
-        };
-        let other = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
-        for (first, second) in [(reported.clone(), other.clone()), (other.clone(), reported)] {
-            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-            assert!(merged.carries_reported_unknown());
-            assert!(!merged.carries_confirmed_unknown());
-        }
-    }
-
-    #[test]
-    fn parallel_uncertainty_retains_both_errors_in_either_order() {
-        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
-        let reported = FlowRuntimeError::UnknownStepPersistence {
-            step_execution_id: id,
-            diagnostic: None,
-            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
-        };
-        let confirmed = FlowRuntimeError::UnresolvedPartitionOutcome {
-            step_execution_id: id,
-        };
-        for (first, second) in [
-            (reported.clone(), confirmed.clone()),
-            (confirmed.clone(), reported.clone()),
-        ] {
-            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
-            assert!(merged.carries_confirmed_unknown());
-            assert_eq!(
-                merged,
-                FlowRuntimeError::ParallelUncertainty {
-                    primary: Box::new(confirmed.clone()),
-                    secondary: Box::new(reported.clone()),
-                }
-            );
-        }
-    }
-}
-
 /// The repository capabilities a compiled plan requires to run at all.
 ///
 /// This is the plan half of the requirement set; the launcher half is added by
@@ -7556,11 +7250,11 @@ async fn ensure_upgrade_retry_scopes_clear(
         if store
             .has_custom_leaf_reservations(source.scope)
             .await
-            .map_err(&blocked)?
+            .map_err(blocked)?
             || store
                 .custom_leaf_ordinal(source.scope, source.key, source.legacy_key)
                 .await
-                .map_err(&blocked)?
+                .map_err(blocked)?
                 .is_some()
         {
             return Err(blocked(crate::FaultStateError::StaleReservation));
@@ -8120,5 +7814,311 @@ fn hash_counts(hash: &mut Sha256, counts: ExecutionCounts) {
         counts.rolled_back(),
     ] {
         hash.update(count.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod uncertainty_priority_tests {
+    use super::*;
+
+    #[test]
+    fn joined_partition_diagnostic_survives_existing_parallel_uncertainty() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let primary = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        let secondary = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        let diagnostic = FlowFailure::CustomLeafState {
+            node: NodeId::new("joined-worker").expect("fixture node"),
+        };
+        let combined = FlowRuntimeError::merge_parallel_error(Some(secondary), primary);
+        assert!(combined.carries_confirmed_unknown());
+        assert!(combined.unknown_diagnostic().is_none());
+
+        let with_joined_diagnostic = combined
+            .clone()
+            .with_partition_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
+
+        assert!(with_joined_diagnostic.carries_confirmed_unknown());
+        assert_eq!(
+            with_joined_diagnostic.unknown_diagnostic(),
+            Some(&diagnostic)
+        );
+        assert!(matches!(
+            with_joined_diagnostic,
+            FlowRuntimeError::ParallelChildUnknown { cause, .. } if *cause == combined
+        ));
+    }
+
+    #[test]
+    fn joined_partition_diagnostic_does_not_replace_already_preserved_evidence() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let diagnostic = |name| FlowFailure::CustomLeafState {
+            node: NodeId::new(name).expect("fixture node"),
+        };
+        let plain = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        assert_eq!(plain.clone().with_partition_unknown_diagnostic(None), plain);
+
+        let enriched = plain.with_partition_unknown_diagnostic(Some(Box::new(diagnostic("first"))));
+        assert!(matches!(
+            enriched,
+            FlowRuntimeError::UnresolvedPartitionOutcomeWithDiagnostic { step_execution_id, .. }
+                if step_execution_id == id
+        ));
+        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic("first")));
+        assert_eq!(
+            enriched
+                .clone()
+                .with_partition_unknown_diagnostic(Some(Box::new(diagnostic("later")))),
+            enriched
+        );
+    }
+
+    #[test]
+    fn joined_split_diagnostic_survives_confirmed_nested_launch_uncertainty() {
+        let job_id = JobExecutionId::new(1).expect("nonzero fixture ID");
+        let step_id = StepExecutionId::new(2).expect("nonzero fixture ID");
+        let nested = FlowRuntimeError::NestedLaunchUncertainty {
+            cause: Box::new(crate::LaunchError::UnknownJobFinalization {
+                job_execution_id: job_id,
+                step_execution_id: step_id,
+                cause: Box::new(crate::LaunchError::Repository(RepositoryError::Unavailable)),
+            }),
+        };
+        assert!(nested.carries_confirmed_unknown());
+        assert!(nested.unknown_diagnostic().is_none());
+        assert_eq!(nested.clone().with_split_unknown_diagnostic(None), nested);
+
+        let diagnostic = FlowFailure::CustomLeafState {
+            node: NodeId::new("joined-branch").expect("fixture node"),
+        };
+        let enriched = nested
+            .clone()
+            .with_split_unknown_diagnostic(Some(Box::new(diagnostic.clone())));
+        assert!(enriched.carries_confirmed_unknown());
+        assert_eq!(enriched.unknown_diagnostic(), Some(&diagnostic));
+        assert!(matches!(
+            enriched,
+            FlowRuntimeError::SplitSiblingUnknown { ref sibling, .. } if sibling.as_ref() == &nested
+        ));
+
+        let later = FlowFailure::CustomLeafState {
+            node: NodeId::new("later-branch").expect("fixture node"),
+        };
+        assert_eq!(
+            enriched
+                .clone()
+                .with_split_unknown_diagnostic(Some(Box::new(later))),
+            enriched
+        );
+    }
+
+    #[test]
+    fn priority_zero_parallel_merge_preserves_retirement_failure_in_either_order() {
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
+            node: NodeId::new("leaf").expect("fixture node"),
+            error: crate::FaultStateError::Unavailable,
+            sibling: Box::new(ordinary.clone()),
+        };
+        for (first, second) in [
+            (ordinary.clone(), retirement.clone()),
+            (retirement.clone(), ordinary),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert_eq!(merged, retirement);
+        }
+    }
+
+    #[test]
+    fn uncertainty_retains_priority_zero_retirement_failure_as_secondary_in_either_order() {
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        let retirement = FlowRuntimeError::SplitSiblingRetirementFailure {
+            node: NodeId::new("leaf").expect("fixture node"),
+            error: crate::FaultStateError::Unavailable,
+            sibling: Box::new(ordinary),
+        };
+        let confirmed_unknown = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
+        };
+        let commit_unknown = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+
+        for uncertain in [confirmed_unknown, commit_unknown] {
+            let expected = FlowRuntimeError::ParallelUncertainty {
+                primary: Box::new(uncertain.clone()),
+                secondary: Box::new(retirement.clone()),
+            };
+            for (first, second) in [
+                (uncertain.clone(), retirement.clone()),
+                (retirement.clone(), uncertain.clone()),
+            ] {
+                let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+                assert_eq!(merged, expected);
+                assert_eq!(
+                    merged.uncertainty_priority(),
+                    uncertain.uncertainty_priority()
+                );
+                assert_eq!(
+                    merged.carries_confirmed_unknown(),
+                    uncertain.carries_confirmed_unknown()
+                );
+                assert!(merged.carries_retirement_failure());
+            }
+        }
+    }
+
+    #[test]
+    fn split_sibling_unknown_falls_back_to_sibling_diagnostic_when_outer_is_absent() {
+        let sibling_diag = FlowFailure::CustomLeafState {
+            node: NodeId::new("sibling-branch").expect("fixture node"),
+        };
+        let outer_diag = FlowFailure::CustomLeafState {
+            node: NodeId::new("outer-branch").expect("fixture node"),
+        };
+        let sibling = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: StepExecutionId::new(1).expect("nonzero fixture ID"),
+            diagnostic: Some(Box::new(sibling_diag.clone())),
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let without_outer = FlowRuntimeError::SplitSiblingUnknown {
+            diagnostic: None,
+            sibling: Box::new(sibling.clone()),
+        };
+        assert_eq!(without_outer.unknown_diagnostic(), Some(&sibling_diag));
+
+        let with_outer = FlowRuntimeError::SplitSiblingUnknown {
+            diagnostic: Some(Box::new(outer_diag.clone())),
+            sibling: Box::new(sibling),
+        };
+        assert_eq!(with_outer.unknown_diagnostic(), Some(&outer_diag));
+    }
+
+    #[test]
+    fn raw_commit_uncertainty_outranks_ordinary_error_in_either_order() {
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        let ordinary = FlowRuntimeError::Repository(RepositoryError::Unavailable);
+        for (first, second) in [
+            (ordinary.clone(), uncertain.clone()),
+            (uncertain.clone(), ordinary),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert_eq!(merged, uncertain);
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn unresolved_nested_split_retains_fail_closed_disposition_without_confirming_unknown() {
+        let unresolved = FlowRuntimeError::SplitSiblingUnresolved {
+            sibling: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let uncertain = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [
+            (unresolved.clone(), uncertain.clone()),
+            (uncertain.clone(), unresolved.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.requires_unresolved_nested_finalization());
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn split_selection_retains_unknown_diagnostic_and_failed_precedence() {
+        let node = NodeId::new("leaf").expect("fixture node");
+        let diagnostic = FlowFailure::CustomLeafState { node: node.clone() };
+        let blocked = FlowFailure::CustomLeafRetryAdmission {
+            node,
+            error: crate::FaultStateError::StaleReservation,
+        };
+        let branch = |index, status, flow_failure| SplitBranchRun {
+            index,
+            confirmed_unknown: status == BatchStatus::Unknown,
+            status,
+            exit_status: ExitStatus::unknown(),
+            failure: None,
+            flow_failure,
+            states: Vec::new(),
+            step_executions: Vec::new(),
+            decisions: Vec::new(),
+            listener_failures: Vec::new(),
+        };
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, Some(diagnostic.clone())),
+            branch(2, BatchStatus::Unknown, Some(blocked.clone())),
+            branch(3, BatchStatus::Failed, Some(blocked.clone())),
+        ];
+        let selected =
+            select_split_branch(&branches, BatchStatus::Unknown).expect("an UNKNOWN branch");
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.flow_failure.as_ref(), Some(&diagnostic));
+
+        let branches = [
+            branch(0, BatchStatus::Failed, Some(diagnostic)),
+            branch(1, BatchStatus::Failed, Some(blocked)),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Failed)
+                .expect("a FAILED branch")
+                .index,
+            1
+        );
+        let branches = [
+            branch(0, BatchStatus::Unknown, None),
+            branch(1, BatchStatus::Unknown, None),
+        ];
+        assert_eq!(
+            select_split_branch(&branches, BatchStatus::Unknown)
+                .expect("an UNKNOWN branch")
+                .index,
+            0
+        );
+    }
+
+    #[test]
+    fn reported_unknown_survives_an_unrelated_commit_uncertainty_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            diagnostic: None,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let other = FlowRuntimeError::Repository(RepositoryError::CommitOutcomeUnknown);
+        for (first, second) in [(reported.clone(), other.clone()), (other.clone(), reported)] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_reported_unknown());
+            assert!(!merged.carries_confirmed_unknown());
+        }
+    }
+
+    #[test]
+    fn parallel_uncertainty_retains_both_errors_in_either_order() {
+        let id = StepExecutionId::new(1).expect("nonzero fixture ID");
+        let reported = FlowRuntimeError::UnknownStepPersistence {
+            step_execution_id: id,
+            diagnostic: None,
+            cause: Box::new(FlowRuntimeError::Repository(RepositoryError::Unavailable)),
+        };
+        let confirmed = FlowRuntimeError::UnresolvedPartitionOutcome {
+            step_execution_id: id,
+        };
+        for (first, second) in [
+            (reported.clone(), confirmed.clone()),
+            (confirmed.clone(), reported.clone()),
+        ] {
+            let merged = FlowRuntimeError::merge_parallel_error(Some(first), second);
+            assert!(merged.carries_confirmed_unknown());
+            assert_eq!(
+                merged,
+                FlowRuntimeError::ParallelUncertainty {
+                    primary: Box::new(confirmed.clone()),
+                    secondary: Box::new(reported.clone()),
+                }
+            );
+        }
     }
 }
