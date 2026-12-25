@@ -1396,9 +1396,12 @@ impl InMemoryUnitOfWork<'_> {
     }
 
     fn purge_eligible(&self, request: &PurgePlanRequest, now: SystemTime) -> Vec<PurgeCandidate> {
+        let limit = usize::try_from(request.batch().get()).unwrap_or(usize::MAX);
         let mut candidates = Vec::new();
-        let excluded = BTreeSet::new();
         for (instance_id, instance) in &self.staged.instances_by_id {
+            if candidates.len() >= limit {
+                break;
+            }
             if instance.key().job_name() != request.job_name()
                 || self.staged.holds.contains_key(instance_id)
             {
@@ -1418,35 +1421,104 @@ impl InMemoryUnitOfWork<'_> {
             {
                 continue;
             }
-            for execution in executions {
+            let mut selected = BTreeSet::new();
+            for execution in &executions {
                 let status = execution.metadata().status();
-                if !request.statuses().contains(status) {
-                    continue;
-                }
                 let age = now
                     .duration_since(updated_at(execution))
                     .unwrap_or(Duration::ZERO);
-                if age < request.minimum_age() {
-                    continue;
-                }
-                if self
-                    .scope_source_referenced_by_other_execution(execution.id())
-                    .unwrap_or(true)
-                    || self.has_restart_successor(execution.id(), &excluded)
-                    || self.has_fork_lineage_protection(execution.id(), *instance_id)
-                    || self.has_nested_child_reference(execution.id())
+                if request.statuses().contains(status)
+                    && age >= request.minimum_age()
+                    && !self
+                        .scope_source_referenced_by_other_execution(execution.id())
+                        .unwrap_or(true)
+                    && !self.has_fork_lineage_protection(execution.id(), *instance_id)
+                    && !self.has_nested_child_reference(execution.id())
                 {
-                    continue;
+                    selected.insert(execution.id());
                 }
-                candidates.push(PurgeCandidate::new(
-                    *instance_id,
-                    execution.id(),
-                    execution.version(),
-                ));
+            }
+            // Fixed-point closure: drop any ancestor whose restart successor
+            // is excluded, and drop any Completed/Abandoned execution (and
+            // therefore its ancestors) if a Failed/Stopped sibling stays kept.
+            loop {
+                let kept_restartable = executions.iter().any(|execution| {
+                    !selected.contains(&execution.id())
+                        && matches!(
+                            execution.metadata().status(),
+                            BatchStatus::Failed | BatchStatus::Stopped
+                        )
+                });
+                let before = selected.len();
+                let snapshot = selected.clone();
+                selected.retain(|id| {
+                    let Some(execution) = self.staged.job_executions.get(id) else {
+                        return false;
+                    };
+                    if self.has_restart_successor(*id, &snapshot) {
+                        return false;
+                    }
+                    if kept_restartable
+                        && matches!(
+                            execution.metadata().status(),
+                            BatchStatus::Completed | BatchStatus::Abandoned
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if selected.len() == before {
+                    break;
+                }
+            }
+            if selected.is_empty() {
+                continue;
+            }
+            let remaining = limit - candidates.len();
+            let atomic_group = selected.iter().any(|id| {
+                self.staged.job_executions.get(id).is_some_and(|e| {
+                    matches!(
+                        e.metadata().status(),
+                        BatchStatus::Completed | BatchStatus::Abandoned
+                    )
+                })
+            }) && selected.iter().any(|id| {
+                self.staged.job_executions.get(id).is_some_and(|e| {
+                    matches!(
+                        e.metadata().status(),
+                        BatchStatus::Failed | BatchStatus::Stopped
+                    )
+                })
+            });
+            let chosen = if selected.len() <= remaining {
+                selected
+            } else if atomic_group {
+                // Skip oversized terminal chain without starving smaller instances.
+                continue;
+            } else {
+                let mut picked = BTreeSet::new();
+                while picked.len() < remaining {
+                    let Some(leaf) = selected.iter().copied().rev().find(|id| {
+                        !picked.contains(id) && !self.has_restart_successor(*id, &picked)
+                    }) else {
+                        break;
+                    };
+                    picked.insert(leaf);
+                }
+                picked
+            };
+            for id in chosen {
+                if let Some(execution) = self.staged.job_executions.get(&id) {
+                    candidates.push(PurgeCandidate::new(
+                        *instance_id,
+                        execution.id(),
+                        execution.version(),
+                    ));
+                }
             }
         }
         candidates.sort_unstable();
-        candidates.truncate(usize::try_from(request.batch().get()).unwrap_or(usize::MAX));
         candidates
     }
 
@@ -4277,7 +4349,24 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .flatten()
                     .filter_map(|id| self.staged.job_executions.get(id))
                     .all(|sibling| sibling.metadata().status().is_finished());
+                let resurrects_restartable =
+                    matches!(status, BatchStatus::Completed | BatchStatus::Abandoned)
+                        && self
+                            .staged
+                            .job_executions_by_instance
+                            .get(&candidate.job_instance_id())
+                            .into_iter()
+                            .flatten()
+                            .filter(|id| !batch_ids.contains(id))
+                            .filter_map(|id| self.staged.job_executions.get(id))
+                            .any(|kept| {
+                                matches!(
+                                    kept.metadata().status(),
+                                    BatchStatus::Failed | BatchStatus::Stopped
+                                )
+                            });
                 if !siblings_resolved
+                    || resurrects_restartable
                     || self
                         .scope_source_referenced_by_other_execution(execution.id())
                         .unwrap_or(true)

@@ -5,6 +5,7 @@
 #[allow(dead_code, unused_imports)]
 #[path = "contract/mod.rs"]
 mod contract;
+mod security;
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -2781,11 +2782,15 @@ async fn wait_for_lock_waiter(
     loop {
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
-               SELECT 1 FROM pg_stat_activity \
-               WHERE datname = current_database() \
-                 AND pid <> pg_backend_pid() \
-                 AND wait_event_type = 'Lock' \
-                 AND query LIKE '%' || $1 || '%' \
+               SELECT 1 FROM pg_stat_activity activity \
+               JOIN pg_locks lock ON lock.pid = activity.pid \
+               WHERE activity.datname = current_database() \
+                 AND activity.pid <> pg_backend_pid() \
+                 AND activity.wait_event_type = 'Lock' \
+                 AND NOT lock.granted \
+                 AND (lock.locktype = 'transactionid' \
+                   OR lock.relation = 'oxide_batch.ob_job_instance'::regclass) \
+                 AND activity.query LIKE '%' || $1 || '%' \
              )",
         )
         .bind(query_fragment)
@@ -2840,8 +2845,10 @@ async fn cleanup_retention_754_rows(
         let has_fork: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
                SELECT 1 FROM oxide_batch.ob_job_fork_lineage l \
-               JOIN oxide_batch.ob_job_instance i ON i.id = l.target_job_instance_id \
-               WHERE i.job_name = $1)",
+               LEFT JOIN oxide_batch.ob_job_instance ti ON ti.id = l.target_job_instance_id \
+               LEFT JOIN oxide_batch.ob_job_execution se ON se.id = l.source_job_execution_id \
+               LEFT JOIN oxide_batch.ob_job_instance si ON si.id = se.job_instance_id \
+               WHERE ti.job_name = $1 OR si.job_name = $1)",
         )
         .bind(job_name)
         .fetch_one(pool)
@@ -3096,10 +3103,7 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
             .transition_job_execution(
                 e1.id(),
                 e1.version(),
-                LifecycleTransition::failed(
-                    t0,
-                    FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
-                ),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
             )
             .await?;
         let e2 = unit_b
@@ -3116,7 +3120,7 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
             .transition_job_execution(
                 e2.id(),
                 e2.version(),
-                LifecycleTransition::new(BatchStatus::Completed, t0),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
             )
             .await?;
         unit_b.commit().await?;
@@ -3394,6 +3398,103 @@ fn shared_service_contract_passes_on_postgres_retention_preserves_fork_and_neste
 
         repo.close().await?;
         pool.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn shared_service_contract_passes_on_postgres_retention_least_privilege_role_applies_purge()
+-> Result<(), Box<dyn Error>> {
+    const DATABASE: &str = "oxide_batch_754_retention_priv";
+    const JOB: &str = "pg_754_least_priv";
+    let Some(admin) = admin_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_ADMIN_TEST_URL is not set");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let roles = [
+            "oxide_batch_m5_runtime",
+            "oxide_batch_m5_explorer",
+            "oxide_batch_m5_operator",
+            "oxide_batch_m5_retention",
+        ];
+        security::recreate_database(&admin, DATABASE).await?;
+        let database = security::with_database(&admin, DATABASE)?;
+        security::apply_script(&database, &security::fixtures().join("roles.sql")).await?;
+        PostgresMigrator::migrate(&security::fixture_config(database.clone())?).await?;
+        security::apply_script(&database, &security::fixtures().join("grants.sql")).await?;
+
+        let password = format!("pg754_priv_{}", std::process::id());
+        for role in roles {
+            security::run_statement(
+                &database,
+                format!("ALTER ROLE {role} PASSWORD '{password}'"),
+            )
+            .await?;
+        }
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_hours(2);
+        let runtime_role_url = security::with_role(&database, "oxide_batch_m5_runtime", &password)?;
+        let runtime_repo = PostgresJobRepository::connect(
+            plaintext_config(runtime_role_url)?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let (_purged_inst, purged_exec) =
+            seed_completed_execution_at(&runtime_repo, JOB, "purge-me", t0).await?;
+        let (held_inst, _held_exec) =
+            seed_completed_execution_at(&runtime_repo, JOB, "hold-me", t0).await?;
+        runtime_repo.close().await?;
+
+        let retention_role_url =
+            security::with_role(&database, "oxide_batch_m5_retention", &password)?;
+        let retention_repo = PostgresJobRepository::connect(
+            plaintext_config(retention_role_url)?,
+            Arc::new(FixedClock(t1)),
+        )
+        .await?;
+        let retention = RetentionService::new(retention_repo.clone(), Arc::new(FixedClock(t1)));
+        let actor = ActorRef::new("operator:754-priv")?;
+        let reason = ReasonCode::new("LEAST_PRIV")?;
+
+        // 1. Place hold on `held_inst` as least-privilege retention role.
+        let hold_report = retention
+            .place_hold(
+                OperationId::new("pg754-priv-hold")?,
+                actor.clone(),
+                reason.clone(),
+                held_inst.id(),
+            )
+            .await?;
+        assert_eq!(hold_report.outcome(), RetentionOutcome::Applied);
+
+        // 2. Plan & apply purge as least-privilege retention role (must NOT require
+        //    UPDATE privilege on ob_job_execution).
+        let request = PurgePlanRequest::new(
+            JobName::new(JOB)?,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(10)?,
+        )?;
+        let plan = retention.plan_purge(&request).await?;
+        assert_eq!(plan.candidates().len(), 1);
+        assert_eq!(plan.candidates()[0].job_execution_id(), purged_exec.id());
+        let apply_report = retention
+            .apply_purge(OperationId::new("pg754-priv-apply")?, actor, reason, &plan)
+            .await?;
+        assert_eq!(apply_report.outcome(), RetentionOutcome::Applied);
+        assert_eq!(apply_report.counts().job_executions(), 1);
+        assert_eq!(apply_report.counts().job_instances(), 1);
+
+        retention_repo.close().await?;
+        security::drop_database(&admin, DATABASE).await?;
+        for role in roles {
+            security::run_statement(&admin, format!("DROP ROLE IF EXISTS {role}")).await?;
+        }
         Ok::<(), Box<dyn Error>>(())
     })
 }

@@ -1600,6 +1600,46 @@ where
             "a stale age-regressed plan deleted an execution",
         )?;
     }
+    // Regress below UNIX_EPOCH + minimum_age (cutoff precedes UNIX_EPOCH).
+    // Must yield an empty survey and RetentionPlanStale on apply, never Unavailable.
+    fixture.clock.regress(Duration::from_secs(
+        fixture
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs()
+            .saturating_sub(30 * 60),
+    ));
+    let pre_epoch_survey = fixture
+        .retention
+        .plan_purge(&request)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        pre_epoch_survey.is_empty(),
+        backend,
+        CASE,
+        "pre-epoch cutoff should yield an empty purge plan",
+    )?;
+    let pre_epoch_apply = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("age-regress-pre-epoch").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &plan,
+        )
+        .await;
+    ensure(
+        matches!(
+            pre_epoch_apply,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "pre-epoch cutoff apply should reject with RetentionPlanStale",
+    )?;
     Ok(())
 }
 
@@ -1621,7 +1661,10 @@ where
     let first = finish(&fixture, &first, BatchStatus::Completed)
         .await
         .map_err(at!(backend, CASE))?;
-    let second = launch(&fixture, OTHER_JOB, "bind-2", "bind-launch-2")
+    // Create `second` under the same JOB so `wrong_instance` isolates instance
+    // mismatch and `over_batch` isolates batch-bound enforcement independently
+    // from `wrong_job`.
+    let second = launch(&fixture, JOB, "bind-2", "bind-launch-2")
         .await
         .map_err(at!(backend, CASE))?;
     let second = finish(&fixture, &second, BatchStatus::Completed)
@@ -1907,7 +1950,82 @@ where
         "E1 or E2 did not survive predecessor rejection",
     )?;
 
-    // Once E2 also ages past minimum_age, leaf-first deletion clears E2 then E1.
+    // Once E2 also ages past minimum_age:
+    // 1. A Completed-only request must NOT purge E2 while Failed E1 survives
+    //    (that would resurrect Instance 1 as restartable Failed).
+    fixture.clock.advance(Duration::from_hours(2));
+    let completed_only = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::new([BatchStatus::Completed]).map_err(at!(backend, CASE))?,
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+    let completed_only_plan = fixture
+        .retention
+        .plan_purge(&completed_only)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        completed_only_plan.is_empty(),
+        backend,
+        CASE,
+        "Completed-only plan must not delete E2 while Failed E1 survives",
+    )?;
+    let crafted_e2 = PurgePlan::new(
+        completed_only,
+        PurgeSurvey::new(
+            vec![PurgeCandidate::new(
+                e2.job_instance_id(),
+                e2.id(),
+                e2.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let crafted_e2_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-e2-blocked").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &crafted_e2,
+        )
+        .await;
+    ensure(
+        matches!(
+            crafted_e2_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge deleted Completed leaf E2 while Failed predecessor E1 survived",
+    )?;
+    let restart_rejected = fixture
+        .operator
+        .execute(&OperatorRequest::restart(
+            OperationId::new("lineage-restart-rejected-1").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            e1.job_instance_id(),
+            definition(JOB).map_err(at!(backend, CASE))?,
+        ))
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        restart_rejected.class() == OperatorOutcomeClass::Rejected,
+        backend,
+        CASE,
+        "completed instance must remain non-restartable after blocked leaf purge",
+    )?;
+
+    // 2. With batch = 1 and an eligible standalone E4, the 2-row [E1, E2] chain
+    //    is skipped atomically so E4 is not starved.
+    let e4 = launch(&fixture, JOB, "lineage-4", "lineage-launch-4")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let e4 = finish(&fixture, &e4, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
     fixture.clock.advance(Duration::from_hours(2));
     let second_plan = fixture
         .retention
@@ -1916,15 +2034,15 @@ where
         .map_err(at!(backend, CASE))?;
     ensure(
         second_plan.candidates().len() == 1
-            && second_plan.candidates()[0].job_execution_id() == e2.id(),
+            && second_plan.candidates()[0].job_execution_id() == e4.id(),
         backend,
         CASE,
-        "second bounded plan did not select restart leaf E2 before predecessor E1",
+        "batch=1 must skip atomic [E1, E2] chain and select eligible E4",
     )?;
     let second_report = fixture
         .retention
         .apply_purge(
-            OperationId::new("lineage-apply-e2").map_err(at!(backend, CASE))?,
+            OperationId::new("lineage-apply-e4").map_err(at!(backend, CASE))?,
             actor().map_err(at!(backend, CASE))?,
             reason().map_err(at!(backend, CASE))?,
             &second_plan,
@@ -1932,28 +2050,60 @@ where
         .await
         .map_err(at!(backend, CASE))?;
     ensure(
-        second_report.counts().job_executions() == 1 && second_report.counts().job_instances() == 0,
+        second_report.counts().job_executions() == 1 && second_report.counts().job_instances() == 1,
         backend,
         CASE,
-        "purging leaf E2 should leave instance 1 alive for predecessor E1",
+        "purging E4 should remove its execution and instance",
     )?;
-
-    let third_plan = fixture
-        .retention
-        .plan_purge(&bounded)
+    let restart_still_rejected = fixture
+        .operator
+        .execute(&OperatorRequest::restart(
+            OperationId::new("lineage-restart-rejected-2").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            e1.job_instance_id(),
+            definition(JOB).map_err(at!(backend, CASE))?,
+        ))
         .await
         .map_err(at!(backend, CASE))?;
     ensure(
-        third_plan.candidates().len() == 1
-            && third_plan.candidates()[0].job_execution_id() == e1.id(),
+        restart_still_rejected.class() == OperatorOutcomeClass::Rejected,
         backend,
         CASE,
-        "third bounded plan did not select now-leaf predecessor E1",
+        "completed instance must remain non-restartable while [E1, E2] is skipped",
+    )?;
+
+    // 3. With batch = 2, the entire [E1, E2] chain is purged atomically (leaf-first)
+    //    together with instance 1.
+    let batch_two = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(2).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+    let third_plan = fixture
+        .retention
+        .plan_purge(&batch_two)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        third_plan.candidates().len() == 2
+            && third_plan
+                .candidates()
+                .iter()
+                .any(|c| c.job_execution_id() == e1.id())
+            && third_plan
+                .candidates()
+                .iter()
+                .any(|c| c.job_execution_id() == e2.id()),
+        backend,
+        CASE,
+        "batch=2 plan did not select the complete [E1, E2] restart chain",
     )?;
     let third_report = fixture
         .retention
         .apply_purge(
-            OperationId::new("lineage-apply-e1-final").map_err(at!(backend, CASE))?,
+            OperationId::new("lineage-apply-chain-final").map_err(at!(backend, CASE))?,
             actor().map_err(at!(backend, CASE))?,
             reason().map_err(at!(backend, CASE))?,
             &third_plan,
@@ -1961,9 +2111,9 @@ where
         .await
         .map_err(at!(backend, CASE))?;
     ensure(
-        third_report.counts().job_executions() == 1 && third_report.counts().job_instances() == 1,
+        third_report.counts().job_executions() == 2 && third_report.counts().job_instances() == 1,
         backend,
         CASE,
-        "purging final predecessor E1 did not delete execution and instance 1",
+        "purging [E1, E2] atomically did not delete both executions and instance 1",
     )
 }

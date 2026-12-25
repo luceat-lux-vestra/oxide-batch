@@ -6582,51 +6582,109 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
         request: &'a PurgePlanRequest,
     ) -> BoxFuture<'a, Result<PurgeSurvey, RepositoryError>> {
         Box::pin(async move {
+            struct SurveyRow {
+                candidate: PurgeCandidate,
+                restart_of: Option<JobExecutionId>,
+                atomic_group: bool,
+            }
             let statuses = request
                 .statuses()
                 .iter()
                 .map(|status| status.as_str().to_owned())
                 .collect::<Vec<_>>();
             let now = self.repository.clock.now();
-            let Some(cutoff) = now.checked_sub(request.minimum_age()) else {
+            let Some(threshold) = purge_cutoff_millis(now, request.minimum_age())? else {
                 return Ok(PurgeSurvey::default());
             };
-            let threshold = system_time_millis(cutoff)?;
             let limit = i64::from(request.batch().get());
+            let limit_usize = usize::try_from(request.batch().get()).unwrap_or(usize::MAX);
+            // Compute per-instance closure so:
+            // - no execution is purged while a restart descendant remains kept;
+            // - no COMPLETED/ABANDONED execution is purged while a FAILED/STOPPED
+            //   sibling remains kept (preventing non-restartable -> restartable
+            //   resurrection);
+            // - an atomic [FAILED/STOPPED .. COMPLETED/ABANDONED] chain larger
+            //   than `batch` is skipped cleanly instead of starving other instances.
             let rows = sqlx::query(
-                "SELECT execution.job_instance_id, execution.id, execution.version \
-                 FROM oxide_batch.ob_job_execution execution \
-                 JOIN oxide_batch.ob_job_instance instance \
-                   ON instance.id = execution.job_instance_id \
-                 WHERE instance.job_name = $1 \
-                   AND instance.hold_actor IS NULL \
-                   AND execution.status = ANY($2) \
-                   AND execution.updated_at <= to_timestamp($3::double precision / 1000.0) \
-                   AND NOT EXISTS ( \
-                     SELECT 1 FROM oxide_batch.ob_job_execution sibling \
-                     WHERE sibling.job_instance_id = execution.job_instance_id \
-                       AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
-                   AND NOT EXISTS ( \
-                     SELECT 1 FROM oxide_batch.ob_job_execution child \
-                     WHERE child.restart_of_execution_id = execution.id) \
-                   AND NOT EXISTS ( \
-                     SELECT 1 \
-                     FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                     LEFT JOIN oxide_batch.ob_step_execution source_step \
-                       ON source_step.id = provenance.source_step_execution_id \
-                     WHERE provenance.owner_job_execution_id <> execution.id \
-                       AND (provenance.source_job_execution_id = execution.id \
-                         OR source_step.job_execution_id = execution.id)) \
-                   AND NOT EXISTS ( \
-                     SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
-                     WHERE lineage.source_job_execution_id = execution.id \
-                        OR lineage.target_job_execution_id = execution.id \
-                        OR lineage.target_job_instance_id = execution.job_instance_id) \
-                   AND NOT EXISTS ( \
-                     SELECT 1 FROM oxide_batch.ob_nested_job_link link \
-                     WHERE link.child_job_execution_id = execution.id) \
-                 ORDER BY execution.job_instance_id, execution.id \
-                 LIMIT $4",
+                "WITH RECURSIVE base_eligible AS ( \
+                   SELECT execution.job_instance_id, execution.id, execution.version, \
+                          execution.status, execution.restart_of_execution_id \
+                   FROM oxide_batch.ob_job_execution execution \
+                   JOIN oxide_batch.ob_job_instance instance \
+                     ON instance.id = execution.job_instance_id \
+                   WHERE instance.job_name = $1 \
+                     AND instance.hold_actor IS NULL \
+                     AND execution.status = ANY($2) \
+                     AND execution.updated_at <= to_timestamp($3::double precision / 1000.0) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_job_execution sibling \
+                       WHERE sibling.job_instance_id = execution.job_instance_id \
+                         AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 \
+                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                       LEFT JOIN oxide_batch.ob_step_execution source_step \
+                         ON source_step.id = provenance.source_step_execution_id \
+                       WHERE provenance.owner_job_execution_id <> execution.id \
+                         AND (provenance.source_job_execution_id = execution.id \
+                           OR source_step.job_execution_id = execution.id)) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                       WHERE lineage.source_job_execution_id = execution.id \
+                          OR lineage.target_job_execution_id = execution.id \
+                          OR lineage.target_job_instance_id = execution.job_instance_id) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                       WHERE link.child_job_execution_id = execution.id) \
+                 ), \
+                 blocked_by_descendant(id) AS ( \
+                   SELECT child.restart_of_execution_id \
+                   FROM oxide_batch.ob_job_execution child \
+                   WHERE child.restart_of_execution_id IS NOT NULL \
+                     AND child.id NOT IN (SELECT id FROM base_eligible) \
+                   UNION \
+                   SELECT ancestor.restart_of_execution_id \
+                   FROM oxide_batch.ob_job_execution ancestor \
+                   JOIN blocked_by_descendant blocked ON blocked.id = ancestor.id \
+                   WHERE ancestor.restart_of_execution_id IS NOT NULL \
+                 ), \
+                 chain_eligible AS ( \
+                   SELECT * FROM base_eligible \
+                   WHERE id NOT IN (SELECT id FROM blocked_by_descendant) \
+                 ), \
+                 resurrect_blocked_instances AS ( \
+                   SELECT DISTINCT ce.job_instance_id \
+                   FROM chain_eligible ce \
+                   WHERE ce.status IN ('COMPLETED', 'ABANDONED') \
+                     AND EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_job_execution kept \
+                       WHERE kept.job_instance_id = ce.job_instance_id \
+                         AND kept.status IN ('FAILED', 'STOPPED') \
+                         AND kept.id NOT IN (SELECT id FROM chain_eligible)) \
+                 ), \
+                 closed_eligible AS ( \
+                   SELECT * FROM chain_eligible \
+                   WHERE job_instance_id NOT IN ( \
+                     SELECT job_instance_id FROM resurrect_blocked_instances) \
+                 ), \
+                 grouped AS ( \
+                   SELECT ce.job_instance_id, ce.id, ce.version, ce.status, \
+                          ce.restart_of_execution_id, \
+                          count(*) OVER (PARTITION BY ce.job_instance_id) AS group_size, \
+                          (EXISTS ( \
+                             SELECT 1 FROM closed_eligible c1 \
+                             WHERE c1.job_instance_id = ce.job_instance_id \
+                               AND c1.status IN ('COMPLETED', 'ABANDONED')) \
+                           AND EXISTS ( \
+                             SELECT 1 FROM closed_eligible c2 \
+                             WHERE c2.job_instance_id = ce.job_instance_id \
+                               AND c2.status IN ('FAILED', 'STOPPED'))) AS atomic_group \
+                   FROM closed_eligible ce \
+                 ) \
+                 SELECT job_instance_id, id, version, restart_of_execution_id, atomic_group \
+                 FROM grouped \
+                 WHERE NOT atomic_group OR group_size <= $4 \
+                 ORDER BY job_instance_id, id",
             )
             .bind(request.job_name().as_str())
             .bind(&statuses)
@@ -6635,14 +6693,70 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             .fetch_all(&mut **self.transaction()?)
             .await
             .map_err(|_| RepositoryError::Unavailable)?;
-            let mut candidates = Vec::with_capacity(rows.len());
+
+            let mut by_instance: Vec<(JobInstanceId, Vec<SurveyRow>)> = Vec::new();
             for row in &rows {
-                candidates.push(PurgeCandidate::new(
-                    JobInstanceId::new(read_u64(row, "job_instance_id")?)?,
-                    JobExecutionId::new(read_u64(row, "id")?)?,
-                    ExecutionVersion::new(read_u64(row, "version")?),
-                ));
+                let instance_id = JobInstanceId::new(read_u64(row, "job_instance_id")?)?;
+                let exec_id = JobExecutionId::new(read_u64(row, "id")?)?;
+                let version = ExecutionVersion::new(read_u64(row, "version")?);
+                let restart_of = row
+                    .try_get::<Option<i64>, _>("restart_of_execution_id")
+                    .map_err(|_| RepositoryError::Unavailable)?
+                    .map(|raw| u64::try_from(raw).map_err(|_| RepositoryError::Unavailable))
+                    .transpose()?
+                    .map(JobExecutionId::new)
+                    .transpose()?;
+                let atomic_group: bool = row
+                    .try_get("atomic_group")
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                let entry = SurveyRow {
+                    candidate: PurgeCandidate::new(instance_id, exec_id, version),
+                    restart_of,
+                    atomic_group,
+                };
+                if let Some((last_inst, group)) = by_instance.last_mut()
+                    && *last_inst == instance_id
+                {
+                    group.push(entry);
+                } else {
+                    by_instance.push((instance_id, vec![entry]));
+                }
             }
+
+            let mut candidates = Vec::new();
+            for (_, group) in by_instance {
+                if candidates.len() >= limit_usize {
+                    break;
+                }
+                let remaining = limit_usize - candidates.len();
+                let is_atomic = group.first().is_some_and(|item| item.atomic_group);
+                if group.len() <= remaining {
+                    for item in group {
+                        candidates.push(item.candidate);
+                    }
+                } else if !is_atomic {
+                    let mut picked = BTreeSet::new();
+                    while picked.len() < remaining {
+                        let Some(leaf) = group.iter().rev().find(|item| {
+                            let id = item.candidate.job_execution_id();
+                            !picked.contains(&id)
+                                && !group.iter().any(|other| {
+                                    other.restart_of == Some(id)
+                                        && !picked.contains(&other.candidate.job_execution_id())
+                                })
+                        }) else {
+                            break;
+                        };
+                        picked.insert(leaf.candidate.job_execution_id());
+                    }
+                    for item in group {
+                        if picked.contains(&item.candidate.job_execution_id()) {
+                            candidates.push(item.candidate);
+                        }
+                    }
+                }
+            }
+            candidates.sort_unstable();
             let counts = self.purge_counts(&candidates).await?;
             Ok(PurgeSurvey::new(candidates, counts))
         })
@@ -6685,15 +6799,12 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .iter()
                 .map(|status| status.as_str().to_owned())
                 .collect::<Vec<_>>();
-            let now = self.repository.clock.now();
-            let Some(cutoff) = now.checked_sub(plan.request().minimum_age()) else {
-                return Err(RepositoryError::RetentionPlanStale);
-            };
-            let threshold_ms = system_time_millis(cutoff)?;
 
-            // Lock instances then their executions in canonical order before
-            // revalidating eligibility, serializing against concurrent holds,
-            // launches, and restarts.
+            // Lock instances in canonical order before sampling clock and
+            // revalidating eligibility. `oxide_batch_m5_retention` holds
+            // column-level UPDATE on `ob_job_instance` (hold columns) and
+            // DELETE (not UPDATE) on `ob_job_execution`, so execution rows are
+            // locked and revalidated by the conditional DELETE itself below.
             sqlx::query(
                 "SELECT id FROM oxide_batch.ob_job_instance \
                  WHERE id = ANY($1) ORDER BY id FOR UPDATE",
@@ -6702,14 +6813,11 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             .fetch_all(&mut **self.transaction()?)
             .await
             .map_err(|_| RepositoryError::Unavailable)?;
-            sqlx::query(
-                "SELECT id FROM oxide_batch.ob_job_execution \
-                 WHERE job_instance_id = ANY($1) ORDER BY id FOR UPDATE",
-            )
-            .bind(&instances)
-            .fetch_all(&mut **self.transaction()?)
-            .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+
+            let now = self.repository.clock.now();
+            let Some(threshold_ms) = purge_cutoff_millis(now, plan.request().minimum_age())? else {
+                return Err(RepositoryError::RetentionPlanStale);
+            };
 
             let confirmed = sqlx::query(
                 "SELECT count(*) AS matched \
@@ -6733,6 +6841,13 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                      SELECT 1 FROM oxide_batch.ob_job_execution child \
                      WHERE child.restart_of_execution_id = execution.id \
                        AND child.id <> ALL($2)) \
+                   AND NOT ( \
+                     execution.status IN ('COMPLETED', 'ABANDONED') \
+                     AND EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_job_execution kept \
+                       WHERE kept.job_instance_id = execution.job_instance_id \
+                         AND kept.status IN ('FAILED', 'STOPPED') \
+                         AND kept.id <> ALL($2))) \
                    AND NOT EXISTS ( \
                      SELECT 1 \
                      FROM oxide_batch.ob_scope_resolution_provenance provenance \
@@ -6822,21 +6937,52 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     &executions,
                 )
                 .await?;
-            // Delete leaf-first so multi-execution restart chains inside one
-            // batch satisfy `restart_of_execution_id ON DELETE RESTRICT`.
+            // Delete leaf-first while re-asserting candidate identity, version,
+            // status, age, and lineage guards. Under READ COMMITTED EvalPlanQual,
+            // DELETE locks rows using DELETE privilege (not UPDATE) and detects
+            // concurrent execution mutations, failing closed with
+            // RetentionPlanStale (rolling back the transaction).
             let mut job_executions = 0_u64;
             let expected_executions = u64::try_from(executions.len()).unwrap_or(u64::MAX);
             while job_executions < expected_executions {
-                let deleted = self
-                    .purge_delete(
-                        "DELETE FROM oxide_batch.ob_job_execution execution \
-                         WHERE execution.id = ANY($1) \
-                           AND NOT EXISTS ( \
-                             SELECT 1 FROM oxide_batch.ob_job_execution child \
-                             WHERE child.restart_of_execution_id = execution.id)",
-                        &executions,
-                    )
-                    .await?;
+                let deleted = sqlx::query(
+                    "DELETE FROM oxide_batch.ob_job_execution execution \
+                     USING unnest($1::bigint[], $2::bigint[], $3::bigint[]) \
+                       AS candidate(instance_id, id, version) \
+                     WHERE execution.id = candidate.id \
+                       AND execution.job_instance_id = candidate.instance_id \
+                       AND execution.version = candidate.version \
+                       AND execution.status = ANY($4) \
+                       AND execution.updated_at <= to_timestamp($5::double precision / 1000.0) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_job_execution child \
+                         WHERE child.restart_of_execution_id = execution.id) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 \
+                         FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                         LEFT JOIN oxide_batch.ob_step_execution source_step \
+                           ON source_step.id = provenance.source_step_execution_id \
+                         WHERE provenance.owner_job_execution_id <> execution.id \
+                           AND (provenance.source_job_execution_id = execution.id \
+                             OR source_step.job_execution_id = execution.id)) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                         WHERE lineage.source_job_execution_id = execution.id \
+                            OR lineage.target_job_execution_id = execution.id \
+                            OR lineage.target_job_instance_id = execution.job_instance_id) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                         WHERE link.child_job_execution_id = execution.id)",
+                )
+                .bind(&candidate_instances)
+                .bind(&executions)
+                .bind(&versions)
+                .bind(&statuses)
+                .bind(threshold_ms)
+                .execute(&mut **self.transaction()?)
+                .await
+                .map_err(|_| RepositoryError::Unavailable)?
+                .rows_affected();
                 if deleted == 0 {
                     return Err(RepositoryError::RetentionPlanStale);
                 }
@@ -7496,6 +7642,19 @@ fn system_time_millis(value: SystemTime) -> Result<i64, RepositoryError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| RepositoryError::Unavailable)?;
     i64::try_from(duration.as_millis()).map_err(|_| RepositoryError::Unavailable)
+}
+
+fn purge_cutoff_millis(
+    now: SystemTime,
+    minimum_age: Duration,
+) -> Result<Option<i64>, RepositoryError> {
+    let Some(cutoff) = now.checked_sub(minimum_age) else {
+        return Ok(None);
+    };
+    if cutoff < UNIX_EPOCH {
+        return Ok(None);
+    }
+    system_time_millis(cutoff).map(Some)
 }
 
 fn millis_system_time(value: i64) -> Result<SystemTime, RepositoryError> {
