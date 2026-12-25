@@ -1016,3 +1016,181 @@ fn memory_purge_age_uses_stored_update_time_matching_projection() -> Result<(), 
     assert!(block_on(explorer.execution(completed.id()))?.is_some());
     Ok(())
 }
+
+#[test]
+fn memory_backdated_stop_request_preserves_later_update_time() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let explorer = InMemoryExplorer::new(&repository);
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_backdated_stop_age")?;
+    let key = key_named(job.as_str(), "backdated")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let t0 = clock.now();
+    let completed_at = t0 + Duration::from_mins(100);
+    let backdated_stop = t0 + Duration::from_mins(10);
+    let mut setup = block_on(repository.begin())?;
+    let instance = block_on(setup.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let created = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let started = block_on(setup.transition_job_execution(
+        created.id(),
+        created.version(),
+        LifecycleTransition::new(BatchStatus::Started, completed_at),
+    ))?;
+    let completed = block_on(setup.transition_job_execution(
+        started.id(),
+        started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, completed_at),
+    ))?;
+    block_on(setup.commit())?;
+
+    let actor = ActorRef::new("operator:one")?;
+    let mut stop_unit = block_on(repository.begin())?;
+    block_on(stop_unit.request_execution_stop(
+        completed.id(),
+        completed.version(),
+        &actor,
+        backdated_stop,
+    ))?;
+    block_on(stop_unit.commit())?;
+
+    let projection =
+        block_on(explorer.execution(completed.id()))?.ok_or(RepositoryError::Unavailable)?;
+    assert_eq!(projection.updated_at(), completed_at);
+
+    // At t0 + 150m with minimum_age = 60m, only 50m elapsed since completion
+    // (whereas 140m would have elapsed since the backdated stop request).
+    clock.advance(Duration::from_mins(150));
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let survey = block_on(retention.plan_purge(&request))?;
+    assert_eq!(survey.candidates(), []);
+
+    let crafted = oxide_batch::PurgePlan::new(
+        request,
+        oxide_batch::PurgeSurvey::new(
+            vec![oxide_batch::PurgeCandidate::new(
+                instance.id(),
+                completed.id(),
+                completed.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let apply_result = block_on(retention.apply_purge(
+        OperationId::new("backdated-stop-apply")?,
+        actor,
+        ReasonCode::new("AGE_CHECK")?,
+        &crafted,
+    ));
+    assert!(matches!(
+        apply_result,
+        Err(RetentionError::RetentionPlanStale)
+    ));
+    assert!(block_on(explorer.execution(completed.id()))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn memory_purge_survey_handles_long_blocked_restart_chain_linearly() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_long_chain_purge")?;
+    let chain_key = key_named(job.as_str(), "chain")?;
+    let other_key = key_named(job.as_str(), "standalone")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let old_time = clock.now();
+    let mut setup = block_on(repository.begin())?;
+    let chain_instance = block_on(setup.select_or_create_job_instance(&chain_key))?
+        .instance()
+        .clone();
+    for _ in 0..249 {
+        let exec =
+            block_on(setup.create_job_execution_with_definition(chain_instance.id(), &definition))?;
+        let started = block_on(setup.transition_job_execution(
+            exec.id(),
+            exec.version(),
+            LifecycleTransition::new(BatchStatus::Started, old_time),
+        ))?;
+        block_on(setup.transition_job_execution(
+            started.id(),
+            started.version(),
+            LifecycleTransition::new(BatchStatus::Stopped, old_time),
+        ))?;
+    }
+    let other_instance = block_on(setup.select_or_create_job_instance(&other_key))?
+        .instance()
+        .clone();
+    let other_exec =
+        block_on(setup.create_job_execution_with_definition(other_instance.id(), &definition))?;
+    let other_started = block_on(setup.transition_job_execution(
+        other_exec.id(),
+        other_exec.version(),
+        LifecycleTransition::new(BatchStatus::Started, old_time),
+    ))?;
+    let other_completed = block_on(setup.transition_job_execution(
+        other_started.id(),
+        other_started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, old_time),
+    ))?;
+    block_on(setup.commit())?;
+
+    // Advance past minimum_age, then add a fresh 250th Stopped attempt on the chain.
+    clock.advance(Duration::from_hours(2));
+    let mut latest_unit = block_on(repository.begin())?;
+    let tail = block_on(
+        latest_unit.create_job_execution_with_definition(chain_instance.id(), &definition),
+    )?;
+    let tail_started = block_on(latest_unit.transition_job_execution(
+        tail.id(),
+        tail.version(),
+        LifecycleTransition::new(BatchStatus::Started, clock.now()),
+    ))?;
+    block_on(latest_unit.transition_job_execution(
+        tail_started.id(),
+        tail_started.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, clock.now()),
+    ))?;
+    block_on(latest_unit.commit())?;
+
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let plan = block_on(retention.plan_purge(&request))?;
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(
+        plan.candidates()[0].job_execution_id(),
+        other_completed.id()
+    );
+    Ok(())
+}

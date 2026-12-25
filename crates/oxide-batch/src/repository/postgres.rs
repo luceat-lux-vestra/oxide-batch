@@ -6895,7 +6895,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        SELECT 1 FROM oxide_batch.ob_nested_job_link link \
                        WHERE link.child_job_execution_id = execution.id) \
                  ), \
-                 blocking_edges(blocker_id, blocked_id) AS ( \
+                 delete_dep_edges(blocker_id, blocked_id) AS ( \
                    SELECT child.id, child.restart_of_execution_id \
                    FROM job_executions child \
                    WHERE child.restart_of_execution_id IS NOT NULL \
@@ -6908,6 +6908,30 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                    JOIN job_executions src \
                      ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
                    WHERE provenance.owner_job_execution_id <> src.id \
+                 ), \
+                 eligible_delete_dep_edges(blocker_id, blocked_id) AS ( \
+                   SELECT edge.blocker_id, edge.blocked_id \
+                   FROM delete_dep_edges edge \
+                   WHERE edge.blocker_id IN (SELECT id FROM base_eligible) \
+                     AND edge.blocked_id IN (SELECT id FROM base_eligible) \
+                 ), \
+                 delete_dep_cycle_reach(start_id, cur_id) AS ( \
+                   SELECT edge.blocker_id, edge.blocked_id \
+                   FROM eligible_delete_dep_edges edge \
+                   WHERE edge.blocker_id <= edge.blocked_id \
+                   UNION \
+                   SELECT reach.start_id, edge.blocked_id \
+                   FROM delete_dep_cycle_reach reach \
+                   JOIN eligible_delete_dep_edges edge \
+                     ON edge.blocker_id = reach.cur_id \
+                 ), \
+                 cyclic_nodes(id) AS ( \
+                   SELECT DISTINCT start_id \
+                   FROM delete_dep_cycle_reach \
+                   WHERE start_id = cur_id \
+                 ), \
+                 blocking_edges(blocker_id, blocked_id) AS ( \
+                   SELECT blocker_id, blocked_id FROM delete_dep_edges \
                    UNION \
                    SELECT kept.id, term.id \
                    FROM job_executions kept \
@@ -6921,6 +6945,8 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                    SELECT je.id \
                    FROM job_executions je \
                    WHERE je.id NOT IN (SELECT id FROM base_eligible) \
+                   UNION \
+                   SELECT id FROM cyclic_nodes \
                    UNION \
                    SELECT provenance.owner_job_execution_id \
                    FROM oxide_batch.ob_scope_resolution_provenance provenance \

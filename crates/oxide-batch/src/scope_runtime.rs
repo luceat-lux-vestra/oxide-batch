@@ -1382,6 +1382,161 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_scope_provenance_chain_is_excluded_without_starvation() {
+        block_on(async {
+            let tenant = ParameterName::new("tenant").expect("tenant");
+            let scoped = component(
+                "resolver-v1",
+                vec![LateBoundInput::new(
+                    tenant.clone(),
+                    LateBoundSource::JobParameter(tenant.clone()),
+                    ParameterValueKind::String,
+                    ParameterCoercion::Exact,
+                    MissingParameterPolicy::Fail,
+                )],
+            );
+            let plan = plan(scoped);
+            let mut params_a = JobParameters::new();
+            params_a
+                .insert(
+                    tenant.clone(),
+                    parameter(
+                        ParameterValue::string("cyclic-a").expect("val"),
+                        ParameterRole::Identifying,
+                    ),
+                )
+                .expect("param");
+            let mut params_b = JobParameters::new();
+            params_b
+                .insert(
+                    tenant.clone(),
+                    parameter(
+                        ParameterValue::string("free-b").expect("val"),
+                        ParameterRole::Identifying,
+                    ),
+                )
+                .expect("param");
+
+            let clock = AdjustableClock::new(SystemTime::UNIX_EPOCH + Duration::from_hours(2));
+            let repository = InMemoryJobRepository::new(
+                Arc::new(clock.clone()),
+                Arc::new(SequentialIdGenerator::new(NonZeroU64::MIN)),
+            );
+
+            // Instance A: Failed E1 restarted to Completed E2, plus E1-owned
+            // provenance citing E2 (creating a delete-dependency cycle).
+            let (_inst_a, e1_id) = create_execution(&repository, &plan, &params_a).await;
+            let mut unit = repository.begin().await.expect("begin e1");
+            let e1 = unit
+                .get_job_execution(e1_id)
+                .await
+                .expect("read e1")
+                .expect("e1");
+            let at = e1.metadata().timestamps().created_at();
+            let e1 = unit
+                .transition_job_execution(
+                    e1.id(),
+                    e1.version(),
+                    LifecycleTransition::new(BatchStatus::Started, at),
+                )
+                .await
+                .expect("start e1");
+            unit.transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::failed(
+                    at,
+                    crate::FailureSummary::new(
+                        crate::FailureCategory::UserComponent,
+                        crate::FailureId::new(1).expect("id"),
+                    ),
+                ),
+            )
+            .await
+            .expect("fail e1");
+            unit.commit().await.expect("commit e1");
+
+            let (_, e2_id) = create_execution(&repository, &plan, &params_a).await;
+            let mut unit = repository.begin().await.expect("begin e2");
+            let e2 = unit
+                .get_job_execution(e2_id)
+                .await
+                .expect("read e2")
+                .expect("e2");
+            let e2 = unit
+                .transition_job_execution(
+                    e2.id(),
+                    e2.version(),
+                    LifecycleTransition::new(BatchStatus::Started, at),
+                )
+                .await
+                .expect("start e2");
+            unit.transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Completed, at),
+            )
+            .await
+            .expect("complete e2");
+            let cyclic_prov = ScopeResolutionProvenance::new(
+                ScopeKind::Job,
+                crate::ScopedComponentId::new("client").expect("comp"),
+                tenant,
+                e1_id,
+                None,
+                ScopeResolutionSource::JobParameter {
+                    job_execution_id: e2_id,
+                    parameter: ParameterName::new("tenant").expect("tenant"),
+                },
+            )
+            .expect("prov");
+            unit.store_scope_resolution_provenance(&[cyclic_prov])
+                .await
+                .expect("store cyclic prov");
+            unit.commit().await.expect("commit e2");
+
+            // Instance B: standalone Completed E3.
+            let (_inst_b, e3_id) = create_execution(&repository, &plan, &params_b).await;
+            let mut unit = repository.begin().await.expect("begin e3");
+            let e3 = unit
+                .get_job_execution(e3_id)
+                .await
+                .expect("read e3")
+                .expect("e3");
+            let e3 = unit
+                .transition_job_execution(
+                    e3.id(),
+                    e3.version(),
+                    LifecycleTransition::new(BatchStatus::Started, at),
+                )
+                .await
+                .expect("start e3");
+            unit.transition_job_execution(
+                e3.id(),
+                e3.version(),
+                LifecycleTransition::new(BatchStatus::Completed, at),
+            )
+            .await
+            .expect("complete e3");
+            unit.commit().await.expect("commit e3");
+
+            clock.advance(Duration::from_hours(2));
+            let retention =
+                crate::RetentionService::new(repository.clone(), Arc::new(clock.clone()));
+            let req = PurgePlanRequest::new(
+                JobName::new("scope_job").expect("job"),
+                TerminalStatusSet::all(),
+                Duration::from_hours(1),
+                PurgeBatchBound::new(10).expect("batch"),
+            )
+            .expect("req");
+            let survey = retention.plan_purge(&req).await.expect("plan");
+            assert_eq!(survey.candidates().len(), 1);
+            assert_eq!(survey.candidates()[0].job_execution_id(), e3_id);
+        });
+    }
+
+    #[test]
     fn compatible_restart_with_existing_provenance_fails_closed() {
         block_on(async {
             let tenant = ParameterName::new("tenant").expect("tenant");

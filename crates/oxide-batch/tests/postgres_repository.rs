@@ -2889,6 +2889,11 @@ async fn cleanup_retention_754_rows(
             continue;
         }
         for stmt in [
+            "DELETE FROM oxide_batch.ob_scope_resolution_provenance \
+             WHERE owner_job_execution_id IN ( \
+               SELECT execution.id FROM oxide_batch.ob_job_execution execution \
+               JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
+               WHERE instance.job_name = $1)",
             "DELETE FROM oxide_batch.ob_step_execution WHERE job_execution_id IN ( \
                SELECT execution.id FROM oxide_batch.ob_job_execution execution \
                JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
@@ -3910,6 +3915,237 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
         assert_eq!(ok_counts.job_executions(), 1);
         assert_eq!(ok_counts.step_executions(), 1);
         assert_eq!(ok_counts.job_instances(), 1);
+
+        repo.close().await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+        pool.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn shared_service_contract_passes_on_postgres_retention_excludes_cyclic_provenance_without_starvation()
+-> Result<(), Box<dyn Error>> {
+    const JOB: &str = "pg_754_cyclic_prov";
+    const OP_PREFIX: &str = "pg754-cyc-";
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_hours(2);
+        let seed_repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let job_name = JobName::new(JOB)?;
+        let def = DefinitionIdentity::tasklet(
+            &job_name,
+            &StepName::new("only")?,
+            DefinitionRevision::new("v1")?,
+            &ComponentRevision::new("tasklet-1")?,
+        )?;
+        let tenant = ParameterName::new("tenant")?;
+
+        // Instance A: Failed E1 restarted to Completed E2, plus E1-owned
+        // provenance citing E2 (cyclic delete dependency).
+        let mut params_a = JobParameters::new();
+        params_a.insert(
+            tenant.clone(),
+            JobParameter::new(
+                ParameterValue::string("cyclic-a")?,
+                ParameterRole::Identifying,
+            ),
+        )?;
+        let key_a = JobInstanceKey::new(job_name.clone(), &params_a);
+        let mut unit = seed_repo.begin().await?;
+        let inst_a = unit
+            .select_or_create_job_instance(&key_a)
+            .await?
+            .instance()
+            .clone();
+        let e1 = unit
+            .create_job_execution_with_definition_and_parameters(inst_a.id(), &def, &params_a)
+            .await?;
+        let e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::failed(
+                    t0,
+                    FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+                ),
+            )
+            .await?;
+        let e2 = unit
+            .create_job_execution_with_definition_and_parameters(inst_a.id(), &def, &params_a)
+            .await?;
+        let e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let cyclic_prov = ScopeResolutionProvenance::new(
+            ScopeKind::Job,
+            ScopedComponentId::new("client")?,
+            tenant.clone(),
+            e1.id(),
+            None,
+            ScopeResolutionSource::JobParameter {
+                job_execution_id: e2.id(),
+                parameter: tenant.clone(),
+            },
+        )?;
+        unit.store_scope_resolution_provenance(&[cyclic_prov])
+            .await?;
+        unit.commit().await?;
+
+        // Instance B: standalone Completed E3.
+        let (_inst_b, e3) = seed_completed_execution_at(&seed_repo, JOB, "free-e3", t0).await?;
+
+        // Instance C: Completed E4 with valid self-owned provenance.
+        let mut params_c = JobParameters::new();
+        params_c.insert(
+            tenant.clone(),
+            JobParameter::new(
+                ParameterValue::string("self-prov-e4")?,
+                ParameterRole::Identifying,
+            ),
+        )?;
+        let key_c = JobInstanceKey::new(job_name.clone(), &params_c);
+        let mut unit_c = seed_repo.begin().await?;
+        let inst_c = unit_c
+            .select_or_create_job_instance(&key_c)
+            .await?
+            .instance()
+            .clone();
+        let e4 = unit_c
+            .create_job_execution_with_definition_and_parameters(inst_c.id(), &def, &params_c)
+            .await?;
+        let e4 = unit_c
+            .transition_job_execution(
+                e4.id(),
+                e4.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e4 = unit_c
+            .transition_job_execution(
+                e4.id(),
+                e4.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
+        let self_prov = ScopeResolutionProvenance::new(
+            ScopeKind::Job,
+            ScopedComponentId::new("client")?,
+            tenant.clone(),
+            e4.id(),
+            None,
+            ScopeResolutionSource::JobParameter {
+                job_execution_id: e4.id(),
+                parameter: tenant,
+            },
+        )?;
+        unit_c
+            .store_scope_resolution_provenance(&[self_prov])
+            .await?;
+        unit_c.commit().await?;
+        seed_repo.close().await?;
+
+        let repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t1)),
+        )
+        .await?;
+        let retention = RetentionService::new(repo.clone(), Arc::new(FixedClock(t1)));
+        let req = PurgePlanRequest::new(
+            job_name,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(10)?,
+        )?;
+        let plan = retention.plan_purge(&req).await?;
+        let planned_ids = plan
+            .candidates()
+            .iter()
+            .map(PurgeCandidate::job_execution_id)
+            .collect::<Vec<_>>();
+        assert_eq!(planned_ids.len(), 2);
+        assert!(planned_ids.contains(&e3.id()));
+        assert!(planned_ids.contains(&e4.id()));
+        assert!(!planned_ids.contains(&e1.id()));
+        assert!(!planned_ids.contains(&e2.id()));
+
+        let report = retention
+            .apply_purge(
+                OperationId::new("pg754-cyc-apply-ok")?,
+                ActorRef::new("operator:754-cyc")?,
+                ReasonCode::new("CYCLIC_SKIP")?,
+                &plan,
+            )
+            .await?;
+        assert_eq!(report.counts().job_executions(), 2);
+        assert_eq!(report.counts().job_instances(), 2);
+
+        // Crafted plan targeting the cyclic pair [E1, E2] fails closed.
+        let crafted = PurgePlan::new(
+            req,
+            PurgeSurvey::new(
+                vec![
+                    PurgeCandidate::new(inst_a.id(), e1.id(), e1.version()),
+                    PurgeCandidate::new(inst_a.id(), e2.id(), e2.version()),
+                ],
+                PurgeCounts::default(),
+            ),
+        );
+        let err = retention
+            .apply_purge(
+                OperationId::new("pg754-cyc-apply-bad")?,
+                ActorRef::new("operator:754-cyc")?,
+                ReasonCode::new("CYCLIC_BLOCK")?,
+                &crafted,
+            )
+            .await;
+        assert!(matches!(err, Err(RetentionError::RetentionPlanStale)));
+
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM oxide_batch.ob_job_execution WHERE id = ANY($1)",
+        )
+        .bind(vec![
+            i64::try_from(e1.id().get())?,
+            i64::try_from(e2.id().get())?,
+        ])
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(remaining, 2);
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
