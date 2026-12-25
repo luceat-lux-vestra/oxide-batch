@@ -14,7 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract::run_runnable_core_repository_contract;
 use oxide_batch::{
-    Clock, JobRepository, RepositoryError, SqliteConfig, SqliteJobRepository, SqliteMigrator,
+    ActorRef, Clock, JobInstanceKey, JobName, JobParameters, JobRepository, OperationId,
+    PurgeBatchBound, PurgePlan, PurgePlanRequest, PurgeSurvey, ReasonCode, RepositoryCapability,
+    RepositoryError, RetentionError, RetentionService, SqliteConfig, SqliteJobRepository,
+    SqliteMigrator, TerminalStatusSet,
 };
 use sqlx::{AssertSqlSafe, Connection};
 
@@ -339,6 +342,107 @@ fn submillisecond_creation_timestamps_match_durable_sqlite_readback() -> Result<
             Some(created_def_job)
         );
         verify_unit.rollback().await?;
+
+        repository.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    remove_database(&path);
+    result
+}
+
+#[test]
+fn sqlite_retention_operations_fail_closed_as_unsupported() -> Result<(), Box<dyn Error>> {
+    let (path, url) = database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let config = SqliteConfig::new(url)?;
+        SqliteMigrator::migrate(&config).await?;
+        let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_secs(1_000)));
+        let repository =
+            SqliteJobRepository::connect(config, Arc::clone(&clock) as Arc<dyn Clock>).await?;
+        let mut unit = repository.begin().await?;
+        let key = JobInstanceKey::new(
+            JobName::new("sqlite-retention-closed")?,
+            &JobParameters::new(),
+        );
+        let instance = unit.select_or_create_job_instance(&key).await?;
+        let instance_id = instance.instance().id();
+        unit.commit().await?;
+
+        let retention = RetentionService::new(repository.clone(), clock);
+        let actor = ActorRef::new("operator:sqlite")?;
+        let reason = ReasonCode::new("UNSUPPORTED_CHECK")?;
+        let request = PurgePlanRequest::new(
+            JobName::new("sqlite-retention-closed")?,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(10)?,
+        )?;
+        let empty_plan = PurgePlan::new(request.clone(), PurgeSurvey::default());
+
+        assert_eq!(
+            retention.hold(instance_id).await,
+            Err(RetentionError::Repository(
+                RepositoryError::UnsupportedCapability {
+                    capability: RepositoryCapability::InstanceHolds
+                }
+            ))
+        );
+        assert_eq!(
+            retention
+                .place_hold(
+                    OperationId::new("sqlite-hold")?,
+                    actor.clone(),
+                    reason.clone(),
+                    instance_id
+                )
+                .await,
+            Err(RetentionError::Repository(
+                RepositoryError::UnsupportedCapability {
+                    capability: RepositoryCapability::RetentionPurge
+                }
+            ))
+        );
+        assert_eq!(
+            retention
+                .release_hold(
+                    OperationId::new("sqlite-release")?,
+                    actor.clone(),
+                    reason.clone(),
+                    instance_id
+                )
+                .await,
+            Err(RetentionError::Repository(
+                RepositoryError::UnsupportedCapability {
+                    capability: RepositoryCapability::RetentionPurge
+                }
+            ))
+        );
+        assert_eq!(
+            retention.plan_purge(&request).await,
+            Err(RetentionError::Repository(
+                RepositoryError::UnsupportedCapability {
+                    capability: RepositoryCapability::RetentionPurge
+                }
+            ))
+        );
+        assert_eq!(
+            retention
+                .apply_purge(
+                    OperationId::new("sqlite-apply")?,
+                    actor,
+                    reason,
+                    &empty_plan
+                )
+                .await,
+            Err(RetentionError::Repository(
+                RepositoryError::UnsupportedCapability {
+                    capability: RepositoryCapability::RetentionPurge
+                }
+            ))
+        );
 
         repository.close().await;
         Ok::<(), Box<dyn Error>>(())

@@ -6588,10 +6588,10 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .map(|status| status.as_str().to_owned())
                 .collect::<Vec<_>>();
             let now = self.repository.clock.now();
-            let threshold = system_time_millis(
-                now.checked_sub(request.minimum_age())
-                    .ok_or(RepositoryError::Unavailable)?,
-            )?;
+            let Some(cutoff) = now.checked_sub(request.minimum_age()) else {
+                return Ok(PurgeSurvey::default());
+            };
+            let threshold = system_time_millis(cutoff)?;
             let limit = i64::from(request.batch().get());
             let rows = sqlx::query(
                 "SELECT execution.job_instance_id, execution.id, execution.version \
@@ -6601,11 +6601,14 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                  WHERE instance.job_name = $1 \
                    AND instance.hold_actor IS NULL \
                    AND execution.status = ANY($2) \
-                   AND execution.updated_at < to_timestamp($3::double precision / 1000.0) \
+                   AND execution.updated_at <= to_timestamp($3::double precision / 1000.0) \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM oxide_batch.ob_job_execution sibling \
                      WHERE sibling.job_instance_id = execution.job_instance_id \
                        AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_execution child \
+                     WHERE child.restart_of_execution_id = execution.id) \
                    AND NOT EXISTS ( \
                      SELECT 1 \
                      FROM oxide_batch.ob_scope_resolution_provenance provenance \
@@ -6614,6 +6617,14 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                      WHERE provenance.owner_job_execution_id <> execution.id \
                        AND (provenance.source_job_execution_id = execution.id \
                          OR source_step.job_execution_id = execution.id)) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                     WHERE lineage.source_job_execution_id = execution.id \
+                        OR lineage.target_job_execution_id = execution.id \
+                        OR lineage.target_job_instance_id = execution.job_instance_id) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                     WHERE link.child_job_execution_id = execution.id) \
                  ORDER BY execution.job_instance_id, execution.id \
                  LIMIT $4",
             )
@@ -6643,6 +6654,24 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
         plan: &'a PurgePlan,
     ) -> BoxFuture<'a, Result<PurgeCounts, RepositoryError>> {
         Box::pin(async move {
+            if plan.candidates().is_empty() {
+                return Ok(PurgeCounts::default());
+            }
+            let batch_limit = usize::try_from(plan.request().batch().get()).unwrap_or(usize::MAX);
+            if plan.candidates().len() > batch_limit {
+                return Err(RepositoryError::RetentionPlanStale);
+            }
+            let mut seen_executions = BTreeSet::new();
+            let mut candidate_instances = Vec::with_capacity(plan.candidates().len());
+            for candidate in plan.candidates() {
+                if !seen_executions.insert(candidate.job_execution_id()) {
+                    return Err(RepositoryError::RetentionPlanStale);
+                }
+                candidate_instances.push(database_id(
+                    candidate.job_instance_id().get(),
+                    IdentifierKind::JobInstance,
+                )?);
+            }
             let executions = candidate_execution_ids(plan.candidates())?;
             let instances = candidate_instance_ids(plan.candidates())?;
             let versions = plan
@@ -6656,19 +6685,54 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 .iter()
                 .map(|status| status.as_str().to_owned())
                 .collect::<Vec<_>>();
+            let now = self.repository.clock.now();
+            let Some(cutoff) = now.checked_sub(plan.request().minimum_age()) else {
+                return Err(RepositoryError::RetentionPlanStale);
+            };
+            let threshold_ms = system_time_millis(cutoff)?;
+
+            // Lock instances then their executions in canonical order before
+            // revalidating eligibility, serializing against concurrent holds,
+            // launches, and restarts.
+            sqlx::query(
+                "SELECT id FROM oxide_batch.ob_job_instance \
+                 WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            )
+            .bind(&instances)
+            .fetch_all(&mut **self.transaction()?)
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+            sqlx::query(
+                "SELECT id FROM oxide_batch.ob_job_execution \
+                 WHERE job_instance_id = ANY($1) ORDER BY id FOR UPDATE",
+            )
+            .bind(&instances)
+            .fetch_all(&mut **self.transaction()?)
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+
             let confirmed = sqlx::query(
                 "SELECT count(*) AS matched \
-                 FROM unnest($1::bigint[], $2::bigint[]) AS candidate(id, version) \
+                 FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) \
+                   AS candidate(instance_id, id, version) \
                  JOIN oxide_batch.ob_job_execution execution \
-                   ON execution.id = candidate.id AND execution.version = candidate.version \
+                   ON execution.id = candidate.id \
+                  AND execution.job_instance_id = candidate.instance_id \
+                  AND execution.version = candidate.version \
                  JOIN oxide_batch.ob_job_instance instance \
                    ON instance.id = execution.job_instance_id \
-                 WHERE instance.hold_actor IS NULL \
-                   AND execution.status = ANY($3) \
+                 WHERE instance.job_name = $4 \
+                   AND instance.hold_actor IS NULL \
+                   AND execution.status = ANY($5) \
+                   AND execution.updated_at <= to_timestamp($6::double precision / 1000.0) \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM oxide_batch.ob_job_execution sibling \
                      WHERE sibling.job_instance_id = execution.job_instance_id \
                        AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_execution child \
+                     WHERE child.restart_of_execution_id = execution.id \
+                       AND child.id <> ALL($2)) \
                    AND NOT EXISTS ( \
                      SELECT 1 \
                      FROM oxide_batch.ob_scope_resolution_provenance provenance \
@@ -6676,11 +6740,22 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        ON source_step.id = provenance.source_step_execution_id \
                      WHERE provenance.owner_job_execution_id <> execution.id \
                        AND (provenance.source_job_execution_id = execution.id \
-                         OR source_step.job_execution_id = execution.id))",
+                         OR source_step.job_execution_id = execution.id)) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                     WHERE lineage.source_job_execution_id = execution.id \
+                        OR lineage.target_job_execution_id = execution.id \
+                        OR lineage.target_job_instance_id = execution.job_instance_id) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                     WHERE link.child_job_execution_id = execution.id)",
             )
+            .bind(&candidate_instances)
             .bind(&executions)
             .bind(&versions)
+            .bind(plan.request().job_name().as_str())
             .bind(&statuses)
+            .bind(threshold_ms)
             .fetch_one(&mut **self.transaction()?)
             .await
             .map_err(|_| RepositoryError::Unavailable)?;
@@ -6747,12 +6822,26 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     &executions,
                 )
                 .await?;
-            let job_executions = self
-                .purge_delete(
-                    "DELETE FROM oxide_batch.ob_job_execution WHERE id = ANY($1)",
-                    &executions,
-                )
-                .await?;
+            // Delete leaf-first so multi-execution restart chains inside one
+            // batch satisfy `restart_of_execution_id ON DELETE RESTRICT`.
+            let mut job_executions = 0_u64;
+            let expected_executions = u64::try_from(executions.len()).unwrap_or(u64::MAX);
+            while job_executions < expected_executions {
+                let deleted = self
+                    .purge_delete(
+                        "DELETE FROM oxide_batch.ob_job_execution execution \
+                         WHERE execution.id = ANY($1) \
+                           AND NOT EXISTS ( \
+                             SELECT 1 FROM oxide_batch.ob_job_execution child \
+                             WHERE child.restart_of_execution_id = execution.id)",
+                        &executions,
+                    )
+                    .await?;
+                if deleted == 0 {
+                    return Err(RepositoryError::RetentionPlanStale);
+                }
+                job_executions = job_executions.saturating_add(deleted);
+            }
             let orphaned_requests = self
                 .purge_delete(
                     "DELETE FROM oxide_batch.ob_operator_request \
@@ -6782,7 +6871,14 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     "DELETE FROM oxide_batch.ob_job_instance WHERE id = ANY($1) \
                      AND NOT EXISTS ( \
                        SELECT 1 FROM oxide_batch.ob_job_execution execution \
-                       WHERE execution.job_instance_id = oxide_batch.ob_job_instance.id)",
+                       WHERE execution.job_instance_id = oxide_batch.ob_job_instance.id) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                       WHERE link.parent_job_instance_id = oxide_batch.ob_job_instance.id \
+                          OR link.child_job_instance_id = oxide_batch.ob_job_instance.id) \
+                     AND NOT EXISTS ( \
+                       SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                       WHERE lineage.target_job_instance_id = oxide_batch.ob_job_instance.id)",
                     &instances,
                 )
                 .await?;

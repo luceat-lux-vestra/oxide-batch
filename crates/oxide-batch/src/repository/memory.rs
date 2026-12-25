@@ -341,6 +341,7 @@ struct MemoryState {
     definition_upgrades: BTreeMap<(JobName, [u8; 32], [u8; 32]), DefinitionUpgrade>,
     fork_lineages: BTreeMap<OperationId, ForkLineage>,
     fork_job_contexts: BTreeMap<JobExecutionId, ExecutionContext>,
+    restart_sources: BTreeMap<JobExecutionId, JobExecutionId>,
     upgrade_sources: BTreeMap<JobExecutionId, JobExecutionId>,
     upgrade_seeds: BTreeMap<(JobExecutionId, NodeId), MemoryUpgradeNodeSeed>,
     job_name_order: BTreeMap<JobName, u64>,
@@ -1359,8 +1360,44 @@ impl InMemoryUnitOfWork<'_> {
         Ok(false)
     }
 
+    fn has_restart_successor(
+        &self,
+        execution_id: JobExecutionId,
+        excluded: &BTreeSet<JobExecutionId>,
+    ) -> bool {
+        self.staged
+            .restart_sources
+            .iter()
+            .any(|(child, source)| *source == execution_id && !excluded.contains(child))
+            || self
+                .staged
+                .upgrade_sources
+                .iter()
+                .any(|(child, source)| *source == execution_id && !excluded.contains(child))
+    }
+
+    fn has_fork_lineage_protection(
+        &self,
+        execution_id: JobExecutionId,
+        instance_id: JobInstanceId,
+    ) -> bool {
+        self.staged.fork_lineages.values().any(|lineage| {
+            lineage.source_execution_id() == execution_id
+                || lineage.target_execution_id() == execution_id
+                || lineage.target_instance_id() == instance_id
+        })
+    }
+
+    fn has_nested_child_reference(&self, execution_id: JobExecutionId) -> bool {
+        self.staged.nested_job_links.values().any(|link| {
+            link.child_job_execution_id() == execution_id
+                && link.parent_job_execution_id() != execution_id
+        })
+    }
+
     fn purge_eligible(&self, request: &PurgePlanRequest, now: SystemTime) -> Vec<PurgeCandidate> {
         let mut candidates = Vec::new();
+        let excluded = BTreeSet::new();
         for (instance_id, instance) in &self.staged.instances_by_id {
             if instance.key().job_name() != request.job_name()
                 || self.staged.holds.contains_key(instance_id)
@@ -1395,6 +1432,9 @@ impl InMemoryUnitOfWork<'_> {
                 if self
                     .scope_source_referenced_by_other_execution(execution.id())
                     .unwrap_or(true)
+                    || self.has_restart_successor(execution.id(), &excluded)
+                    || self.has_fork_lineage_protection(execution.id(), *instance_id)
+                    || self.has_nested_child_reference(execution.id())
                 {
                     continue;
                 }
@@ -2175,6 +2215,9 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .next_execution_attempt_by_instance
                 .insert(job_instance_id, attempt.get());
             self.staged.execution_definitions.insert(id, definition);
+            if let Some(source_id) = restart_source {
+                self.staged.restart_sources.insert(id, source_id);
+            }
             if selected_upgrade.is_some() {
                 self.materialize_scope_seeds(id, None, &upgrade_job_scope)?;
                 if let Some(source_id) = restart_source {
@@ -4188,15 +4231,40 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         plan: &'a PurgePlan,
     ) -> BoxFuture<'a, Result<PurgeCounts, RepositoryError>> {
         Box::pin(async move {
+            if plan.candidates().is_empty() {
+                return Ok(PurgeCounts::default());
+            }
+            let batch_limit = usize::try_from(plan.request().batch().get()).unwrap_or(usize::MAX);
+            if plan.candidates().len() > batch_limit {
+                return Err(RepositoryError::RetentionPlanStale);
+            }
+            let mut batch_ids = BTreeSet::new();
+            for candidate in plan.candidates() {
+                if !batch_ids.insert(candidate.job_execution_id()) {
+                    return Err(RepositoryError::RetentionPlanStale);
+                }
+            }
+            let now = self.repository.clock.now();
             for candidate in plan.candidates() {
                 let execution = self
                     .staged
                     .job_executions
                     .get(&candidate.job_execution_id())
                     .ok_or(RepositoryError::RetentionPlanStale)?;
+                let instance = self
+                    .staged
+                    .instances_by_id
+                    .get(&candidate.job_instance_id())
+                    .ok_or(RepositoryError::RetentionPlanStale)?;
                 let status = execution.metadata().status();
-                if execution.version() != candidate.version()
+                let age = now
+                    .duration_since(updated_at(execution))
+                    .unwrap_or(Duration::ZERO);
+                if execution.job_instance_id() != candidate.job_instance_id()
+                    || instance.key().job_name() != plan.request().job_name()
+                    || execution.version() != candidate.version()
                     || !plan.request().statuses().contains(status)
+                    || age < plan.request().minimum_age()
                     || self.staged.holds.contains_key(&candidate.job_instance_id())
                 {
                     return Err(RepositoryError::RetentionPlanStale);
@@ -4209,19 +4277,16 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .flatten()
                     .filter_map(|id| self.staged.job_executions.get(id))
                     .all(|sibling| sibling.metadata().status().is_finished());
-                if !siblings_resolved {
+                if !siblings_resolved
+                    || self
+                        .scope_source_referenced_by_other_execution(execution.id())
+                        .unwrap_or(true)
+                    || self.has_restart_successor(execution.id(), &batch_ids)
+                    || self.has_fork_lineage_protection(execution.id(), candidate.job_instance_id())
+                    || self.has_nested_child_reference(execution.id())
+                {
                     return Err(RepositoryError::RetentionPlanStale);
                 }
-            }
-            // Fork identity is immutable; never silently orphan source or target.
-            if plan.candidates().iter().any(|candidate| {
-                self.staged.fork_lineages.values().any(|lineage| {
-                    lineage.source_execution_id() == candidate.job_execution_id()
-                        || lineage.target_execution_id() == candidate.job_execution_id()
-                        || lineage.target_instance_id() == candidate.job_instance_id()
-                })
-            }) {
-                return Err(RepositoryError::RetentionPlanStale);
             }
             let counts = self.purge_counts(plan.candidates());
             for candidate in plan.candidates() {
@@ -4258,10 +4323,40 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 {
                     self.remove_step_execution(step_id);
                 }
+                let removed_links = self
+                    .staged
+                    .nested_job_links
+                    .iter()
+                    .filter(|((parent_exec, _), _)| *parent_exec == execution_id)
+                    .map(|(key, link)| {
+                        (
+                            key.clone(),
+                            link.parent_job_instance_id(),
+                            link.node_id().clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for (key, parent_inst, node_id) in removed_links {
+                    self.staged.nested_job_links.remove(&key);
+                    if let Some(parents) = self
+                        .staged
+                        .nested_job_links_by_instance
+                        .get_mut(&(parent_inst, node_id.clone()))
+                    {
+                        parents.retain(|id| *id != execution_id);
+                        if parents.is_empty() {
+                            self.staged
+                                .nested_job_links_by_instance
+                                .remove(&(parent_inst, node_id));
+                        }
+                    }
+                }
                 self.staged.job_executions.remove(&execution_id);
                 self.staged.execution_attempts.remove(&execution_id);
                 self.staged.job_parameters.remove(&execution_id);
                 self.staged.fork_job_contexts.remove(&execution_id);
+                self.staged.restart_sources.remove(&execution_id);
+                self.staged.upgrade_sources.remove(&execution_id);
                 self.staged
                     .scope_resolution_provenance
                     .retain(|(_, _, _, owner_job, _), _| *owner_job != execution_id);
@@ -4282,6 +4377,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .iter()
                 .map(PurgeCandidate::job_instance_id)
                 .collect::<Vec<_>>();
+            touched.sort_unstable();
             touched.dedup();
             for instance_id in touched {
                 if self
@@ -4289,6 +4385,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .job_executions_by_instance
                     .get(&instance_id)
                     .is_none_or(|executions| !executions.is_empty())
+                    || self.staged.nested_job_links.values().any(|link| {
+                        link.parent_job_instance_id() == instance_id
+                            || link.child_job_instance_id() == instance_id
+                    })
+                    || self
+                        .staged
+                        .fork_lineages
+                        .values()
+                        .any(|lineage| lineage.target_instance_id() == instance_id)
                 {
                     continue;
                 }
