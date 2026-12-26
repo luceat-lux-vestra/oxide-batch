@@ -58,24 +58,33 @@ big-endian u64. Hash the following ordered fields with SHA-256.
 3. For `APPLY_PURGE`, write the validated job name, the number of distinct
    statuses and their durable codes in ascending byte order, minimum age
    as seconds then subsecond nanoseconds, batch bound and the 32 decoded
-   plan digest bytes.
+   review digest bytes.
 
 Use the same typed inputs for the CLI and embedded calls. Equivalent
 duration spellings, status permutations, repeated statuses and hex case
 must agree. Counts, clock readings, mutable hold state and order of CLI
 flags do not participate.
 
-Preserve v1 plan bytes. The digest encodes whole seconds of minimum age.
-Suppose an operator reviews a plan at `1h` and first applies it with
-`3600001ms` under a new, uncontested operation ID. With other inputs
-unchanged, the fresh survey can still select the same ordered candidates
-and versions.
-The digests then match and apply can succeed if all transactional guards
-pass. The PostgreSQL adapter uses the supplied `3600001ms` for its
-millisecond eligibility cutoff. If the candidates or versions differ,
-the CLI returns `PLAN_STALE` without deleting anything. After a successful
-apply, the request digest binds the actual age used. Retrying that ID
-with `1h` conflicts even if the v1 plan digest is unchanged.
+### Reviewed minimum age
+
+Preserve the v1 plan digest in the sealed plan and audit row. For review,
+use the same canonical writer and SHA-256 with the tag
+`oxide-batch.retention-review.v1`. Write the 32 bytes of the v1 plan
+digest, then minimum age in seconds and subsecond nanoseconds.
+Embedded callers derive this review digest from the sealed plan. On
+replay, recompute it from the stored plan digest and the requested age
+and verify it alongside the request digest.
+
+Show `minimum_age_ms` and the review digest as `plan_digest` in CLI plan
+output. Require that digest for `--plan-digest` on apply and dry-run.
+Never fall back to the bare v1 digest. Unapplied pre-upgrade plans
+require a new review. Keep the v1 digest in audit projections and
+document the distinction in the CLI contract before rollout.
+
+For a fresh operation ID, reviewing `1h` and applying `3600001ms` must
+yield `PLAN_STALE` without deletion or audit append, even with identical
+candidates and versions. Equivalent `3600000ms` passes the age check.
+Changing the age on a committed operation ID is an intent conflict.
 
 ### Processing and races
 
@@ -109,7 +118,8 @@ with `1h` conflicts even if the v1 plan digest is unchanged.
    lack that digest and follow the conflict rule below.
 
 3. Only a confirmed miss permits fresh work. For CLI purge, the service
-   obtains a bounded plan and compares its digest with the reviewed one.
+   obtains a bounded plan and compares its recomputed review digest with
+   the supplied one.
    A mismatch stops apply and follows the race check below. For both
    CLI and embedded purge, the adapter must revalidate the plan and
    eligibility in the transaction that deletes and appends. Preserve hold
@@ -117,12 +127,16 @@ with `1h` conflicts even if the v1 plan digest is unchanged.
    an old receipt.
 4. Two callers can both observe absence. A losing request can see a stale
    survey, stale locked candidate, duplicate audit key or in-memory
-   revision conflict. Release the losing unit first, rolling back all staged
-   effects. On a pre-write survey mismatch or a known abort from one of
-   these races, perform one fresh lookup with the same identity rules.
-   A matching winner supplies the recorded outcome. If absent, return
-   the original error (`PLAN_STALE` for a digest mismatch). Never loop
-   or retry a mutation automatically.
+   revision conflict. Treat `JobInstanceNotFound` on either `HOLD` or
+   `RELEASE_HOLD` as a possible race. A purge can remove the target after
+   the initial miss. Both writes must detect a missing target, including
+   a release that updates zero rows after reading the instance.
+   Release the losing unit first, rolling back all staged effects.
+   On a pre-write survey mismatch or a known abort from one of these
+   races, perform one fresh receipt lookup with the same identity rules.
+   Apply step 2 to a hit, including recorded rejections and conflicts.
+   If no receipt exists, return the original error (`PLAN_STALE` for a
+   digest mismatch). Never loop or retry a mutation automatically.
 5. Only the named audit identity constraint identifies a duplicate insert.
    Surface other database, decode, timeout and rollback failures. Preserve
    an ambiguous commit as `OperationOutcomeUnknown` for explicit recovery
@@ -191,10 +205,11 @@ adapter, ledger promotion or archive capability follows from this decision.
   Verify canonical vectors, empty and nonempty purges, lost stdout,
   reconnect, actor/reason/target conflicts, declined confirmation, dry-run
   and redaction. Verify a completed CLI retry skips the survey, a dry-run
-  still surveys, and a first apply with a fractional age change covers
-  both matching and changed candidate sets. Check recorded rejections
-  and both attached and detached legacy targets. Assert that replay
-  cannot mutate a later hold or batch.
+  still surveys, and first apply rejects a 1 ms age change with both
+  unchanged and changed candidates. Test equivalent units and rejection
+  of bare v1 digests. Check recorded rejections and both attached and
+  detached legacy targets. Assert that replay cannot mutate a later
+  hold or batch.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
@@ -202,6 +217,10 @@ adapter, ledger promotion or archive capability follows from this decision.
 - Force both callers past the initial miss. Check exact and conflicting
   duplicates, transaction rollback, one audit row and one effect, including
   the stale-survey window and a single available database connection.
+  For both hold actions, purge after the winner commits and before the
+  loser writes (release a winning hold first). Verify detached replay
+  for identical intent, conflict for changed intent and the original
+  `JobInstanceNotFound` if no receipt exists.
   Inject lookup, insert, rollback, deadline and ambiguous commit failures.
 - Exercise PostgreSQL 15 and 18 migrations, legacy and malformed rows,
   least privilege, schema refusal, bounded queries and existing purge
