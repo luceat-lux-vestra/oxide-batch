@@ -17,7 +17,7 @@ use oxide_batch::{
     JobParameters, JobRepository, LifecycleTransition, OperationId, PostgresConfig,
     PostgresExplorer, PostgresJobRepository, PostgresMigrator, PurgeBatchBound, PurgePlan,
     PurgePlanRequest, ReasonCode, RetentionAction, RetentionError, RetentionOutcome,
-    RetentionService, SequentialIdGenerator, TerminalStatusSet, TlsMode,
+    RetentionRecord, RetentionService, SequentialIdGenerator, TerminalStatusSet, TlsMode,
 };
 use oxide_batch_cli::{DefinitionCatalog, ExitCategory, NoSchema, Services, dispatch, prepare};
 use support::{TestHost, test_identity, words};
@@ -112,25 +112,72 @@ async fn seed<R: JobRepository>(
     Ok((job, id, execution.id()))
 }
 
+async fn hold_then_release<R: JobRepository>(
+    service: &RetentionService<R>,
+    id: JobInstanceId,
+) -> Result<[RetentionRecord; 2]> {
+    let actor = ActorRef::new("ops")?;
+    let reason = ReasonCode::new("CLEANUP")?;
+    let hold = service
+        .place_hold(OperationId::new("hold")?, actor.clone(), reason.clone(), id)
+        .await?;
+    let release = service
+        .release_hold(OperationId::new("release")?, actor, reason, id)
+        .await?;
+    for (report, action) in [
+        (&hold, RetentionAction::Hold),
+        (&release, RetentionAction::ReleaseHold),
+    ] {
+        assert_eq!(report.outcome(), RetentionOutcome::Applied);
+        assert_eq!(report.record().action(), action);
+        assert_eq!(report.record().job_instance_id(), Some(id));
+    }
+    Ok([hold.record().clone(), release.record().clone()])
+}
+
+// Return the observed target so the final assertion can report both
+// detachment failures alongside the independent purge failures.
+async fn replay_target<R: JobRepository>(
+    service: &RetentionService<R>,
+    id: JobInstanceId,
+    before: &RetentionRecord,
+) -> Result<Option<JobInstanceId>> {
+    let mut read = service.repository().begin().await?;
+    let stored = read
+        .find_retention_action(before.action(), before.operation_id())
+        .await?;
+    read.rollback().await?;
+    let stored = stored.ok_or("missing instance action after purge")?;
+    let op = before.operation_id().clone();
+    let actor = before.actor().clone();
+    let reason = before.reason().clone();
+    let replay = match before.action() {
+        RetentionAction::Hold => service.place_hold(op, actor, reason, id).await?,
+        RetentionAction::ReleaseHold => service.release_hold(op, actor, reason, id).await?,
+        _ => return Err("expected hold or release".into()),
+    };
+    assert_eq!(replay.outcome(), RetentionOutcome::Replayed);
+    assert!(replay.hold().is_none());
+    assert_eq!(replay.record(), &stored);
+    assert_eq!(stored.id(), before.id());
+    assert_eq!(stored.applied_at(), before.applied_at());
+    assert_eq!(stored.counts(), before.counts());
+    assert_eq!(stored.outcome(), before.outcome());
+    assert_eq!(stored.action(), before.action());
+    assert_eq!(stored.operation_id(), before.operation_id());
+    assert_eq!(stored.actor(), before.actor());
+    assert_eq!(stored.reason(), before.reason());
+    let mut check = service.repository().begin().await?;
+    let instance = check.get_job_instance(id).await?;
+    check.rollback().await?;
+    assert!(instance.is_none(), "replay recreated the purged instance");
+    Ok(replay.record().job_instance_id())
+}
+
 async fn plans<R: JobRepository>(
     service: &RetentionService<R>,
     job: JobName,
-    id: JobInstanceId,
 ) -> Result<(PurgePlan, PurgePlan)> {
-    let actor = ActorRef::new("ops")?;
-    let reason = ReasonCode::new("CLEANUP")?;
-    let hold = OperationId::new("hold")?;
-    service
-        .place_hold(hold.clone(), actor.clone(), reason.clone(), id)
-        .await?;
-    service
-        .release_hold(
-            OperationId::new("release")?,
-            actor.clone(),
-            reason.clone(),
-            id,
-        )
-        .await?;
     let request = PurgePlanRequest::new(
         job,
         TerminalStatusSet::all(),
@@ -232,7 +279,8 @@ async fn exercise<R: JobRepository + Clone, S: ExplorerRepository + Clone>(
 ) -> Result<()> {
     let (job, id, execution_id) = seed(&repo, &clock).await?;
     let service = RetentionService::new(repo.clone(), clock.clone());
-    let (original, other_age) = plans(&service, job, id).await?;
+    let [hold, release] = hold_then_release(&service, id).await?;
+    let (original, other_age) = plans(&service, job).await?;
     let actor = ActorRef::new("ops")?;
     let reason = ReasonCode::new("CLEANUP")?;
     let services = || {
@@ -263,11 +311,10 @@ async fn exercise<R: JobRepository + Clone, S: ExplorerRepository + Clone>(
         .find_retention_action(RetentionAction::ApplyPurge, &op)
         .await?
         .ok_or("missing purge")?;
-    let hold_record = read
-        .find_retention_action(RetentionAction::Hold, &OperationId::new("hold")?)
-        .await?
-        .ok_or("missing hold")?;
+    assert!(read.get_job_instance(id).await?.is_none());
     read.rollback().await?;
+    let hold_target = replay_target(&service, id, &hold).await?;
+    let release_target = replay_target(&service, id, &release).await?;
     assert_eq!(receipt.counts().job_executions(), 1);
     assert_eq!(receipt.plan_digest(), Some(original.digest()));
     let exact = service
@@ -303,13 +350,18 @@ async fn exercise<R: JobRepository + Clone, S: ExplorerRepository + Clone>(
         ExitCategory::OptimisticConflict
     );
     eprintln!(
-        "hold detached = {}, changed plan = {:?}, CLI retry = {category:?}",
-        hold_record.job_instance_id().is_none(),
+        "hold detached = {}, release detached = {}, changed plan = {:?}, CLI retry = {category:?}",
+        hold_target.is_none(),
+        release_target.is_none(),
         changed
             .as_ref()
             .map(|r| (r.outcome(), r.counts().job_executions()))
     );
-    assert_eq!((conflict, category), (true, ExitCategory::Success));
+    assert_eq!(
+        (conflict, category, hold_target, release_target),
+        (true, ExitCategory::Success, None, None),
+        "changed plan conflict, identical CLI retry, replayed hold and release targets"
+    );
     assert!(rejected);
     let result = &retry.envelope()["data"];
     assert_eq!(result["outcome"], "REPLAYED");

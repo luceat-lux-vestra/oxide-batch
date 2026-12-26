@@ -19,14 +19,21 @@ different reasons.
 | Same key, different actor or reason | Replayed | Replayed |
 | Same candidates, minimum age increased by 1 ms | Same v1 digest, replayed | Same v1 digest, replayed |
 | Hold or release key reused for another instance | Replayed | Replayed |
-| Original hold target after purge | ID present | NULL |
+| Exact hold and release retries after purge | Both replay with the original ID | Both replay with a null ID |
 | Identical CLI apply after broken stdout | PLAN_STALE | PLAN_STALE |
 | Fresh ID with the stale digest, or dry-run with that digest | Optimistic conflict | Optimistic conflict |
 
 One execution was deleted in the first apply. Subsequent reports of one
 deletion reflect the earlier receipt. A separate database query found one
 row per action, with one execution counted only on the purge row. Both
-hold and release rows survived with null instance references.
+hold and release rows survived with null instance references in PostgreSQL.
+
+For each instance action, the probe captures the original receipt, reads
+the stored row after purge and retries the original request. In both
+repositories the result was `Replayed` with the stored post-purge record.
+The action ID, timestamp, counts and stored outcome matched the original
+receipt. Neither replay returned a live hold or recreated the instance.
+Only the in-memory adapter retained the instance IDs.
 
 The [probe](0005-retention-replay.rs) drives CLI preparation and dispatch
 through the injected host, creates new services over the same repository,
@@ -88,8 +95,14 @@ migrations and performs a real purge. Use a new, empty database every time.
 )
 ```
 
-The final comparison on this base gives `(false, OptimisticConflict)`
-where `(true, Success)` is required. The boolean tests whether a different
-plan raised `OperationIdConflict`. The exit category covers the identical
-retry. A future fix must also satisfy the remaining assertions for changed
-inputs, the original receipt ID and deletion count.
+The final comparison checks four values together so the earlier purge
+defects cannot mask the replayed target IDs. The required result is
+`(true, Success, None, None)`. The first value checks for
+`OperationIdConflict` on a different plan. The second covers the identical
+CLI retry. The last two are the replayed hold and release instance IDs.
+
+On this base, both repositories produced `false` and `OptimisticConflict`
+for the first two values. PostgreSQL returned `None` for both targets.
+Memory returned `Some(original ID)` for each. A future fix must also pass
+the remaining checks for changed inputs, original receipt ID and deletion
+count.
