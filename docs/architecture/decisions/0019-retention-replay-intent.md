@@ -1,0 +1,150 @@
+# ADR-0019: Retain exact request identity for retention replay
+
+- **State:** Proposed
+- **Date:** 2026-12-26
+- **Owners:** repository and operator maintainers
+- **Decider:** project owner
+- **Work item:** [#755](https://github.com/luceat-lux-vestra/oxide-batch/issues/755)
+- **Related decisions:** [ADR-0006](0006-repository-capability-model.md),
+  [ADR-0007](0007-control-plane-boundary.md) and
+  [ADR-0011](0011-extraction-order-and-value-placement.md)
+
+## Context
+
+An operator can lose the response after a successful purge. Retrying with
+the original operation ID must recover the committed result even if a new
+survey would select different history. Reusing that key with a different
+request must fail without disclosing the prior result or deleting again.
+The [retention contract](../operator-and-explorer-services.md) and
+[Gate C](../../project/m8-gate-c-retention-portability.md) require both.
+
+The [service](../../../crates/oxide-batch/src/service/retention.rs) returns
+any receipt found by action and operation ID. The [CLI](../../../crates/oxide-batch-cli/src/run.rs)
+surveys first, so a successful deletion can make its own retry stale.
+Moving this lookup earlier would still accept a different job, status set
+or age paired with the original digest.
+
+The [audit table](../../../crates/oxide-batch/migrations/0003_operations_and_local_scale.sql)
+stores the plan digest and batch bound. The digest covers selected rows
+that may no longer exist. It cannot be recomputed from the CLI arguments
+alone. Also, the [v1 encoding](../../../crates/oxide-batch-repository/src/retention.rs)
+uses whole seconds while the CLI accepts milliseconds. For holds and
+releases, PostgreSQL clears the instance foreign key when deleting the
+instance. The [reproduction](../spikes/0005-retention-replay.md) demonstrates
+both gaps.
+
+## Proposed decision
+
+Keep the existing unique key `(action, operation_id)`. Store a versioned
+32-byte request digest on the same audit row, atomically with the effect.
+Keep the plan digest as the independent deletion guard. Retain no extra
+candidate IDs, user parameters, contexts, or payloads.
+
+### Identity
+
+Own the encoding in `oxide-batch-repository`. Use the existing
+[CanonicalWriter](../../../crates/oxide-batch-repository/src/request.rs)
+with tag `oxide-batch.retention-intent.v1`. Encode strings as length-prefixed
+UTF-8, bytes with the same length prefix, and lengths and numbers as
+big-endian u64. Hash the following ordered fields with SHA-256.
+
+1. Write the tag, durable action code, operation ID, opaque actor reference
+   and reason code as strings.
+2. For `HOLD` and `RELEASE_HOLD`, write the original numeric instance ID.
+3. For `APPLY_PURGE`, write the validated job name, the number of distinct
+   statuses and their durable codes in ascending byte order, minimum age
+   as seconds then subsecond nanoseconds, batch bound and the 32 decoded
+   plan digest bytes.
+
+Use the same typed inputs for the CLI and embedded calls. Equivalent
+duration spellings, status permutations, repeated statuses and hex case
+must agree. Counts, clock readings, mutable hold state and order of CLI
+flags do not participate. Preserve v1 plan bytes. The request digest
+distinguishes fractional ages on replay. It does not change the precision
+of the existing first-apply guard.
+
+### Processing and races
+
+1. Enforce authorization, validation and destructive confirmation before
+   exposing any receipt. Require exactly 64 ASCII hex digits for a purge.
+   Dry-run only checks the current survey and guard. It never applies,
+   appends or returns a previous success.
+2. The service reads the key before surveying live candidates. For an
+   applied row, require equal request identity and consistency with all
+   available audit fields. A detached hold still has its original digest.
+   Return `Replayed` with the stored action ID, outcome, timestamp at
+   durable precision and original counts. Do not recreate a hold. Reject
+   different intent with `OperationIdConflict` and no prior record.
+3. On absence, the CLI supplies the validated selection and reviewed
+   digest to the service. The service obtains a bounded plan and compares
+   the digest. Embedded calls already carry a sealed plan. In both cases
+   the adapter must still revalidate the plan and eligibility in the
+   transaction that deletes and appends. Preserve the existing hold locks,
+   lineage guards and batch ceiling. A new ID cannot recover an old receipt.
+4. Two callers can both observe absence. A losing request can see a stale
+   survey, stale locked candidate, duplicate audit key or in-memory
+   revision conflict. Release the losing unit first, rolling back all staged
+   effects. After a known abort, perform at most one fresh lookup with
+   the same identity rules. If absent, return the original error. Never
+   loop or retry a mutation automatically.
+5. Only the named audit identity constraint identifies a duplicate insert.
+   Surface other database, decode, timeout and rollback failures. Preserve
+   an ambiguous commit as `OperationOutcomeUnknown` for explicit recovery
+   with the same ID. A failed read never implies absence. Keep digests,
+   request fields and prior counts out of conflict diagnostics and telemetry.
+
+### Migration and compatibility
+
+Use a forward PostgreSQL migration from the then-current schema (12 on the
+examined base). Quiesce writers, verify backup and reject incompatible
+schema versions at startup. Preserve existing rows and unique keys.
+Mark pre-upgrade rows explicitly as legacy during migration. Afterward,
+require a supported version and exactly 32 non-null digest bytes on every
+new insert. Enforce that distinction at the database boundary, including
+direct adapter writes. Restrict subsequent updates to the existing foreign
+key detachment. Test grants and restore the verified backup on rollback.
+
+Legacy rows still reserve their keys. Never infer missing selectors from
+live history or from the retry. For a legacy request whose equality cannot
+be established, reject reuse without disclosing the receipt or performing
+a new action. Operators must reconcile against retained audit evidence
+before considering a separately planned operation. This proposal gives up
+automatic replay of those legacy receipts. **Owner acceptance of that
+upgrade limitation is required.** Corrupt or unsupported encodings fail
+as repository errors.
+
+Mirror detachment and request comparison in memory. Review all draft
+constructors, low-level writers, reader projections and the public facade
+together before changing the API. No new destructive command, supported
+adapter, ledger promotion or archive capability follows from this decision.
+
+## Alternatives considered
+
+- Comparing the stored plan digest and batch alone lets changed CLI
+  selectors accompany an old digest and leaves detached holds ambiguous.
+- Keeping the live foreign key prevents eligible instance deletion.
+  Retaining full plans would duplicate potentially sensitive history.
+- A process cache loses the receipt on restart and cannot coordinate
+  concurrent clients. A separate receipt store would need another atomic
+  write and its own retention rules.
+
+## Validation required before implementation is complete
+
+- Move the reproducer into the appropriate service and CLI suites.
+  Verify canonical vectors, empty and nonempty purges, lost stdout,
+  reconnect, actor/reason/target conflicts, declined confirmation, dry-run
+  and redaction. Assert that replay cannot mutate a later hold or batch.
+- Force both callers past the initial miss. Check exact and conflicting
+  duplicates, transaction rollback, one audit row and one effect, including
+  the stale-survey window and a single available database connection.
+  Inject lookup, insert, rollback, deadline and ambiguous commit failures.
+- Exercise PostgreSQL 15 and 18 migrations, legacy and malformed rows,
+  least privilege, backup/restore, schema refusal, bounded queries and
+  existing purge safety tests. Reconcile operator recovery guidance,
+  compatibility evidence and release notes before shipping.
+
+## Revisit triggers
+
+Revisit if the support policy requires automatic recovery of unverifiable
+legacy receipts, the plan encoding changes, or a new adapter cannot commit
+the effect and receipt together.
