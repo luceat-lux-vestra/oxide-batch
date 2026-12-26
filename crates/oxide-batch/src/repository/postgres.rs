@@ -6871,9 +6871,10 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             let Some(threshold) = purge_cutoff_millis(now, request.minimum_age())? else {
                 return Ok(PurgeSurvey::default());
             };
-            let limit = i64::from(request.batch().get());
             let limit_usize = usize::try_from(request.batch().get()).unwrap_or(usize::MAX);
-            // Compute per-instance closure so:
+            // Keyset-page eligible instances in bounded windows so purge planning
+            // does not scan a job's entire history before applying `batch`.
+            // Compute per-instance closure within each window so:
             // - no execution is purged while a restart descendant remains kept;
             // - no scope provenance source is purged while its owner remains
             //   kept (while allowing atomic owner-first purge when both fit);
@@ -6885,300 +6886,296 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             //   while the owner remains independently purgeable;
             // - fetched rows stay bounded by `batch` while skipping oversized
             //   atomic groups without starving later eligible instances.
-            let rows = sqlx::query(
-                "WITH RECURSIVE eligible_job_instances AS ( \
-                   SELECT instance.id \
-                   FROM oxide_batch.ob_job_instance instance \
-                   WHERE instance.job_name = $1 \
-                     AND instance.hold_actor IS NULL \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_execution sibling \
-                       WHERE sibling.job_instance_id = instance.id \
-                         AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
-                       WHERE lineage.target_job_instance_id = instance.id) \
-                 ), \
-                 job_executions AS ( \
-                   SELECT execution.job_instance_id, execution.id, execution.version, \
-                          execution.status, execution.updated_at, \
-                          execution.restart_of_execution_id \
-                   FROM oxide_batch.ob_job_execution execution \
-                   JOIN eligible_job_instances instance \
-                     ON instance.id = execution.job_instance_id \
-                 ), \
-                 base_eligible AS ( \
-                   SELECT execution.job_instance_id, execution.id, execution.version, \
-                          execution.status, execution.restart_of_execution_id \
-                   FROM job_executions execution \
-                   WHERE execution.status = ANY($2) \
-                     AND execution.updated_at <= to_timestamp($3::double precision / 1000.0) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
-                       WHERE lineage.source_job_execution_id = execution.id \
-                          OR lineage.target_job_execution_id = execution.id) \
-                     AND NOT EXISTS ( \
-                       SELECT 1 FROM oxide_batch.ob_nested_job_link link \
-                       WHERE link.child_job_execution_id = execution.id) \
-                 ), \
-                 delete_dep_edges(blocker_id, blocked_id) AS ( \
-                   SELECT child.id, child.restart_of_execution_id \
-                   FROM job_executions child \
-                   WHERE child.restart_of_execution_id IS NOT NULL \
-                   UNION \
-                   SELECT provenance.owner_job_execution_id, \
-                          COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                   FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                   LEFT JOIN oxide_batch.ob_step_execution source_step \
-                     ON source_step.id = provenance.source_step_execution_id \
-                   JOIN job_executions src \
-                     ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                   WHERE provenance.owner_job_execution_id <> src.id \
-                   UNION \
-                   SELECT decision.job_execution_id, cited.job_execution_id \
-                   FROM oxide_batch.ob_flow_decision decision \
-                   JOIN oxide_batch.ob_step_execution cited \
-                     ON cited.id = decision.source_step_execution_id \
-                   JOIN job_executions src \
-                     ON src.id = cited.job_execution_id \
-                   WHERE decision.job_execution_id <> cited.job_execution_id \
-                 ), \
-                 eligible_delete_dep_edges(blocker_id, blocked_id) AS ( \
-                   SELECT edge.blocker_id, edge.blocked_id \
-                   FROM delete_dep_edges edge \
-                   WHERE edge.blocker_id IN (SELECT id FROM base_eligible) \
-                     AND edge.blocked_id IN (SELECT id FROM base_eligible) \
-                 ), \
-                 delete_dep_cycle_reach(start_id, cur_id) AS ( \
-                   SELECT edge.blocker_id, edge.blocked_id \
-                   FROM eligible_delete_dep_edges edge \
-                   WHERE edge.blocker_id <= edge.blocked_id \
-                   UNION \
-                   SELECT reach.start_id, edge.blocked_id \
-                   FROM delete_dep_cycle_reach reach \
-                   JOIN eligible_delete_dep_edges edge \
-                     ON edge.blocker_id = reach.cur_id \
-                 ), \
-                 cyclic_nodes(id) AS ( \
-                   SELECT DISTINCT start_id \
-                   FROM delete_dep_cycle_reach \
-                   WHERE start_id = cur_id \
-                 ), \
-                 blocking_edges(blocker_id, blocked_id) AS ( \
-                   SELECT blocker_id, blocked_id FROM delete_dep_edges \
-                   UNION \
-                   SELECT kept.id, term.id \
-                   FROM job_executions kept \
-                   JOIN base_eligible term \
-                     ON term.job_instance_id = kept.job_instance_id \
-                   WHERE kept.status IN ('FAILED', 'STOPPED') \
-                     AND term.status IN ('COMPLETED', 'ABANDONED') \
-                     AND kept.id <> term.id \
-                 ), \
-                 initial_blocked(id) AS ( \
-                   SELECT je.id \
-                   FROM job_executions je \
-                   WHERE je.id NOT IN (SELECT id FROM base_eligible) \
-                   UNION \
-                   SELECT id FROM cyclic_nodes \
-                   UNION \
-                   SELECT provenance.owner_job_execution_id \
-                   FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                   LEFT JOIN oxide_batch.ob_step_execution source_step \
-                     ON source_step.id = provenance.source_step_execution_id \
-                   JOIN job_executions src \
-                     ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                   WHERE provenance.owner_job_execution_id <> src.id \
-                     AND provenance.owner_job_execution_id NOT IN (SELECT id FROM base_eligible) \
-                   UNION \
-                   SELECT decision.job_execution_id \
-                   FROM oxide_batch.ob_flow_decision decision \
-                   JOIN oxide_batch.ob_step_execution cited \
-                     ON cited.id = decision.source_step_execution_id \
-                   JOIN job_executions src \
-                     ON src.id = cited.job_execution_id \
-                   WHERE decision.job_execution_id <> cited.job_execution_id \
-                     AND decision.job_execution_id NOT IN (SELECT id FROM base_eligible) \
-                 ), \
-                 blocked(id) AS ( \
-                   SELECT id FROM initial_blocked \
-                   UNION \
-                   SELECT edge.blocked_id \
-                   FROM blocking_edges edge \
-                   JOIN blocked b ON b.id = edge.blocker_id \
-                   WHERE edge.blocked_id IN (SELECT id FROM base_eligible) \
-                 ), \
-                 closed_eligible AS ( \
-                   SELECT * FROM base_eligible \
-                   WHERE id NOT IN (SELECT id FROM blocked) \
-                 ), \
-                 instance_atomicity AS ( \
-                   SELECT job_instance_id, \
-                          (bool_or(status IN ('COMPLETED', 'ABANDONED')) \
-                           AND bool_or(status IN ('FAILED', 'STOPPED'))) AS atomic_group \
-                   FROM closed_eligible \
-                   GROUP BY job_instance_id \
-                 ), \
-                 closed_with_atomicity AS ( \
-                   SELECT ce.job_instance_id, ce.id, ce.version, \
-                          ce.restart_of_execution_id, ia.atomic_group \
-                   FROM closed_eligible ce \
-                   JOIN instance_atomicity ia \
-                     ON ia.job_instance_id = ce.job_instance_id \
-                 ), \
-                 non_atomic_prov_blocked(id) AS ( \
-                   SELECT ce.id \
-                   FROM closed_with_atomicity ce \
-                   WHERE NOT ce.atomic_group \
-                     AND (EXISTS ( \
-                       SELECT 1 \
+            let mut candidates = Vec::new();
+            let mut last_instance_id = 0_i64;
+            while candidates.len() < limit_usize {
+                let remaining = limit_usize - candidates.len();
+                let remaining_i64 = i64::try_from(remaining).unwrap_or(i64::MAX);
+                let window_size = remaining_i64.clamp(16, 64);
+                let window_size_usize = usize::try_from(window_size).unwrap_or(64);
+                let window_ids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT instance.id \
+                     FROM oxide_batch.ob_job_instance instance \
+                     WHERE instance.job_name = $1 \
+                       AND instance.id > $2 \
+                       AND instance.hold_actor IS NULL \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_job_execution sibling \
+                         WHERE sibling.job_instance_id = instance.id \
+                           AND sibling.status IN ('STARTING', 'STARTED', 'STOPPING', 'UNKNOWN')) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                         WHERE lineage.target_job_instance_id = instance.id) \
+                     ORDER BY instance.id \
+                     LIMIT $3",
+                )
+                .bind(request.job_name().as_str())
+                .bind(last_instance_id)
+                .bind(window_size)
+                .fetch_all(&mut **self.transaction()?)
+                .await
+                .map_err(|_| RepositoryError::Unavailable)?;
+                if window_ids.is_empty() {
+                    break;
+                }
+                last_instance_id = *window_ids.last().unwrap_or(&last_instance_id);
+                let exhausted = window_ids.len() < window_size_usize;
+
+                let rows = sqlx::query(
+                    "WITH RECURSIVE job_executions AS ( \
+                       SELECT execution.job_instance_id, execution.id, execution.version, \
+                              execution.status, execution.updated_at, \
+                              execution.restart_of_execution_id \
+                       FROM oxide_batch.ob_job_execution execution \
+                       WHERE execution.job_instance_id = ANY($1) \
+                     ), \
+                     base_eligible AS ( \
+                       SELECT execution.job_instance_id, execution.id, execution.version, \
+                              execution.status, execution.restart_of_execution_id \
+                       FROM job_executions execution \
+                       WHERE execution.status = ANY($2) \
+                         AND execution.updated_at <= to_timestamp($3::double precision / 1000.0) \
+                         AND NOT EXISTS ( \
+                           SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
+                           WHERE lineage.source_job_execution_id = execution.id \
+                              OR lineage.target_job_execution_id = execution.id) \
+                         AND NOT EXISTS ( \
+                           SELECT 1 FROM oxide_batch.ob_nested_job_link link \
+                           WHERE link.child_job_execution_id = execution.id) \
+                     ), \
+                     delete_dep_edges(blocker_id, blocked_id) AS ( \
+                       SELECT child.id, child.restart_of_execution_id \
+                       FROM job_executions child \
+                       WHERE child.restart_of_execution_id IS NOT NULL \
+                       UNION \
+                       SELECT provenance.owner_job_execution_id, \
+                              COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
                        FROM oxide_batch.ob_scope_resolution_provenance provenance \
                        LEFT JOIN oxide_batch.ob_step_execution source_step \
                          ON source_step.id = provenance.source_step_execution_id \
-                       WHERE provenance.owner_job_execution_id <> ce.id \
-                         AND (provenance.source_job_execution_id = ce.id \
-                           OR source_step.job_execution_id = ce.id)) \
-                       OR EXISTS ( \
-                         SELECT 1 \
-                         FROM oxide_batch.ob_flow_decision decision \
-                         JOIN oxide_batch.ob_step_execution cited \
-                           ON cited.id = decision.source_step_execution_id \
-                         WHERE cited.job_execution_id = ce.id \
-                           AND decision.job_execution_id <> ce.id)) \
-                   UNION \
-                   SELECT child.restart_of_execution_id \
-                   FROM closed_with_atomicity child \
-                   JOIN non_atomic_prov_blocked b ON b.id = child.id \
-                   WHERE child.restart_of_execution_id IS NOT NULL \
-                 ), \
-                 final_eligible AS ( \
-                   SELECT * FROM closed_with_atomicity \
-                   WHERE id NOT IN (SELECT id FROM non_atomic_prov_blocked) \
-                 ), \
-                 eligible_instances AS ( \
-                   SELECT job_instance_id, \
-                          count(*)::bigint AS group_size, \
-                          bool_or(atomic_group) AS atomic_group \
-                   FROM final_eligible \
-                   GROUP BY job_instance_id \
-                 ), \
-                 ordered_instances AS ( \
-                   SELECT row_number() OVER (ORDER BY job_instance_id) AS seq, \
-                          job_instance_id, group_size, atomic_group \
-                   FROM eligible_instances \
-                   WHERE NOT atomic_group OR group_size <= $4 \
-                 ), \
-                 walk_instances(seq, job_instance_id, atomic_group, used_rows, take_rows) AS ( \
-                   SELECT oi.seq, oi.job_instance_id, oi.atomic_group, \
-                          LEAST(oi.group_size, $4)::bigint, \
-                          LEAST(oi.group_size, $4)::bigint \
-                   FROM ordered_instances oi \
-                   WHERE oi.seq = 1 \
-                   UNION ALL \
-                   SELECT oi.seq, oi.job_instance_id, oi.atomic_group, \
-                          CASE \
-                            WHEN oi.atomic_group AND w.used_rows + oi.group_size > $4 \
-                              THEN w.used_rows \
-                            ELSE LEAST(w.used_rows + oi.group_size, $4)::bigint \
-                          END, \
-                          CASE \
-                            WHEN oi.atomic_group AND w.used_rows + oi.group_size > $4 \
-                              THEN 0::bigint \
-                            ELSE LEAST(oi.group_size, $4 - w.used_rows)::bigint \
-                          END \
-                   FROM walk_instances w \
-                   JOIN ordered_instances oi ON oi.seq = w.seq + 1 \
-                   WHERE w.used_rows < $4 \
-                 ), \
-                 picked_instances AS ( \
-                   SELECT job_instance_id, take_rows \
-                   FROM walk_instances \
-                   WHERE take_rows > 0 \
-                 ), \
-                 ranked_rows AS ( \
-                   SELECT fe.job_instance_id, fe.id, fe.version, \
-                          fe.restart_of_execution_id, fe.atomic_group, \
-                          pi.take_rows, \
-                          row_number() OVER ( \
-                            PARTITION BY fe.job_instance_id \
-                            ORDER BY fe.id DESC \
-                          ) AS rn \
-                   FROM final_eligible fe \
-                   JOIN picked_instances pi ON pi.job_instance_id = fe.job_instance_id \
-                 ) \
-                 SELECT job_instance_id, id, version, restart_of_execution_id, atomic_group \
-                 FROM ranked_rows \
-                 WHERE atomic_group OR rn <= take_rows \
-                 ORDER BY job_instance_id, id",
-            )
-            .bind(request.job_name().as_str())
-            .bind(&statuses)
-            .bind(threshold)
-            .bind(limit)
-            .fetch_all(&mut **self.transaction()?)
-            .await
-            .map_err(|_| RepositoryError::Unavailable)?;
+                       JOIN job_executions src \
+                         ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
+                       WHERE provenance.owner_job_execution_id <> src.id \
+                       UNION \
+                       SELECT decision.job_execution_id, cited.job_execution_id \
+                       FROM oxide_batch.ob_flow_decision decision \
+                       JOIN oxide_batch.ob_step_execution cited \
+                         ON cited.id = decision.source_step_execution_id \
+                       JOIN job_executions src \
+                         ON src.id = cited.job_execution_id \
+                       WHERE decision.job_execution_id <> cited.job_execution_id \
+                     ), \
+                     eligible_delete_dep_edges(blocker_id, blocked_id) AS ( \
+                       SELECT edge.blocker_id, edge.blocked_id \
+                       FROM delete_dep_edges edge \
+                       WHERE EXISTS ( \
+                         SELECT 1 FROM base_eligible be WHERE be.id = edge.blocker_id) \
+                         AND EXISTS ( \
+                           SELECT 1 FROM base_eligible be WHERE be.id = edge.blocked_id) \
+                     ), \
+                     delete_dep_cycle_reach(start_id, cur_id) AS ( \
+                       SELECT edge.blocker_id, edge.blocked_id \
+                       FROM eligible_delete_dep_edges edge \
+                       WHERE edge.blocker_id <= edge.blocked_id \
+                       UNION \
+                       SELECT reach.start_id, edge.blocked_id \
+                       FROM delete_dep_cycle_reach reach \
+                       JOIN eligible_delete_dep_edges edge \
+                         ON edge.blocker_id = reach.cur_id \
+                     ), \
+                     cyclic_nodes(id) AS ( \
+                       SELECT DISTINCT start_id \
+                       FROM delete_dep_cycle_reach \
+                       WHERE start_id = cur_id \
+                     ), \
+                     blocking_edges(blocker_id, blocked_id) AS ( \
+                       SELECT blocker_id, blocked_id FROM delete_dep_edges \
+                       UNION \
+                       SELECT kept.id, term.id \
+                       FROM job_executions kept \
+                       JOIN base_eligible term \
+                         ON term.job_instance_id = kept.job_instance_id \
+                       WHERE kept.status IN ('FAILED', 'STOPPED') \
+                         AND term.status IN ('COMPLETED', 'ABANDONED') \
+                         AND kept.id <> term.id \
+                     ), \
+                     initial_blocked(id) AS ( \
+                       SELECT je.id \
+                       FROM job_executions je \
+                       WHERE NOT EXISTS ( \
+                         SELECT 1 FROM base_eligible be WHERE be.id = je.id) \
+                       UNION \
+                       SELECT id FROM cyclic_nodes \
+                       UNION \
+                       SELECT provenance.owner_job_execution_id \
+                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                       LEFT JOIN oxide_batch.ob_step_execution source_step \
+                         ON source_step.id = provenance.source_step_execution_id \
+                       JOIN job_executions src \
+                         ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
+                       WHERE provenance.owner_job_execution_id <> src.id \
+                         AND NOT EXISTS ( \
+                           SELECT 1 FROM base_eligible be \
+                           WHERE be.id = provenance.owner_job_execution_id) \
+                       UNION \
+                       SELECT decision.job_execution_id \
+                       FROM oxide_batch.ob_flow_decision decision \
+                       JOIN oxide_batch.ob_step_execution cited \
+                         ON cited.id = decision.source_step_execution_id \
+                       JOIN job_executions src \
+                         ON src.id = cited.job_execution_id \
+                       WHERE decision.job_execution_id <> cited.job_execution_id \
+                         AND NOT EXISTS ( \
+                           SELECT 1 FROM base_eligible be \
+                           WHERE be.id = decision.job_execution_id) \
+                     ), \
+                     blocked(id) AS ( \
+                       SELECT id FROM initial_blocked \
+                       UNION \
+                       SELECT edge.blocked_id \
+                       FROM blocking_edges edge \
+                       JOIN blocked b ON b.id = edge.blocker_id \
+                       WHERE EXISTS ( \
+                         SELECT 1 FROM base_eligible be WHERE be.id = edge.blocked_id) \
+                     ), \
+                     closed_eligible AS ( \
+                       SELECT * FROM base_eligible \
+                       WHERE NOT EXISTS ( \
+                         SELECT 1 FROM blocked b WHERE b.id = base_eligible.id) \
+                     ), \
+                     instance_atomicity AS ( \
+                       SELECT job_instance_id, \
+                              (bool_or(status IN ('COMPLETED', 'ABANDONED')) \
+                               AND bool_or(status IN ('FAILED', 'STOPPED'))) AS atomic_group \
+                       FROM closed_eligible \
+                       GROUP BY job_instance_id \
+                     ), \
+                     closed_with_atomicity AS ( \
+                       SELECT ce.job_instance_id, ce.id, ce.version, \
+                              ce.restart_of_execution_id, ia.atomic_group \
+                       FROM closed_eligible ce \
+                       JOIN instance_atomicity ia \
+                         ON ia.job_instance_id = ce.job_instance_id \
+                     ), \
+                     non_atomic_prov_blocked(id) AS ( \
+                       SELECT ce.id \
+                       FROM closed_with_atomicity ce \
+                       WHERE NOT ce.atomic_group \
+                         AND (EXISTS ( \
+                           SELECT 1 \
+                           FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                           LEFT JOIN oxide_batch.ob_step_execution source_step \
+                             ON source_step.id = provenance.source_step_execution_id \
+                           WHERE provenance.owner_job_execution_id <> ce.id \
+                             AND (provenance.source_job_execution_id = ce.id \
+                               OR source_step.job_execution_id = ce.id)) \
+                           OR EXISTS ( \
+                             SELECT 1 \
+                             FROM oxide_batch.ob_flow_decision decision \
+                             JOIN oxide_batch.ob_step_execution cited \
+                               ON cited.id = decision.source_step_execution_id \
+                             WHERE cited.job_execution_id = ce.id \
+                               AND decision.job_execution_id <> ce.id)) \
+                       UNION \
+                       SELECT child.restart_of_execution_id \
+                       FROM closed_with_atomicity child \
+                       JOIN non_atomic_prov_blocked b ON b.id = child.id \
+                       WHERE child.restart_of_execution_id IS NOT NULL \
+                     ), \
+                     final_eligible AS ( \
+                       SELECT * FROM closed_with_atomicity \
+                       WHERE NOT EXISTS ( \
+                         SELECT 1 FROM non_atomic_prov_blocked b \
+                         WHERE b.id = closed_with_atomicity.id) \
+                     ), \
+                     grouped AS ( \
+                       SELECT fe.job_instance_id, fe.id, fe.version, \
+                              fe.restart_of_execution_id, fe.atomic_group, \
+                              count(*) OVER (PARTITION BY fe.job_instance_id)::bigint AS group_size, \
+                              row_number() OVER ( \
+                                PARTITION BY fe.job_instance_id \
+                                ORDER BY fe.id DESC \
+                              ) AS rn \
+                       FROM final_eligible fe \
+                     ) \
+                     SELECT job_instance_id, id, version, restart_of_execution_id, atomic_group \
+                     FROM grouped \
+                     WHERE (atomic_group AND group_size <= $4) \
+                        OR (NOT atomic_group AND rn <= $4) \
+                     ORDER BY job_instance_id, id",
+                )
+                .bind(&window_ids)
+                .bind(&statuses)
+                .bind(threshold)
+                .bind(remaining_i64)
+                .fetch_all(&mut **self.transaction()?)
+                .await
+                .map_err(|_| RepositoryError::Unavailable)?;
 
-            let mut by_instance: Vec<(JobInstanceId, Vec<SurveyRow>)> = Vec::new();
-            for row in &rows {
-                let instance_id = JobInstanceId::new(read_u64(row, "job_instance_id")?)?;
-                let exec_id = JobExecutionId::new(read_u64(row, "id")?)?;
-                let version = ExecutionVersion::new(read_u64(row, "version")?);
-                let restart_of = row
-                    .try_get::<Option<i64>, _>("restart_of_execution_id")
-                    .map_err(|_| RepositoryError::Unavailable)?
-                    .map(|raw| u64::try_from(raw).map_err(|_| RepositoryError::Unavailable))
-                    .transpose()?
-                    .map(JobExecutionId::new)
-                    .transpose()?;
-                let atomic_group: bool = row
-                    .try_get("atomic_group")
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                let entry = SurveyRow {
-                    candidate: PurgeCandidate::new(instance_id, exec_id, version),
-                    restart_of,
-                    atomic_group,
-                };
-                if let Some((last_inst, group)) = by_instance.last_mut()
-                    && *last_inst == instance_id
-                {
-                    group.push(entry);
-                } else {
-                    by_instance.push((instance_id, vec![entry]));
+                let mut by_instance: Vec<(JobInstanceId, Vec<SurveyRow>)> = Vec::new();
+                for row in &rows {
+                    let instance_id = JobInstanceId::new(read_u64(row, "job_instance_id")?)?;
+                    let exec_id = JobExecutionId::new(read_u64(row, "id")?)?;
+                    let version = ExecutionVersion::new(read_u64(row, "version")?);
+                    let restart_of = row
+                        .try_get::<Option<i64>, _>("restart_of_execution_id")
+                        .map_err(|_| RepositoryError::Unavailable)?
+                        .map(|raw| u64::try_from(raw).map_err(|_| RepositoryError::Unavailable))
+                        .transpose()?
+                        .map(JobExecutionId::new)
+                        .transpose()?;
+                    let atomic_group: bool = row
+                        .try_get("atomic_group")
+                        .map_err(|_| RepositoryError::Unavailable)?;
+                    let entry = SurveyRow {
+                        candidate: PurgeCandidate::new(instance_id, exec_id, version),
+                        restart_of,
+                        atomic_group,
+                    };
+                    if let Some((last_inst, group)) = by_instance.last_mut()
+                        && *last_inst == instance_id
+                    {
+                        group.push(entry);
+                    } else {
+                        by_instance.push((instance_id, vec![entry]));
+                    }
                 }
-            }
 
-            let mut candidates = Vec::new();
-            for (_, group) in by_instance {
-                if candidates.len() >= limit_usize {
-                    break;
-                }
-                let remaining = limit_usize - candidates.len();
-                let is_atomic = group.first().is_some_and(|item| item.atomic_group);
-                if group.len() <= remaining {
-                    for item in group {
-                        candidates.push(item.candidate);
+                for (_, group) in by_instance {
+                    if candidates.len() >= limit_usize {
+                        break;
                     }
-                } else if !is_atomic {
-                    let mut picked = BTreeSet::new();
-                    while picked.len() < remaining {
-                        let Some(leaf) = group.iter().rev().find(|item| {
-                            let id = item.candidate.job_execution_id();
-                            !picked.contains(&id)
-                                && !group.iter().any(|other| {
-                                    other.restart_of == Some(id)
-                                        && !picked.contains(&other.candidate.job_execution_id())
-                                })
-                        }) else {
-                            break;
-                        };
-                        picked.insert(leaf.candidate.job_execution_id());
-                    }
-                    for item in group {
-                        if picked.contains(&item.candidate.job_execution_id()) {
+                    let remaining = limit_usize - candidates.len();
+                    let is_atomic = group.first().is_some_and(|item| item.atomic_group);
+                    if group.len() <= remaining {
+                        for item in group {
                             candidates.push(item.candidate);
                         }
+                    } else if !is_atomic {
+                        let mut picked = BTreeSet::new();
+                        while picked.len() < remaining {
+                            let Some(leaf) = group.iter().rev().find(|item| {
+                                let id = item.candidate.job_execution_id();
+                                !picked.contains(&id)
+                                    && !group.iter().any(|other| {
+                                        other.restart_of == Some(id)
+                                            && !picked.contains(&other.candidate.job_execution_id())
+                                    })
+                            }) else {
+                                break;
+                            };
+                            picked.insert(leaf.candidate.job_execution_id());
+                        }
+                        for item in group {
+                            if picked.contains(&item.candidate.job_execution_id()) {
+                                candidates.push(item.candidate);
+                            }
+                        }
                     }
+                }
+
+                if exhausted {
+                    break;
                 }
             }
             candidates.sort_unstable();

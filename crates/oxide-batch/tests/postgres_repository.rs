@@ -2806,6 +2806,12 @@ fn corrupt_fault_state_fails_before_component_work() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Finds the backend PID holding a lock on `ob_job_instance` whose query
+/// contains `query_fragment`.
+///
+/// Assumes `--test-threads=1` (matching `.github/workflows/ci.yml` and
+/// `newer_schema_is_rejected_without_guessing_compatibility`) because
+/// `PostgresConfig` pins `application_name("oxide-batch")`.
 async fn find_instance_lock_blocker_pid(
     pool: &sqlx::PgPool,
     query_fragment: &str,
@@ -2818,6 +2824,7 @@ async fn find_instance_lock_blocker_pid(
              JOIN pg_locks lock ON lock.pid = activity.pid \
              WHERE activity.datname = current_database() \
                AND activity.pid <> pg_backend_pid() \
+               AND activity.backend_type = 'client backend' \
                AND activity.state = 'idle in transaction' \
                AND lock.granted \
                AND lock.relation = 'oxide_batch.ob_job_instance'::regclass \
@@ -4379,7 +4386,7 @@ fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_af
         .await?;
         let retention = RetentionService::new(repo.clone(), Arc::new(FixedClock(t1)));
         let req = PurgePlanRequest::new(
-            job_name,
+            job_name.clone(),
             TerminalStatusSet::all(),
             Duration::from_hours(1),
             PurgeBatchBound::new(3)?,
@@ -4396,6 +4403,47 @@ fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_af
         assert!(ids.contains(&g3_e1.id()));
         assert!(!ids.contains(&g2_e1.id()));
         assert!(!ids.contains(&g2_e2.id()));
+
+        // Phase 2: keyset-page across the 16-instance window boundary with 20
+        // standalone eligible instances.
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+        let seed_repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let mut expected_ids = Vec::with_capacity(20);
+        for idx in 0..20 {
+            let (_, exec) =
+                seed_completed_execution_at(&seed_repo, JOB, &format!("win-{idx:02}"), t0).await?;
+            expected_ids.push(exec.id());
+        }
+        seed_repo.close().await?;
+
+        let req_one = PurgePlanRequest::new(
+            job_name.clone(),
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(1)?,
+        )?;
+        let plan_one = retention.plan_purge(&req_one).await?;
+        assert_eq!(plan_one.candidates().len(), 1);
+
+        let req_twenty = PurgePlanRequest::new(
+            job_name,
+            TerminalStatusSet::all(),
+            Duration::from_hours(1),
+            PurgeBatchBound::new(20)?,
+        )?;
+        let plan_twenty = retention.plan_purge(&req_twenty).await?;
+        let mut got_ids = plan_twenty
+            .candidates()
+            .iter()
+            .map(PurgeCandidate::job_execution_id)
+            .collect::<Vec<_>>();
+        expected_ids.sort_unstable();
+        got_ids.sort_unstable();
+        assert_eq!(got_ids, expected_ids);
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
