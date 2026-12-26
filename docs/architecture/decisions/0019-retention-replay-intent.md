@@ -65,23 +65,31 @@ duration spellings, status permutations, repeated statuses and hex case
 must agree. Counts, clock readings, mutable hold state and order of CLI
 flags do not participate.
 
-Preserve v1 plan bytes. On first apply, the PostgreSQL adapter checks
-eligibility with a millisecond cutoff, but the reviewed plan digest
-encodes only whole seconds of minimum age. For example, `1h` and
-`3600001ms` produce the same v1 digest when the selected candidates,
-their versions and all other inputs match. The first digest comparison
-cannot detect that change. The proposed request digest distinguishes the
-two ages when the caller retries a recorded operation.
+Preserve v1 plan bytes. The digest encodes whole seconds of minimum age.
+Suppose an operator reviews a plan at `1h` and first applies it with
+`3600001ms` under a new, uncontested operation ID. With other inputs
+unchanged, the fresh survey can still select the same ordered candidates
+and versions.
+The digests then match and apply can succeed if all transactional guards
+pass. The PostgreSQL adapter uses the supplied `3600001ms` for its
+millisecond eligibility cutoff. If the candidates or versions differ,
+the CLI returns `PLAN_STALE` without deleting anything. After a successful
+apply, the request digest binds the actual age used. Retrying that ID
+with `1h` conflicts even if the v1 plan digest is unchanged.
 
 ### Processing and races
 
-1. Enforce authorization, validation and destructive confirmation before
-   exposing any receipt. Require exactly 64 ASCII hex digits for a purge.
-   Dry-run only checks the current survey and guard. It never applies,
-   appends or returns a previous success.
-2. The CLI supplies the validated selection and reviewed digest to the
-   service. Embedded calls already carry a sealed plan. The service reads
-   the key before surveying live candidates. Every existing row reserves
+1. For destructive CLI commands, enforce authorization, input validation
+   and confirmation before any survey or receipt lookup. For purge apply,
+   require exactly 64 ASCII hex digits for the reviewed digest.
+   Dry-run requires the same safeguards and checks the current survey
+   and guard without a receipt lookup, mutation or audit append.
+2. For a non-dry-run `retention apply`, the CLI must pass the validated
+   selection, reviewed digest, operation ID, actor and reason directly to
+   the service **before any fresh survey or comparison with a live plan**.
+   Embedded callers supply a sealed plan. The service first looks up the
+   audit key. A hit bypasses the survey entirely, even when the purge has
+   already removed the reviewed candidates. Every existing row reserves
    its key. Check request identity and all surviving audit fields before
    returning any result. Different intent yields `OperationIdConflict`
    without the prior record. For an exact match, return the original action
@@ -100,17 +108,21 @@ two ages when the caller retries a recorded operation.
    ID. Never copy the retry's ID into the receipt. Detached legacy rows
    lack that digest and follow the conflict rule below.
 
-3. Only a confirmed miss permits fresh work. For CLI purge, obtain a
-   bounded plan and compare the digest. For both purge paths, the adapter
-   must revalidate the plan and eligibility in the transaction that deletes
-   and appends. Preserve hold locks, lineage guards and the batch ceiling.
-   A new ID cannot recover an old receipt.
+3. Only a confirmed miss permits fresh work. For CLI purge, the service
+   obtains a bounded plan and compares its digest with the reviewed one.
+   A mismatch stops apply and follows the race check below. For both
+   CLI and embedded purge, the adapter must revalidate the plan and
+   eligibility in the transaction that deletes and appends. Preserve hold
+   locks, lineage guards and the batch ceiling. A new ID cannot recover
+   an old receipt.
 4. Two callers can both observe absence. A losing request can see a stale
    survey, stale locked candidate, duplicate audit key or in-memory
    revision conflict. Release the losing unit first, rolling back all staged
-   effects. After a known abort, perform at most one fresh lookup with
-   the same identity rules. If absent, return the original error. Never
-   loop or retry a mutation automatically.
+   effects. On a pre-write survey mismatch or a known abort from one of
+   these races, perform one fresh lookup with the same identity rules.
+   A matching winner supplies the recorded outcome. If absent, return
+   the original error (`PLAN_STALE` for a digest mismatch). Never loop
+   or retry a mutation automatically.
 5. Only the named audit identity constraint identifies a duplicate insert.
    Surface other database, decode, timeout and rollback failures. Preserve
    an ambiguous commit as `OperationOutcomeUnknown` for explicit recovery
@@ -120,13 +132,32 @@ two ages when the caller retries a recorded operation.
 ### Migration and compatibility
 
 Use a forward PostgreSQL migration from the then-current schema (12 on the
-examined base). Quiesce writers, verify backup and reject incompatible
-schema versions at startup. Preserve existing rows and unique keys.
+examined base). Follow the [upgrade and rollback procedure](../../operations/persistence-and-migrations.md#backup-restore-and-rollback).
+Quiesce all application and operator writers, drain in-flight work and
+resolve uncertain commits before taking and verifying the pre-upgrade
+backup. Keep writers stopped through migration, read-only checks and
+upgrade acceptance. Reject incompatible schema versions at startup.
+Preserve existing rows and unique keys.
 Mark pre-upgrade rows explicitly as legacy during migration. Afterward,
 require a supported version and exactly 32 non-null digest bytes on every
 new insert. Enforce that distinction at the database boundary, including
 direct adapter writes. Restrict subsequent updates to the existing foreign
-key detachment. Test grants and restore the verified backup on rollback.
+key detachment. Test grants without committing application changes.
+
+Before any writer resumes, including a canary, rollback may restore the
+verified pre-upgrade backup while writers remain stopped. Reconcile the
+migrated or restored state against the quiesced snapshot before reopening
+writes. Check schema compatibility, reserved action keys, receipt IDs,
+outcomes, counts, request digests where present, legacy classification
+on the upgraded schema, and the effects of committed purges. Stop if a
+receipt is missing, a deleted row reappears or any discrepancy remains.
+
+Once writers resume, the pre-upgrade backup alone is no longer a valid
+rollback target. If recovery is needed, stop writers again, preserve the
+upgraded database and its audit evidence, and reconcile all post-upgrade
+commits, uncertain outcomes, request digests, receipts and purge deletions.
+Require a verified forward repair or a separately tested recovery that
+preserves those commits and their operation keys before resuming writes.
 
 For legacy holds and releases with a surviving target, compare the
 action, operation ID, actor, reason and original instance ID directly.
@@ -159,8 +190,11 @@ adapter, ledger promotion or archive capability follows from this decision.
 - Move the reproducer into the appropriate service and CLI suites.
   Verify canonical vectors, empty and nonempty purges, lost stdout,
   reconnect, actor/reason/target conflicts, declined confirmation, dry-run
-  and redaction. Check recorded rejections and both attached and detached
-  legacy targets. Assert that replay cannot mutate a later hold or batch.
+  and redaction. Verify a completed CLI retry skips the survey, a dry-run
+  still surveys, and a first apply with a fractional age change covers
+  both matching and changed candidate sets. Check recorded rejections
+  and both attached and detached legacy targets. Assert that replay
+  cannot mutate a later hold or batch.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
@@ -170,8 +204,9 @@ adapter, ledger promotion or archive capability follows from this decision.
   the stale-survey window and a single available database connection.
   Inject lookup, insert, rollback, deadline and ambiguous commit failures.
 - Exercise PostgreSQL 15 and 18 migrations, legacy and malformed rows,
-  least privilege, backup/restore, schema refusal, bounded queries and
-  existing purge safety tests. Reconcile operator recovery guidance,
+  least privilege, schema refusal, bounded queries and existing purge
+  safety tests. Rehearse pre-resumption restore and reject a stale backup
+  after a canary commits a purge. Reconcile operator recovery guidance,
   compatibility evidence and release notes before shipping.
 
 ## Revisit triggers
