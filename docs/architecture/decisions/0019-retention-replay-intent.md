@@ -75,11 +75,15 @@ Embedded callers derive this review digest from the sealed plan. On
 replay, recompute it from the stored plan digest and the requested age
 and verify it alongside the request digest.
 
-Show `minimum_age_ms` and the review digest as `plan_digest` in CLI plan
-output. Require that digest for `--plan-digest` on apply and dry-run.
-Never fall back to the bare v1 digest. Unapplied pre-upgrade plans
-require a new review. Keep the v1 digest in audit projections and
-document the distinction in the CLI contract before rollout.
+Keep `plan_digest` as the v1 value in both CLI plans and audit records.
+Add `minimum_age_ms` and `review_digest` to plan output, including dry-run.
+For `retention apply`, including `--dry-run`, require the value of
+`review_digest` via `--review-digest`. Reject the old `--plan-digest`
+option even if both are supplied. Never accept the bare v1 digest as
+review evidence.
+Show the exact age and review digest at confirmation. This CLI change
+requires updating scripts and reviewing unapplied plans again before use.
+Publish the migration steps before rollout.
 
 For a fresh operation ID, reviewing `1h` and applying `3600001ms` must
 yield `PLAN_STALE` without deletion or audit append, even with identical
@@ -90,11 +94,11 @@ Changing the age on a committed operation ID is an intent conflict.
 
 1. For destructive CLI commands, enforce authorization, input validation
    and confirmation before any survey or receipt lookup. For purge apply,
-   require exactly 64 ASCII hex digits for the reviewed digest.
+   require exactly 64 ASCII hex digits for the review digest.
    Dry-run requires the same safeguards and checks the current survey
    and guard without a receipt lookup, mutation or audit append.
 2. For a non-dry-run `retention apply`, the CLI must pass the validated
-   selection, reviewed digest, operation ID, actor and reason directly to
+   selection, review digest, operation ID, actor and reason directly to
    the service **before any fresh survey or comparison with a live plan**.
    Embedded callers supply a sealed plan. The service first looks up the
    audit key. A hit bypasses the survey entirely, even when the purge has
@@ -207,9 +211,11 @@ adapter, ledger promotion or archive capability follows from this decision.
   and redaction. Verify a completed CLI retry skips the survey, a dry-run
   still surveys, and first apply rejects a 1 ms age change with both
   unchanged and changed candidates. Test equivalent units and rejection
-  of bare v1 digests. Check recorded rejections and both attached and
-  detached legacy targets. Assert that replay cannot mutate a later
-  hold or batch.
+  of bare v1 digests and legacy flags. Verify that the reviewed plan and
+  receipt share the same v1 `plan_digest` and that apply compares the
+  separate `review_digest`. Check recorded rejections and both attached
+  and detached legacy targets. Assert that replay cannot mutate
+  a later hold or batch.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
