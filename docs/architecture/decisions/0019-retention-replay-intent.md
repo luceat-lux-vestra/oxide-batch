@@ -218,11 +218,15 @@ adapter, ledger promotion or archive capability follows from this decision.
   receipt share the same v1 `plan_digest` and that apply compares the
   separate `review_digest`. Test attached and detached legacy targets.
   Assert that replay cannot mutate a later hold or batch.
-- Seed applied and rejected legacy purges with valid v1 plan digests.
-  Retry each key through the service and CLI with valid inputs. Verify
-  `OperationIdConflict`, no receipt disclosure and no mutation. For a
-  rejected purge with a matching request digest and audit fields,
-  verify `Rejected` and the CLI guard rejection.
+- Before migration, seed `APPLIED` and `REJECTED` purges with v1 plan
+  digests and no request digest. After migration, retry each legacy key
+  through the service and CLI with valid inputs. Both must yield
+  `OperationIdConflict` without disclosing a receipt or changing state.
+- Seed a post-upgrade `REJECTED` purge with a request digest. When the
+  retry matches the digest and all surviving audit fields, verify
+  `Rejected` in the service and a guard rejection in the CLI. Changed
+  intent must yield `OperationIdConflict` without disclosing the receipt.
+  Neither retry may change state.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
