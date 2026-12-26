@@ -35,6 +35,7 @@ data, correctness, security, or dependency direction.
 | [0015](0015-gate-b-definition-identity-and-manifest-fingerprint-projection.md) | Gate-B definition identity and manifest fingerprint projection | Superseded by ADR-0016 |
 | [0016](0016-durable-effect-definition-identity-and-runtime-boundary.md) | Durable-effect definition identity and runtime boundary | Accepted; supersedes ADR-0015; format-5 representation scope partially superseded by ADR-0017 |
 | [0017](0017-canonical-compiled-plan-manifest-v1-reset.md) | Canonical compiled-plan manifest v1 and pre-1.0 preview reset | Accepted; partially supersedes ADR-0004, ADR-0009, ADR-0013, and ADR-0016 |
+| [0019](0019-retention-replay-intent.md) | Retain exact request identity for retention replay | Proposed |
 
 Copy [template.md](template.md) for a new decision. ADRs are immutable after
 acceptance except for status and links; changed decisions receive a new ADR.
