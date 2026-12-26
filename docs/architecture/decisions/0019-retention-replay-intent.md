@@ -27,11 +27,15 @@ or age paired with the original digest.
 The [audit table](../../../crates/oxide-batch/migrations/0003_operations_and_local_scale.sql)
 stores the plan digest and batch bound. The digest covers selected rows
 that may no longer exist. It cannot be recomputed from the CLI arguments
-alone. Also, the [v1 encoding](../../../crates/oxide-batch-repository/src/retention.rs)
-uses whole seconds while the CLI accepts milliseconds. For holds and
-releases, PostgreSQL clears the instance foreign key when deleting the
-instance. The [reproduction](../spikes/0005-retention-replay.md) demonstrates
-both gaps.
+alone. The [v1 encoding](../../../crates/oxide-batch-repository/src/retention.rs)
+also uses whole seconds while the CLI accepts milliseconds.
+
+For holds and releases, the audit table references the instance with
+`ON DELETE RESTRICT`. A direct delete fails while a reference remains.
+Within the purge transaction, the [PostgreSQL adapter](../../../crates/oxide-batch/src/repository/postgres.rs)
+explicitly sets `ob_retention_action.job_instance_id` to `NULL` before
+deleting the instance. The [reproduction](../spikes/0005-retention-replay.md)
+shows which fields survive deletion in each repository.
 
 ## Proposed decision
 
@@ -59,9 +63,15 @@ big-endian u64. Hash the following ordered fields with SHA-256.
 Use the same typed inputs for the CLI and embedded calls. Equivalent
 duration spellings, status permutations, repeated statuses and hex case
 must agree. Counts, clock readings, mutable hold state and order of CLI
-flags do not participate. Preserve v1 plan bytes. The request digest
-distinguishes fractional ages on replay. It does not change the precision
-of the existing first-apply guard.
+flags do not participate.
+
+Preserve v1 plan bytes. On first apply, the PostgreSQL adapter checks
+eligibility with a millisecond cutoff, but the reviewed plan digest
+encodes only whole seconds of minimum age. For example, `1h` and
+`3600001ms` produce the same v1 digest when the selected candidates,
+their versions and all other inputs match. The first digest comparison
+cannot detect that change. The proposed request digest distinguishes the
+two ages when the caller retries a recorded operation.
 
 ### Processing and races
 
