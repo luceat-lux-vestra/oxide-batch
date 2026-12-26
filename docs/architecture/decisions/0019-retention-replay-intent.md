@@ -90,6 +90,16 @@ two ages when the caller retries a recorded operation.
    recorded rejection as `Rejected` with a guard rejection in the CLI.
    Neither path may stage effects or append another row. Unknown durable
    outcomes fail as repository errors.
+
+   For `HOLD` and `RELEASE_HOLD`, project the instance ID from the audit
+   row's nullable `job_instance_id`. While attached, the receipt includes
+   the original ID. After detachment, an exact replay returns `None` from
+   `RetentionRecord::job_instance_id()` and `null` in the
+   [CLI receipt](../../../crates/oxide-batch-cli/src/project.rs) field
+   `data.record.instance_id`. The request digest still binds the original
+   ID. Never copy the retry's ID into the receipt. Detached legacy rows
+   lack that digest and follow the conflict rule below.
+
 3. Only a confirmed miss permits fresh work. For CLI purge, obtain a
    bounded plan and compare the digest. For both purge paths, the adapter
    must revalidate the plan and eligibility in the transaction that deletes
@@ -151,6 +161,10 @@ adapter, ledger promotion or archive capability follows from this decision.
   reconnect, actor/reason/target conflicts, declined confirmation, dry-run
   and redaction. Check recorded rejections and both attached and detached
   legacy targets. Assert that replay cannot mutate a later hold or batch.
+- For rows with a request digest, replay a hold and its release before
+  and after purging the target. Verify that only the receipt's instance
+  ID becomes null. The action ID, timestamp, counts and stored outcome
+  must stay unchanged. A different target must still conflict.
 - Force both callers past the initial miss. Check exact and conflicting
   duplicates, transaction rollback, one audit row and one effect, including
   the stale-survey window and a single available database connection.
