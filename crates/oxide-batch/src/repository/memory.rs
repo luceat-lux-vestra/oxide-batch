@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -341,6 +341,7 @@ struct MemoryState {
     definition_upgrades: BTreeMap<(JobName, [u8; 32], [u8; 32]), DefinitionUpgrade>,
     fork_lineages: BTreeMap<OperationId, ForkLineage>,
     fork_job_contexts: BTreeMap<JobExecutionId, ExecutionContext>,
+    restart_sources: BTreeMap<JobExecutionId, JobExecutionId>,
     upgrade_sources: BTreeMap<JobExecutionId, JobExecutionId>,
     upgrade_seeds: BTreeMap<(JobExecutionId, NodeId), MemoryUpgradeNodeSeed>,
     job_name_order: BTreeMap<JobName, u64>,
@@ -1320,9 +1321,12 @@ impl InMemoryUnitOfWork<'_> {
     fn scope_source_referenced_by_other_execution(
         &self,
         execution_id: JobExecutionId,
+        excluded_owners: &BTreeSet<JobExecutionId>,
     ) -> Result<bool, RepositoryError> {
         for provenance in self.staged.scope_resolution_provenance.values() {
-            if provenance.owner_job_execution_id() == execution_id {
+            if provenance.owner_job_execution_id() == execution_id
+                || excluded_owners.contains(&provenance.owner_job_execution_id())
+            {
                 continue;
             }
             let references = match provenance.source() {
@@ -1359,11 +1363,220 @@ impl InMemoryUnitOfWork<'_> {
         Ok(false)
     }
 
+    fn flow_source_referenced_by_other_execution(
+        &self,
+        execution_id: JobExecutionId,
+        excluded_owners: &BTreeSet<JobExecutionId>,
+    ) -> Result<bool, RepositoryError> {
+        for decision in self.staged.flow_decisions.values() {
+            if decision.job_execution_id() == execution_id
+                || excluded_owners.contains(&decision.job_execution_id())
+            {
+                continue;
+            }
+            if let Some(step_id) = decision.source_step_execution_id() {
+                let step = self
+                    .staged
+                    .step_executions
+                    .get(&step_id)
+                    .ok_or(RepositoryError::RetentionPlanStale)?;
+                if step.job_execution_id() == execution_id {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_restart_successor(
+        &self,
+        execution_id: JobExecutionId,
+        excluded: &BTreeSet<JobExecutionId>,
+    ) -> bool {
+        self.staged
+            .restart_sources
+            .iter()
+            .any(|(child, source)| *source == execution_id && !excluded.contains(child))
+            || self
+                .staged
+                .upgrade_sources
+                .iter()
+                .any(|(child, source)| *source == execution_id && !excluded.contains(child))
+    }
+
+    fn has_fork_lineage_protection(
+        &self,
+        execution_id: JobExecutionId,
+        instance_id: JobInstanceId,
+    ) -> bool {
+        self.staged.fork_lineages.values().any(|lineage| {
+            lineage.source_execution_id() == execution_id
+                || lineage.target_execution_id() == execution_id
+                || lineage.target_instance_id() == instance_id
+        })
+    }
+
+    fn has_nested_child_reference(&self, execution_id: JobExecutionId) -> bool {
+        self.staged.nested_job_links.values().any(|link| {
+            link.child_job_execution_id() == execution_id
+                && link.parent_job_execution_id() != execution_id
+        })
+    }
+
+    fn acyclic_subset(
+        nodes: &BTreeSet<JobExecutionId>,
+        blocked_by: &BTreeMap<JobExecutionId, Vec<JobExecutionId>>,
+    ) -> BTreeSet<JobExecutionId> {
+        let mut in_degree: BTreeMap<JobExecutionId, usize> =
+            nodes.iter().map(|id| (*id, 0)).collect();
+        let mut edges: BTreeMap<JobExecutionId, Vec<JobExecutionId>> = BTreeMap::new();
+        let mut seen_edges = BTreeSet::new();
+        for &blocker in nodes {
+            if let Some(targets) = blocked_by.get(&blocker) {
+                for &blocked in targets {
+                    if nodes.contains(&blocked) && seen_edges.insert((blocker, blocked)) {
+                        edges.entry(blocker).or_default().push(blocked);
+                        if let Some(deg) = in_degree.get_mut(&blocked) {
+                            *deg += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut queue: VecDeque<JobExecutionId> = in_degree
+            .iter()
+            .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+            .collect();
+        let mut acyclic = BTreeSet::new();
+        while let Some(node) = queue.pop_front() {
+            acyclic.insert(node);
+            if let Some(targets) = edges.get(&node) {
+                for &blocked in targets {
+                    if let Some(deg) = in_degree.get_mut(&blocked) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push_back(blocked);
+                        }
+                    }
+                }
+            }
+        }
+        acyclic
+    }
+
+    fn execution_updated_at(&self, execution: &JobExecution) -> SystemTime {
+        self.staged
+            .execution_updated_at
+            .get(&execution.id())
+            .copied()
+            .unwrap_or_else(|| updated_at(execution))
+    }
+
     fn purge_eligible(&self, request: &PurgePlanRequest, now: SystemTime) -> Vec<PurgeCandidate> {
+        let limit = usize::try_from(request.batch().get()).unwrap_or(usize::MAX);
+        // Precompute dependency and protection indexes once so exclusion
+        // propagation runs in O(N + E) instead of rescanning full chains.
+        let mut restart_blocked_by: BTreeMap<JobExecutionId, Vec<JobExecutionId>> = BTreeMap::new();
+        let mut delete_dep_blocked_by: BTreeMap<JobExecutionId, Vec<JobExecutionId>> =
+            BTreeMap::new();
+        for (child, parent) in self
+            .staged
+            .restart_sources
+            .iter()
+            .chain(self.staged.upgrade_sources.iter())
+        {
+            restart_blocked_by.entry(*child).or_default().push(*parent);
+            delete_dep_blocked_by
+                .entry(*child)
+                .or_default()
+                .push(*parent);
+        }
+        let mut prov_referenced_sources = BTreeSet::new();
+        let mut prov_owners_by_source: BTreeMap<JobExecutionId, Vec<JobExecutionId>> =
+            BTreeMap::new();
+        for provenance in self.staged.scope_resolution_provenance.values() {
+            let source_exec = match provenance.source() {
+                ScopeResolutionSource::JobParameter {
+                    job_execution_id, ..
+                }
+                | ScopeResolutionSource::JobContext {
+                    job_execution_id, ..
+                }
+                | ScopeResolutionSource::Framework {
+                    job_execution_id, ..
+                } => Some(*job_execution_id),
+                ScopeResolutionSource::StepContext {
+                    step_execution_id: Some(step_id),
+                    ..
+                } => {
+                    let Some(step) = self.staged.step_executions.get(step_id) else {
+                        return Vec::new();
+                    };
+                    Some(step.job_execution_id())
+                }
+                ScopeResolutionSource::StepContext {
+                    step_execution_id: None,
+                    ..
+                } => None,
+                _ => return Vec::new(),
+            };
+            if let Some(source_exec) = source_exec
+                && source_exec != provenance.owner_job_execution_id()
+            {
+                let owner = provenance.owner_job_execution_id();
+                delete_dep_blocked_by
+                    .entry(owner)
+                    .or_default()
+                    .push(source_exec);
+                prov_referenced_sources.insert(source_exec);
+                prov_owners_by_source
+                    .entry(source_exec)
+                    .or_default()
+                    .push(owner);
+            }
+        }
+        for decision in self.staged.flow_decisions.values() {
+            if let Some(step_id) = decision.source_step_execution_id() {
+                let Some(step) = self.staged.step_executions.get(&step_id) else {
+                    return Vec::new();
+                };
+                let source_exec = step.job_execution_id();
+                let owner = decision.job_execution_id();
+                if source_exec != owner {
+                    delete_dep_blocked_by
+                        .entry(owner)
+                        .or_default()
+                        .push(source_exec);
+                    prov_referenced_sources.insert(source_exec);
+                    prov_owners_by_source
+                        .entry(source_exec)
+                        .or_default()
+                        .push(owner);
+                }
+            }
+        }
+        let mut fork_protected_instances = BTreeSet::new();
+        let mut fork_protected_executions = BTreeSet::new();
+        for lineage in self.staged.fork_lineages.values() {
+            fork_protected_instances.insert(lineage.target_instance_id());
+            fork_protected_executions.insert(lineage.source_execution_id());
+            fork_protected_executions.insert(lineage.target_execution_id());
+        }
+        let mut nested_child_executions = BTreeSet::new();
+        for link in self.staged.nested_job_links.values() {
+            if link.parent_job_execution_id() != link.child_job_execution_id() {
+                nested_child_executions.insert(link.child_job_execution_id());
+            }
+        }
+
         let mut candidates = Vec::new();
         for (instance_id, instance) in &self.staged.instances_by_id {
+            if candidates.len() >= limit {
+                break;
+            }
             if instance.key().job_name() != request.job_name()
                 || self.staged.holds.contains_key(instance_id)
+                || fork_protected_instances.contains(instance_id)
             {
                 continue;
             }
@@ -1381,32 +1594,192 @@ impl InMemoryUnitOfWork<'_> {
             {
                 continue;
             }
-            for execution in executions {
+            let mut instance_exec_ids = BTreeSet::new();
+            let mut selected = BTreeSet::new();
+            for execution in &executions {
+                let id = execution.id();
+                instance_exec_ids.insert(id);
                 let status = execution.metadata().status();
-                if !request.statuses().contains(status) {
-                    continue;
-                }
                 let age = now
-                    .duration_since(updated_at(execution))
+                    .duration_since(self.execution_updated_at(execution))
                     .unwrap_or(Duration::ZERO);
-                if age < request.minimum_age() {
-                    continue;
-                }
-                if self
-                    .scope_source_referenced_by_other_execution(execution.id())
-                    .unwrap_or(true)
+                if request.statuses().contains(status)
+                    && age >= request.minimum_age()
+                    && !fork_protected_executions.contains(&id)
+                    && !nested_child_executions.contains(&id)
                 {
+                    selected.insert(id);
+                }
+            }
+            if selected.is_empty() {
+                continue;
+            }
+
+            // Exclude any cyclic dependency nodes (and nodes blocked by them)
+            // inside `selected` via Kahn's O(N + E) topological sweep.
+            selected = Self::acyclic_subset(&selected, &delete_dep_blocked_by);
+
+            // Fixed-point closure via O(N + E) work queue: propagate exclusions
+            // from any kept/cyclic/external execution across restart and scope
+            // provenance edges, and enforce the non-resurrection rule if any
+            // Failed/Stopped sibling stays kept.
+            let mut excluded = BTreeSet::new();
+            let mut queue = VecDeque::new();
+            for &id in &instance_exec_ids {
+                if !selected.contains(&id) && excluded.insert(id) {
+                    queue.push_back(id);
+                }
+            }
+            for &src in &selected {
+                if let Some(owners) = prov_owners_by_source.get(&src) {
+                    for &owner in owners {
+                        if !selected.contains(&owner) && excluded.insert(owner) {
+                            queue.push_back(owner);
+                        }
+                    }
+                }
+            }
+            let mut resurrection_triggered = false;
+            while let Some(blocker) = queue.pop_front() {
+                if let Some(targets) = delete_dep_blocked_by.get(&blocker) {
+                    for &blocked in targets {
+                        if selected.remove(&blocked) && excluded.insert(blocked) {
+                            queue.push_back(blocked);
+                        }
+                    }
+                }
+                if !resurrection_triggered
+                    && instance_exec_ids.contains(&blocker)
+                    && self.staged.job_executions.get(&blocker).is_some_and(|e| {
+                        matches!(
+                            e.metadata().status(),
+                            BatchStatus::Failed | BatchStatus::Stopped
+                        )
+                    })
+                {
+                    resurrection_triggered = true;
+                    let blocked_terminals = selected
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.staged.job_executions.get(id).is_some_and(|e| {
+                                matches!(
+                                    e.metadata().status(),
+                                    BatchStatus::Completed | BatchStatus::Abandoned
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    for term in blocked_terminals {
+                        if selected.remove(&term) && excluded.insert(term) {
+                            queue.push_back(term);
+                        }
+                    }
+                }
+            }
+            if selected.is_empty() {
+                continue;
+            }
+            let atomic_group = selected.iter().any(|id| {
+                self.staged.job_executions.get(id).is_some_and(|e| {
+                    matches!(
+                        e.metadata().status(),
+                        BatchStatus::Completed | BatchStatus::Abandoned
+                    )
+                })
+            }) && selected.iter().any(|id| {
+                self.staged.job_executions.get(id).is_some_and(|e| {
+                    matches!(
+                        e.metadata().status(),
+                        BatchStatus::Failed | BatchStatus::Stopped
+                    )
+                })
+            });
+            if !atomic_group {
+                // Preserve the non-atomic (e.g. Stopped -> Stopped) contract
+                // where an execution referenced by another execution's scope
+                // provenance stays excluded while the owner remains
+                // independently purgeable.
+                let mut prov_queue = VecDeque::new();
+                let mut prov_blocked = BTreeSet::new();
+                for &id in &selected {
+                    if prov_referenced_sources.contains(&id) && prov_blocked.insert(id) {
+                        prov_queue.push_back(id);
+                    }
+                }
+                while let Some(blocker) = prov_queue.pop_front() {
+                    selected.remove(&blocker);
+                    if let Some(parents) = restart_blocked_by.get(&blocker) {
+                        for &parent in parents {
+                            if selected.contains(&parent) && prov_blocked.insert(parent) {
+                                prov_queue.push_back(parent);
+                            }
+                        }
+                    }
+                }
+                if selected.is_empty() {
                     continue;
                 }
-                candidates.push(PurgeCandidate::new(
-                    *instance_id,
-                    execution.id(),
-                    execution.version(),
-                ));
+            }
+            let remaining = limit - candidates.len();
+            let chosen = if selected.len() <= remaining {
+                selected
+            } else if atomic_group {
+                // Skip oversized terminal chain without starving smaller instances.
+                continue;
+            } else {
+                // O(N log N) leaf-first Kahn selection picking highest IDs first.
+                let mut leaf_in_degree: BTreeMap<JobExecutionId, usize> =
+                    selected.iter().map(|id| (*id, 0)).collect();
+                let mut restart_edges: BTreeMap<JobExecutionId, Vec<JobExecutionId>> =
+                    BTreeMap::new();
+                let mut seen_restart = BTreeSet::new();
+                for &child in &selected {
+                    if let Some(parents) = restart_blocked_by.get(&child) {
+                        for &parent in parents {
+                            if selected.contains(&parent) && seen_restart.insert((child, parent)) {
+                                restart_edges.entry(child).or_default().push(parent);
+                                if let Some(deg) = leaf_in_degree.get_mut(&parent) {
+                                    *deg += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut heap: BinaryHeap<JobExecutionId> = leaf_in_degree
+                    .iter()
+                    .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+                    .collect();
+                let mut picked = BTreeSet::new();
+                while picked.len() < remaining {
+                    let Some(leaf) = heap.pop() else {
+                        break;
+                    };
+                    picked.insert(leaf);
+                    if let Some(parents) = restart_edges.get(&leaf) {
+                        for &parent in parents {
+                            if let Some(deg) = leaf_in_degree.get_mut(&parent) {
+                                *deg -= 1;
+                                if *deg == 0 {
+                                    heap.push(parent);
+                                }
+                            }
+                        }
+                    }
+                }
+                picked
+            };
+            for id in chosen {
+                if let Some(execution) = self.staged.job_executions.get(&id) {
+                    candidates.push(PurgeCandidate::new(
+                        *instance_id,
+                        execution.id(),
+                        execution.version(),
+                    ));
+                }
             }
         }
         candidates.sort_unstable();
-        candidates.truncate(usize::try_from(request.batch().get()).unwrap_or(usize::MAX));
         candidates
     }
 
@@ -2175,6 +2548,9 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .next_execution_attempt_by_instance
                 .insert(job_instance_id, attempt.get());
             self.staged.execution_definitions.insert(id, definition);
+            if let Some(source_id) = restart_source {
+                self.staged.restart_sources.insert(id, source_id);
+            }
             if selected_upgrade.is_some() {
                 self.materialize_scope_seeds(id, None, &upgrade_job_scope)?;
                 if let Some(source_id) = restart_source {
@@ -3602,6 +3978,16 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .ok_or(RepositoryError::StepExecutionNotFound {
                     id: target_step_execution_id,
                 })?;
+            let target_job = self
+                .staged
+                .job_executions
+                .get(&target_parent.job_execution_id())
+                .ok_or(RepositoryError::PartitionStateCorrupt)?;
+            if source_job.job_instance_id() != target_job.job_instance_id()
+                || self.staged.attempt_of(source_job) >= self.staged.attempt_of(target_job)
+            {
+                return Err(RepositoryError::PartitionStateCorrupt);
+            }
             if !matches!(
                 target_parent.metadata().status(),
                 BatchStatus::Starting | BatchStatus::Started
@@ -4015,7 +4401,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 }));
             }
             self.staged.stop_requests.insert(id, requested_at);
-            self.staged.execution_updated_at.insert(id, requested_at);
+            let previous = self
+                .staged
+                .execution_updated_at
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| updated_at(&execution));
+            self.staged
+                .execution_updated_at
+                .insert(id, previous.max(requested_at));
             Ok(execution)
         })
     }
@@ -4055,7 +4449,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 return Err(RepositoryError::ExecutionOwned { id });
             }
             self.staged.owner_tokens.insert(id, *owner);
-            self.staged.execution_updated_at.insert(id, claimed_at);
+            let previous = self
+                .staged
+                .execution_updated_at
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| updated_at(&execution));
+            self.staged
+                .execution_updated_at
+                .insert(id, previous.max(claimed_at));
             Ok(execution)
         })
     }
@@ -4188,15 +4590,40 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
         plan: &'a PurgePlan,
     ) -> BoxFuture<'a, Result<PurgeCounts, RepositoryError>> {
         Box::pin(async move {
+            if plan.candidates().is_empty() {
+                return Ok(PurgeCounts::default());
+            }
+            let batch_limit = usize::try_from(plan.request().batch().get()).unwrap_or(usize::MAX);
+            if plan.candidates().len() > batch_limit {
+                return Err(RepositoryError::RetentionPlanStale);
+            }
+            let mut batch_ids = BTreeSet::new();
+            for candidate in plan.candidates() {
+                if !batch_ids.insert(candidate.job_execution_id()) {
+                    return Err(RepositoryError::RetentionPlanStale);
+                }
+            }
+            let now = self.repository.clock.now();
             for candidate in plan.candidates() {
                 let execution = self
                     .staged
                     .job_executions
                     .get(&candidate.job_execution_id())
                     .ok_or(RepositoryError::RetentionPlanStale)?;
+                let instance = self
+                    .staged
+                    .instances_by_id
+                    .get(&candidate.job_instance_id())
+                    .ok_or(RepositoryError::RetentionPlanStale)?;
                 let status = execution.metadata().status();
-                if execution.version() != candidate.version()
+                let age = now
+                    .duration_since(self.execution_updated_at(execution))
+                    .unwrap_or(Duration::ZERO);
+                if execution.job_instance_id() != candidate.job_instance_id()
+                    || instance.key().job_name() != plan.request().job_name()
+                    || execution.version() != candidate.version()
                     || !plan.request().statuses().contains(status)
+                    || age < plan.request().minimum_age()
                     || self.staged.holds.contains_key(&candidate.job_instance_id())
                 {
                     return Err(RepositoryError::RetentionPlanStale);
@@ -4209,21 +4636,156 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .flatten()
                     .filter_map(|id| self.staged.job_executions.get(id))
                     .all(|sibling| sibling.metadata().status().is_finished());
-                if !siblings_resolved {
+                let resurrects_restartable =
+                    matches!(status, BatchStatus::Completed | BatchStatus::Abandoned)
+                        && self
+                            .staged
+                            .job_executions_by_instance
+                            .get(&candidate.job_instance_id())
+                            .into_iter()
+                            .flatten()
+                            .filter(|id| !batch_ids.contains(id))
+                            .filter_map(|id| self.staged.job_executions.get(id))
+                            .any(|kept| {
+                                matches!(
+                                    kept.metadata().status(),
+                                    BatchStatus::Failed | BatchStatus::Stopped
+                                )
+                            });
+                if !siblings_resolved
+                    || resurrects_restartable
+                    || self
+                        .scope_source_referenced_by_other_execution(execution.id(), &batch_ids)
+                        .unwrap_or(true)
+                    || self
+                        .flow_source_referenced_by_other_execution(execution.id(), &batch_ids)
+                        .unwrap_or(true)
+                    || self.has_restart_successor(execution.id(), &batch_ids)
+                    || self.has_fork_lineage_protection(execution.id(), candidate.job_instance_id())
+                    || self.has_nested_child_reference(execution.id())
+                {
                     return Err(RepositoryError::RetentionPlanStale);
                 }
             }
-            // Fork identity is immutable; never silently orphan source or target.
-            if plan.candidates().iter().any(|candidate| {
-                self.staged.fork_lineages.values().any(|lineage| {
-                    lineage.source_execution_id() == candidate.job_execution_id()
-                        || lineage.target_execution_id() == candidate.job_execution_id()
-                        || lineage.target_instance_id() == candidate.job_instance_id()
-                })
-            }) {
+            // Verify the candidate batch has an acyclic owner-first/leaf-first
+            // deletion order before mutating any state (matching PostgreSQL's
+            // wave-loop stale check).
+            let mut batch_dep_blocked_by: BTreeMap<JobExecutionId, Vec<JobExecutionId>> =
+                BTreeMap::new();
+            for (child, parent) in self
+                .staged
+                .restart_sources
+                .iter()
+                .chain(self.staged.upgrade_sources.iter())
+            {
+                if batch_ids.contains(child) && batch_ids.contains(parent) {
+                    batch_dep_blocked_by
+                        .entry(*child)
+                        .or_default()
+                        .push(*parent);
+                }
+            }
+            for provenance in self.staged.scope_resolution_provenance.values() {
+                let owner = provenance.owner_job_execution_id();
+                if !batch_ids.contains(&owner) {
+                    continue;
+                }
+                let source_exec = match provenance.source() {
+                    ScopeResolutionSource::JobParameter {
+                        job_execution_id, ..
+                    }
+                    | ScopeResolutionSource::JobContext {
+                        job_execution_id, ..
+                    }
+                    | ScopeResolutionSource::Framework {
+                        job_execution_id, ..
+                    } => Some(*job_execution_id),
+                    ScopeResolutionSource::StepContext {
+                        step_execution_id: Some(step_id),
+                        ..
+                    } => Some(
+                        self.staged
+                            .step_executions
+                            .get(step_id)
+                            .ok_or(RepositoryError::RetentionPlanStale)?
+                            .job_execution_id(),
+                    ),
+                    ScopeResolutionSource::StepContext {
+                        step_execution_id: None,
+                        ..
+                    } => None,
+                    _ => return Err(RepositoryError::RetentionPlanStale),
+                };
+                if let Some(source_exec) = source_exec
+                    && source_exec != owner
+                    && batch_ids.contains(&source_exec)
+                {
+                    batch_dep_blocked_by
+                        .entry(owner)
+                        .or_default()
+                        .push(source_exec);
+                }
+            }
+            for decision in self.staged.flow_decisions.values() {
+                let owner = decision.job_execution_id();
+                if !batch_ids.contains(&owner) {
+                    continue;
+                }
+                if let Some(step_id) = decision.source_step_execution_id() {
+                    let source_exec = self
+                        .staged
+                        .step_executions
+                        .get(&step_id)
+                        .ok_or(RepositoryError::RetentionPlanStale)?
+                        .job_execution_id();
+                    if source_exec != owner && batch_ids.contains(&source_exec) {
+                        batch_dep_blocked_by
+                            .entry(owner)
+                            .or_default()
+                            .push(source_exec);
+                    }
+                }
+            }
+            if Self::acyclic_subset(&batch_ids, &batch_dep_blocked_by).len() != batch_ids.len() {
                 return Err(RepositoryError::RetentionPlanStale);
             }
             let counts = self.purge_counts(plan.candidates());
+            // Clear surviving flow decisions' `reused_decision_id` citations
+            // pointing at purged decisions, matching PostgreSQL's apply_purge.
+            let mut removed_decision_ids = BTreeSet::new();
+            for candidate in plan.candidates() {
+                if let Some(decision_ids) = self
+                    .staged
+                    .flow_decisions_by_job
+                    .get(&candidate.job_execution_id())
+                {
+                    removed_decision_ids.extend(decision_ids.iter().copied());
+                }
+            }
+            if !removed_decision_ids.is_empty() {
+                for decision in self.staged.flow_decisions.values_mut() {
+                    if !batch_ids.contains(&decision.job_execution_id())
+                        && decision
+                            .reused_decision_id()
+                            .is_some_and(|reused| removed_decision_ids.contains(&reused))
+                    {
+                        *decision = FlowDecision::new(
+                            decision.id(),
+                            decision.job_execution_id(),
+                            decision.sequence(),
+                            decision.source_node_id().clone(),
+                            decision.source_step_execution_id(),
+                            decision.kind(),
+                            decision.observed_outcome().clone(),
+                            decision.target().clone(),
+                            *decision.plan_fingerprint(),
+                            *decision.input_digest(),
+                            None,
+                            decision.decided_at(),
+                        );
+                    }
+                }
+            }
             for candidate in plan.candidates() {
                 let execution_id = candidate.job_execution_id();
                 for decision_id in self
@@ -4258,10 +4820,40 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 {
                     self.remove_step_execution(step_id);
                 }
+                let removed_links = self
+                    .staged
+                    .nested_job_links
+                    .iter()
+                    .filter(|((parent_exec, _), _)| *parent_exec == execution_id)
+                    .map(|(key, link)| {
+                        (
+                            key.clone(),
+                            link.parent_job_instance_id(),
+                            link.node_id().clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for (key, parent_inst, node_id) in removed_links {
+                    self.staged.nested_job_links.remove(&key);
+                    if let Some(parents) = self
+                        .staged
+                        .nested_job_links_by_instance
+                        .get_mut(&(parent_inst, node_id.clone()))
+                    {
+                        parents.retain(|id| *id != execution_id);
+                        if parents.is_empty() {
+                            self.staged
+                                .nested_job_links_by_instance
+                                .remove(&(parent_inst, node_id));
+                        }
+                    }
+                }
                 self.staged.job_executions.remove(&execution_id);
                 self.staged.execution_attempts.remove(&execution_id);
                 self.staged.job_parameters.remove(&execution_id);
                 self.staged.fork_job_contexts.remove(&execution_id);
+                self.staged.restart_sources.remove(&execution_id);
+                self.staged.upgrade_sources.remove(&execution_id);
                 self.staged
                     .scope_resolution_provenance
                     .retain(|(_, _, _, owner_job, _), _| *owner_job != execution_id);
@@ -4282,6 +4874,7 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .iter()
                 .map(PurgeCandidate::job_instance_id)
                 .collect::<Vec<_>>();
+            touched.sort_unstable();
             touched.dedup();
             for instance_id in touched {
                 if self
@@ -4289,6 +4882,15 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                     .job_executions_by_instance
                     .get(&instance_id)
                     .is_none_or(|executions| !executions.is_empty())
+                    || self.staged.nested_job_links.values().any(|link| {
+                        link.parent_job_instance_id() == instance_id
+                            || link.child_job_instance_id() == instance_id
+                    })
+                    || self
+                        .staged
+                        .fork_lineages
+                        .values()
+                        .any(|lineage| lineage.target_instance_id() == instance_id)
                 {
                     continue;
                 }

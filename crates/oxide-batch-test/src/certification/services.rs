@@ -17,8 +17,8 @@ use oxide_batch::{
     JobInstanceKey, JobName, JobOperator, JobParameter, JobParameters, JobRepository,
     LifecycleTransition, OperationId, OperatorError, OperatorOutcomeClass, OperatorRejection,
     OperatorRequest, PageRequest, PageSize, ParameterName, ParameterRole, ParameterValue,
-    PurgeBatchBound, PurgeCandidate, PurgePlanRequest, ReasonCode, RepositoryError,
-    RetentionOutcome, RetentionService, StepName, TerminalStatusSet,
+    PurgeBatchBound, PurgeCandidate, PurgePlan, PurgePlanRequest, PurgeSurvey, ReasonCode,
+    RepositoryError, RetentionOutcome, RetentionService, StepName, TerminalStatusSet,
 };
 
 use super::{RepositoryContractFailure, ensure};
@@ -41,6 +41,16 @@ impl ContractClock {
     pub fn advance(&self, step: Duration) {
         let millis = u64::try_from(step.as_millis()).unwrap_or(u64::MAX);
         self.millis.fetch_add(millis, Ordering::Relaxed);
+    }
+
+    /// Moves the clock backward by an explicit duration (saturating at epoch).
+    pub fn regress(&self, step: Duration) {
+        let millis = u64::try_from(step.as_millis()).unwrap_or(u64::MAX);
+        let _ = self
+            .millis
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(millis))
+            });
     }
 }
 
@@ -141,7 +151,15 @@ where
     running_stopping_or_unknown_execution_is_never_purged(backend, &mut factory).await?;
     stale_plan_digest_rejects_apply_without_deleting(backend, &mut factory).await?;
     purge_deletes_in_instance_owned_order_within_batch_bounds(backend, &mut factory).await?;
-    interrupted_purge_leaves_completed_batches_durable(backend, &mut factory).await
+    interrupted_purge_leaves_completed_batches_durable(backend, &mut factory).await?;
+    age_regression_rejects_stale_plan_without_deleting(backend, &mut factory).await?;
+    mismatched_job_or_instance_binding_rejects_apply_without_deleting(backend, &mut factory)
+        .await?;
+    retained_restart_successor_prevents_predecessor_purge_without_starving_bounded_batch(
+        backend,
+        &mut factory,
+    )
+    .await
 }
 
 /// Runs every service contract group used by the in-memory and `PostgreSQL`
@@ -183,7 +201,15 @@ where
     running_stopping_or_unknown_execution_is_never_purged(backend, &mut factory).await?;
     stale_plan_digest_rejects_apply_without_deleting(backend, &mut factory).await?;
     purge_deletes_in_instance_owned_order_within_batch_bounds(backend, &mut factory).await?;
-    interrupted_purge_leaves_completed_batches_durable(backend, &mut factory).await
+    interrupted_purge_leaves_completed_batches_durable(backend, &mut factory).await?;
+    age_regression_rejects_stale_plan_without_deleting(backend, &mut factory).await?;
+    mismatched_job_or_instance_binding_rejects_apply_without_deleting(backend, &mut factory)
+        .await?;
+    retained_restart_successor_prevents_predecessor_purge_without_starving_bounded_batch(
+        backend,
+        &mut factory,
+    )
+    .await
 }
 
 const JOB: &str = "service_contract_job";
@@ -1488,5 +1514,606 @@ where
         backend,
         CASE,
         "an interrupted run rolled a completed batch back",
+    )
+}
+
+async fn age_regression_rejects_stale_plan_without_deleting<R, S, F, Fut>(
+    backend: &'static str,
+    factory: &mut F,
+) -> Result<(), RepositoryContractFailure>
+where
+    R: JobRepository + Clone,
+    S: ExplorerRepository,
+    F: FnMut(Arc<ContractClock>) -> Fut,
+    Fut: Future<Output = Result<ServiceBackend<R, S>, RepositoryError>>,
+{
+    const CASE: &str = "age_regression_rejects_stale_plan_without_deleting";
+    let fixture = fixture(backend, CASE, factory).await?;
+    let mut executions = Vec::new();
+    for index in 0..2 {
+        let execution = launch(
+            &fixture,
+            JOB,
+            &format!("age-regress-{index}"),
+            &format!("age-regress-launch-{index}"),
+        )
+        .await
+        .map_err(at!(backend, CASE))?;
+        finish(&fixture, &execution, BatchStatus::Completed)
+            .await
+            .map_err(at!(backend, CASE))?;
+        executions.push(execution);
+    }
+    fixture.clock.advance(Duration::from_hours(2));
+    let request = purge_request(JOB).map_err(at!(backend, CASE))?;
+    let plan = fixture
+        .retention
+        .plan_purge(&request)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        plan.candidates().len() == 2,
+        backend,
+        CASE,
+        "the plan did not observe both age-eligible candidates",
+    )?;
+    fixture.clock.regress(Duration::from_mins(90));
+    let fresh = fixture
+        .retention
+        .plan_purge(&request)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        fresh.is_empty(),
+        backend,
+        CASE,
+        "a regressed clock still planned rows below minimum age",
+    )?;
+    let applied = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("age-regress-apply").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &plan,
+        )
+        .await;
+    ensure(
+        matches!(
+            applied,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge did not reject a plan whose candidates fell below minimum age",
+    )?;
+    for execution in &executions {
+        let observed = fixture
+            .explorer
+            .get_execution(execution.id())
+            .await
+            .map_err(at!(backend, CASE))?;
+        ensure(
+            observed.is_some(),
+            backend,
+            CASE,
+            "a stale age-regressed plan deleted an execution",
+        )?;
+    }
+    // Regress below UNIX_EPOCH + minimum_age (cutoff precedes UNIX_EPOCH).
+    // Must yield an empty survey and RetentionPlanStale on apply, never Unavailable.
+    fixture.clock.regress(Duration::from_secs(
+        fixture
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs()
+            .saturating_sub(30 * 60),
+    ));
+    let pre_epoch_survey = fixture
+        .retention
+        .plan_purge(&request)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        pre_epoch_survey.is_empty(),
+        backend,
+        CASE,
+        "pre-epoch cutoff should yield an empty purge plan",
+    )?;
+    let pre_epoch_apply = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("age-regress-pre-epoch").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &plan,
+        )
+        .await;
+    ensure(
+        matches!(
+            pre_epoch_apply,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "pre-epoch cutoff apply should reject with RetentionPlanStale",
+    )?;
+    Ok(())
+}
+
+async fn mismatched_job_or_instance_binding_rejects_apply_without_deleting<R, S, F, Fut>(
+    backend: &'static str,
+    factory: &mut F,
+) -> Result<(), RepositoryContractFailure>
+where
+    R: JobRepository + Clone,
+    S: ExplorerRepository,
+    F: FnMut(Arc<ContractClock>) -> Fut,
+    Fut: Future<Output = Result<ServiceBackend<R, S>, RepositoryError>>,
+{
+    const CASE: &str = "mismatched_job_or_instance_binding_rejects_apply_without_deleting";
+    let fixture = fixture(backend, CASE, factory).await?;
+    let first = launch(&fixture, JOB, "bind-1", "bind-launch-1")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let first = finish(&fixture, &first, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
+    // Create `second` under the same JOB so `wrong_instance` isolates instance
+    // mismatch and `over_batch` isolates batch-bound enforcement independently
+    // from `wrong_job`.
+    let second = launch(&fixture, JOB, "bind-2", "bind-launch-2")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let second = finish(&fixture, &second, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
+    fixture.clock.advance(Duration::from_hours(2));
+
+    let wrong_job = PurgePlan::new(
+        purge_request(OTHER_JOB).map_err(at!(backend, CASE))?,
+        PurgeSurvey::new(
+            vec![PurgeCandidate::new(
+                first.job_instance_id(),
+                first.id(),
+                first.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let wrong_job_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("bind-apply-wrong-job").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &wrong_job,
+        )
+        .await;
+    ensure(
+        matches!(
+            wrong_job_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge accepted a candidate belonging to a different job name",
+    )?;
+
+    let wrong_instance = PurgePlan::new(
+        purge_request(JOB).map_err(at!(backend, CASE))?,
+        PurgeSurvey::new(
+            vec![PurgeCandidate::new(
+                second.job_instance_id(),
+                first.id(),
+                first.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let wrong_instance_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("bind-apply-wrong-instance").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &wrong_instance,
+        )
+        .await;
+    ensure(
+        matches!(
+            wrong_instance_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge accepted a candidate carrying the wrong job_instance_id",
+    )?;
+
+    let duplicate = PurgePlan::new(
+        purge_request(JOB).map_err(at!(backend, CASE))?,
+        PurgeSurvey::new(
+            vec![
+                PurgeCandidate::new(first.job_instance_id(), first.id(), first.version()),
+                PurgeCandidate::new(first.job_instance_id(), first.id(), first.version()),
+            ],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let duplicate_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("bind-apply-duplicate").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &duplicate,
+        )
+        .await;
+    ensure(
+        matches!(
+            duplicate_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge accepted duplicate candidates in one plan",
+    )?;
+
+    let over_batch_request = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(1).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+    let over_batch = PurgePlan::new(
+        over_batch_request,
+        PurgeSurvey::new(
+            vec![
+                PurgeCandidate::new(first.job_instance_id(), first.id(), first.version()),
+                PurgeCandidate::new(second.job_instance_id(), second.id(), second.version()),
+            ],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let over_batch_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("bind-apply-over-batch").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &over_batch,
+        )
+        .await;
+    ensure(
+        matches!(
+            over_batch_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge accepted more candidates than request.batch()",
+    )?;
+
+    for execution in [&first, &second] {
+        ensure(
+            fixture
+                .explorer
+                .get_execution(execution.id())
+                .await
+                .map_err(at!(backend, CASE))?
+                .is_some(),
+            backend,
+            CASE,
+            "a rejected crafted plan deleted an execution",
+        )?;
+    }
+    Ok(())
+}
+
+async fn retained_restart_successor_prevents_predecessor_purge_without_starving_bounded_batch<
+    R,
+    S,
+    F,
+    Fut,
+>(
+    backend: &'static str,
+    factory: &mut F,
+) -> Result<(), RepositoryContractFailure>
+where
+    R: JobRepository + Clone,
+    S: ExplorerRepository,
+    F: FnMut(Arc<ContractClock>) -> Fut,
+    Fut: Future<Output = Result<ServiceBackend<R, S>, RepositoryError>>,
+{
+    const CASE: &str =
+        "retained_restart_successor_prevents_predecessor_purge_without_starving_bounded_batch";
+    let fixture = fixture(backend, CASE, factory).await?;
+    let e1 = launch(&fixture, JOB, "lineage-1", "lineage-launch-1")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let e1 = finish(&fixture, &e1, BatchStatus::Failed)
+        .await
+        .map_err(at!(backend, CASE))?;
+    let e3 = launch(&fixture, JOB, "lineage-2", "lineage-launch-3")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let e3 = finish(&fixture, &e3, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
+
+    fixture.clock.advance(Duration::from_hours(2));
+    // Restart attempt E2 on instance 1 is fresh (age 0) and therefore retained.
+    let restart = OperatorRequest::restart(
+        OperationId::new("lineage-restart-2").map_err(at!(backend, CASE))?,
+        actor().map_err(at!(backend, CASE))?,
+        e1.job_instance_id(),
+        definition(JOB).map_err(at!(backend, CASE))?,
+    );
+    let e2 = fixture
+        .operator
+        .execute(&restart)
+        .await
+        .map_err(at!(backend, CASE))?
+        .execution()
+        .cloned()
+        .ok_or_else(|| String::from("restart produced no execution"))
+        .map_err(at!(backend, CASE))?;
+    let e2 = finish(&fixture, &e2, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
+
+    let bounded = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(1).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+
+    let first_plan = fixture
+        .retention
+        .plan_purge(&bounded)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        first_plan.candidates().len() == 1
+            && first_plan.candidates()[0].job_execution_id() == e3.id(),
+        backend,
+        CASE,
+        "bounded plan did not skip protected restart predecessor to select eligible E3",
+    )?;
+    let report = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-e3").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &first_plan,
+        )
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        report.counts().job_executions() == 1 && report.counts().job_instances() == 1,
+        backend,
+        CASE,
+        "purging E3 did not delete its execution and instance",
+    )?;
+
+    // Crafted plan targeting predecessor E1 while E2 survives must fail closed.
+    let crafted_e1 = PurgePlan::new(
+        bounded.clone(),
+        PurgeSurvey::new(
+            vec![PurgeCandidate::new(
+                e1.job_instance_id(),
+                e1.id(),
+                e1.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let crafted_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-e1-blocked").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &crafted_e1,
+        )
+        .await;
+    ensure(
+        matches!(
+            crafted_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge deleted a restart predecessor while its successor survived",
+    )?;
+    ensure(
+        fixture
+            .explorer
+            .get_execution(e1.id())
+            .await
+            .map_err(at!(backend, CASE))?
+            .is_some()
+            && fixture
+                .explorer
+                .get_execution(e2.id())
+                .await
+                .map_err(at!(backend, CASE))?
+                .is_some(),
+        backend,
+        CASE,
+        "E1 or E2 did not survive predecessor rejection",
+    )?;
+
+    // Once E2 also ages past minimum_age:
+    // 1. A Completed-only request must NOT purge E2 while Failed E1 survives
+    //    (that would resurrect Instance 1 as restartable Failed).
+    fixture.clock.advance(Duration::from_hours(2));
+    let completed_only = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::new([BatchStatus::Completed]).map_err(at!(backend, CASE))?,
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+    let completed_only_plan = fixture
+        .retention
+        .plan_purge(&completed_only)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        completed_only_plan.is_empty(),
+        backend,
+        CASE,
+        "Completed-only plan must not delete E2 while Failed E1 survives",
+    )?;
+    let crafted_e2 = PurgePlan::new(
+        completed_only,
+        PurgeSurvey::new(
+            vec![PurgeCandidate::new(
+                e2.job_instance_id(),
+                e2.id(),
+                e2.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let crafted_e2_result = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-e2-blocked").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &crafted_e2,
+        )
+        .await;
+    ensure(
+        matches!(
+            crafted_e2_result,
+            Err(oxide_batch::RetentionError::RetentionPlanStale)
+        ),
+        backend,
+        CASE,
+        "apply_purge deleted Completed leaf E2 while Failed predecessor E1 survived",
+    )?;
+    let restart_rejected = fixture
+        .operator
+        .execute(&OperatorRequest::restart(
+            OperationId::new("lineage-restart-rejected-1").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            e1.job_instance_id(),
+            definition(JOB).map_err(at!(backend, CASE))?,
+        ))
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        restart_rejected.class() == OperatorOutcomeClass::Rejected,
+        backend,
+        CASE,
+        "completed instance must remain non-restartable after blocked leaf purge",
+    )?;
+
+    // 2. With batch = 1 and an eligible standalone E4, the 2-row [E1, E2] chain
+    //    is skipped atomically so E4 is not starved.
+    let e4 = launch(&fixture, JOB, "lineage-4", "lineage-launch-4")
+        .await
+        .map_err(at!(backend, CASE))?;
+    let e4 = finish(&fixture, &e4, BatchStatus::Completed)
+        .await
+        .map_err(at!(backend, CASE))?;
+    fixture.clock.advance(Duration::from_hours(2));
+    let second_plan = fixture
+        .retention
+        .plan_purge(&bounded)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        second_plan.candidates().len() == 1
+            && second_plan.candidates()[0].job_execution_id() == e4.id(),
+        backend,
+        CASE,
+        "batch=1 must skip atomic [E1, E2] chain and select eligible E4",
+    )?;
+    let second_report = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-e4").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &second_plan,
+        )
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        second_report.counts().job_executions() == 1 && second_report.counts().job_instances() == 1,
+        backend,
+        CASE,
+        "purging E4 should remove its execution and instance",
+    )?;
+    let restart_still_rejected = fixture
+        .operator
+        .execute(&OperatorRequest::restart(
+            OperationId::new("lineage-restart-rejected-2").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            e1.job_instance_id(),
+            definition(JOB).map_err(at!(backend, CASE))?,
+        ))
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        restart_still_rejected.class() == OperatorOutcomeClass::Rejected,
+        backend,
+        CASE,
+        "completed instance must remain non-restartable while [E1, E2] is skipped",
+    )?;
+
+    // 3. With batch = 2, the entire [E1, E2] chain is purged atomically (leaf-first)
+    //    together with instance 1.
+    let batch_two = PurgePlanRequest::new(
+        JobName::new(JOB).map_err(at!(backend, CASE))?,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(2).map_err(at!(backend, CASE))?,
+    )
+    .map_err(at!(backend, CASE))?;
+    let third_plan = fixture
+        .retention
+        .plan_purge(&batch_two)
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        third_plan.candidates().len() == 2
+            && third_plan
+                .candidates()
+                .iter()
+                .any(|c| c.job_execution_id() == e1.id())
+            && third_plan
+                .candidates()
+                .iter()
+                .any(|c| c.job_execution_id() == e2.id()),
+        backend,
+        CASE,
+        "batch=2 plan did not select the complete [E1, E2] restart chain",
+    )?;
+    let third_report = fixture
+        .retention
+        .apply_purge(
+            OperationId::new("lineage-apply-chain-final").map_err(at!(backend, CASE))?,
+            actor().map_err(at!(backend, CASE))?,
+            reason().map_err(at!(backend, CASE))?,
+            &third_plan,
+        )
+        .await
+        .map_err(at!(backend, CASE))?;
+    ensure(
+        third_report.counts().job_executions() == 2 && third_report.counts().job_instances() == 1,
+        backend,
+        CASE,
+        "purging [E1, E2] atomically did not delete both executions and instance 1",
     )
 }

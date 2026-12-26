@@ -21,13 +21,17 @@ use oxide_batch::{
     ActorRef, BatchStatus, Clock, ComponentRevision, DefinitionIdentity, DefinitionNodeUpgrade,
     DefinitionRevision, DefinitionStateKind, DefinitionStateTransform, DefinitionStateTransformId,
     DefinitionUpgrade, DefinitionUpgradeExecution, DefinitionUpgradeKey, DefinitionUpgradeRevision,
-    ExecutionVersion, FailureCategory, FailureId, FailureSummary, InMemoryExplorer,
-    InMemoryJobRepository, JobInstanceId, JobInstanceKey, JobName, JobOperator, JobParameter,
-    JobParameters, JobRepository, LifecycleTransition, MonotonicClock, MonotonicInstant, NodeId,
-    OperationId, OperatorAction, OperatorError, OperatorOutcomeClass, OperatorRecordDraft,
-    OperatorRejection, OperatorRequest, OwnerToken, ParameterName, ParameterRole, ParameterValue,
-    ReasonCode, RecoveryDirective, RecoveryProposer, RepositoryError, RequestField,
-    RequestFieldError, StateSchemaId, StateSchemaVersion, StepDefinitionUpgrade, StepName,
+    ExecutionContext, ExecutionVersion, ExitCode, ExplorerRepository, FailureCategory, FailureId,
+    FailureSummary, FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget,
+    FlowTransitionKind, InMemoryExplorer, InMemoryJobRepository, JobInstanceId, JobInstanceKey,
+    JobName, JobOperator, JobParameter, JobParameters, JobRepository, LifecycleTransition,
+    MonotonicClock, MonotonicInstant, NodeId, OperationId, OperatorAction, OperatorError,
+    OperatorOutcomeClass, OperatorRecordDraft, OperatorRejection, OperatorRequest, OwnerToken,
+    ParameterName, ParameterRole, ParameterValue, PartitionKey, PartitionPlanEntry,
+    PurgeBatchBound, PurgePlanRequest, ReasonCode, RecoveryDirective, RecoveryProposer,
+    RepositoryError, RequestField, RequestFieldError, RetentionError, RetentionService,
+    StateLimits, StateSchemaId, StateSchemaVersion, StepComponents, StepDefinitionUpgrade,
+    StepName, StepNode, TerminalKind, TerminalStatusSet,
 };
 
 #[derive(Debug)]
@@ -931,4 +935,733 @@ impl oxide_batch::RepositoryUnitOfWork for FaultingUnit<'_> {
     {
         self.inner.rollback()
     }
+}
+
+#[test]
+fn memory_purge_age_uses_stored_update_time_matching_projection() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let explorer = InMemoryExplorer::new(&repository);
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_purge_stop_age")?;
+    let key = key_named(job.as_str(), "stop-age")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let mut setup = block_on(repository.begin())?;
+    let instance = block_on(setup.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let created = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let started = block_on(setup.transition_job_execution(
+        created.id(),
+        created.version(),
+        LifecycleTransition::new(BatchStatus::Started, clock.now()),
+    ))?;
+    let completed = block_on(setup.transition_job_execution(
+        started.id(),
+        started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, clock.now()),
+    ))?;
+    block_on(setup.commit())?;
+
+    // Advance past minimum_age and capture an eligible purge plan.
+    clock.advance(Duration::from_hours(2));
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let plan = block_on(retention.plan_purge(&request))?;
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(plan.candidates()[0].job_execution_id(), completed.id());
+
+    // Direct request_execution_stop advances execution_updated_at (projection time).
+    let stop_time = clock.now();
+    let actor = ActorRef::new("operator:one")?;
+    let mut stop_unit = block_on(repository.begin())?;
+    block_on(stop_unit.request_execution_stop(
+        completed.id(),
+        completed.version(),
+        &actor,
+        stop_time,
+    ))?;
+    block_on(stop_unit.commit())?;
+
+    let projection =
+        block_on(explorer.execution(completed.id()))?.ok_or(RepositoryError::Unavailable)?;
+    assert_eq!(projection.updated_at(), stop_time);
+
+    // Survey and apply must both agree with the projection's updated_at.
+    let resampled = block_on(retention.plan_purge(&request))?;
+    assert_eq!(resampled.candidates(), []);
+
+    let apply_result = block_on(retention.apply_purge(
+        OperationId::new("stop-age-apply")?,
+        actor,
+        ReasonCode::new("AGE_CHECK")?,
+        &plan,
+    ));
+    assert!(matches!(
+        apply_result,
+        Err(RetentionError::RetentionPlanStale)
+    ));
+    assert!(block_on(explorer.execution(completed.id()))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn memory_backdated_stop_request_preserves_later_update_time() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let explorer = InMemoryExplorer::new(&repository);
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_backdated_stop_age")?;
+    let key = key_named(job.as_str(), "backdated")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let t0 = clock.now();
+    let completed_at = t0 + Duration::from_mins(100);
+    let backdated_stop = t0 + Duration::from_mins(10);
+    let mut setup = block_on(repository.begin())?;
+    let instance = block_on(setup.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let created = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let started = block_on(setup.transition_job_execution(
+        created.id(),
+        created.version(),
+        LifecycleTransition::new(BatchStatus::Started, completed_at),
+    ))?;
+    let completed = block_on(setup.transition_job_execution(
+        started.id(),
+        started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, completed_at),
+    ))?;
+    block_on(setup.commit())?;
+
+    let actor = ActorRef::new("operator:one")?;
+    let mut stop_unit = block_on(repository.begin())?;
+    block_on(stop_unit.request_execution_stop(
+        completed.id(),
+        completed.version(),
+        &actor,
+        backdated_stop,
+    ))?;
+    block_on(stop_unit.commit())?;
+
+    let projection =
+        block_on(explorer.execution(completed.id()))?.ok_or(RepositoryError::Unavailable)?;
+    assert_eq!(projection.updated_at(), completed_at);
+
+    // At t0 + 150m with minimum_age = 60m, only 50m elapsed since completion
+    // (whereas 140m would have elapsed since the backdated stop request).
+    clock.advance(Duration::from_mins(150));
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let survey = block_on(retention.plan_purge(&request))?;
+    assert_eq!(survey.candidates(), []);
+
+    let crafted = oxide_batch::PurgePlan::new(
+        request,
+        oxide_batch::PurgeSurvey::new(
+            vec![oxide_batch::PurgeCandidate::new(
+                instance.id(),
+                completed.id(),
+                completed.version(),
+            )],
+            oxide_batch::PurgeCounts::default(),
+        ),
+    );
+    let apply_result = block_on(retention.apply_purge(
+        OperationId::new("backdated-stop-apply")?,
+        actor,
+        ReasonCode::new("AGE_CHECK")?,
+        &crafted,
+    ));
+    assert!(matches!(
+        apply_result,
+        Err(RetentionError::RetentionPlanStale)
+    ));
+    assert!(block_on(explorer.execution(completed.id()))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn memory_purge_survey_handles_long_blocked_restart_chain_linearly() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_long_chain_purge")?;
+    let chain_key = key_named(job.as_str(), "chain")?;
+    let other_key = key_named(job.as_str(), "standalone")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &StepName::new("only")?,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+
+    let old_time = clock.now();
+    let mut setup = block_on(repository.begin())?;
+    let chain_instance = block_on(setup.select_or_create_job_instance(&chain_key))?
+        .instance()
+        .clone();
+    for _ in 0..249 {
+        let exec =
+            block_on(setup.create_job_execution_with_definition(chain_instance.id(), &definition))?;
+        let started = block_on(setup.transition_job_execution(
+            exec.id(),
+            exec.version(),
+            LifecycleTransition::new(BatchStatus::Started, old_time),
+        ))?;
+        block_on(setup.transition_job_execution(
+            started.id(),
+            started.version(),
+            LifecycleTransition::new(BatchStatus::Stopped, old_time),
+        ))?;
+    }
+    let other_instance = block_on(setup.select_or_create_job_instance(&other_key))?
+        .instance()
+        .clone();
+    let other_exec =
+        block_on(setup.create_job_execution_with_definition(other_instance.id(), &definition))?;
+    let other_started = block_on(setup.transition_job_execution(
+        other_exec.id(),
+        other_exec.version(),
+        LifecycleTransition::new(BatchStatus::Started, old_time),
+    ))?;
+    let other_completed = block_on(setup.transition_job_execution(
+        other_started.id(),
+        other_started.version(),
+        LifecycleTransition::new(BatchStatus::Completed, old_time),
+    ))?;
+    block_on(setup.commit())?;
+
+    // Advance past minimum_age, then add a fresh 250th Stopped attempt on the chain.
+    clock.advance(Duration::from_hours(2));
+    let mut latest_unit = block_on(repository.begin())?;
+    let tail = block_on(
+        latest_unit.create_job_execution_with_definition(chain_instance.id(), &definition),
+    )?;
+    let tail_started = block_on(latest_unit.transition_job_execution(
+        tail.id(),
+        tail.version(),
+        LifecycleTransition::new(BatchStatus::Started, clock.now()),
+    ))?;
+    block_on(latest_unit.transition_job_execution(
+        tail_started.id(),
+        tail_started.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, clock.now()),
+    ))?;
+    block_on(latest_unit.commit())?;
+
+    let request = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    let plan = block_on(retention.plan_purge(&request))?;
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(
+        plan.candidates()[0].job_execution_id(),
+        other_completed.id()
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_flow_decision_citing_later_execution_step_protects_from_purge_and_cycles()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_flow_step_citation")?;
+    let node = NodeId::new("only")?;
+    let step_name = StepName::new("only")?;
+    let compiled = FlowGraph::new(node.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            node.clone(),
+            step_name.clone(),
+            StepComponents::Tasklet(ComponentRevision::new("tasklet-v1")?),
+        )))
+        .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&job, DefinitionRevision::new("v1")?)?;
+    let definition = compiled.definition_identity().clone();
+    let fingerprint = *compiled.fingerprint();
+    let t0 = clock.now();
+
+    // Case 1 (cycle): E1 (Failed) -> E2 (Completed, step S2) plus E1-owned
+    // flow decision citing S2.
+    let key_cyc = key_named(job.as_str(), "cyclic")?;
+    let key_free = key_named(job.as_str(), "free")?;
+    let key_na = key_named(job.as_str(), "nonatomic")?;
+    let mut setup = block_on(repository.begin())?;
+    let inst_cyc = block_on(setup.select_or_create_job_instance(&key_cyc))?
+        .instance()
+        .clone();
+    let e1 = block_on(setup.create_job_execution_with_definition(inst_cyc.id(), &definition))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::failed(
+            t0,
+            FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+        ),
+    ))?;
+    let e2 = block_on(setup.create_job_execution_with_definition(inst_cyc.id(), &definition))?;
+    let s2 = block_on(setup.create_step_execution(e2.id(), &step_name))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let cyc_decision = FlowDecisionRequest::new(
+        e1.id(),
+        FlowDecisionSequence::new(1)?,
+        node.clone(),
+        Some(s2.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [1_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&cyc_decision))?;
+
+    // Standalone eligible E3 (Completed) with same-execution decision citing S3.
+    let inst_free = block_on(setup.select_or_create_job_instance(&key_free))?
+        .instance()
+        .clone();
+    let e3 = block_on(setup.create_job_execution_with_definition(inst_free.id(), &definition))?;
+    let s3 = block_on(setup.create_step_execution(e3.id(), &step_name))?;
+    let s3 = block_on(setup.transition_step_execution(
+        s3.id(),
+        s3.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s3 = block_on(setup.transition_step_execution(
+        s3.id(),
+        s3.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e3 = block_on(setup.transition_job_execution(
+        e3.id(),
+        e3.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e3 = block_on(setup.transition_job_execution(
+        e3.id(),
+        e3.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let self_decision = FlowDecisionRequest::new(
+        e3.id(),
+        FlowDecisionSequence::new(1)?,
+        node.clone(),
+        Some(s3.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [2_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&self_decision))?;
+
+    // Case 2 (non-atomic): E4 (Stopped, step S4) -> E5 (Stopped) with E5 citing S4.
+    let inst_na = block_on(setup.select_or_create_job_instance(&key_na))?
+        .instance()
+        .clone();
+    let e4 = block_on(setup.create_job_execution_with_definition(inst_na.id(), &definition))?;
+    let s4 = block_on(setup.create_step_execution(e4.id(), &step_name))?;
+    let s4 = block_on(setup.transition_step_execution(
+        s4.id(),
+        s4.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s4 = block_on(setup.transition_step_execution(
+        s4.id(),
+        s4.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e4 = block_on(setup.transition_job_execution(
+        e4.id(),
+        e4.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e4 = block_on(setup.transition_job_execution(
+        e4.id(),
+        e4.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e5 = block_on(setup.create_job_execution_with_definition(inst_na.id(), &definition))?;
+    let e5 = block_on(setup.transition_job_execution(
+        e5.id(),
+        e5.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e5 = block_on(setup.transition_job_execution(
+        e5.id(),
+        e5.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let na_decision = FlowDecisionRequest::new(
+        e5.id(),
+        FlowDecisionSequence::new(1)?,
+        node,
+        Some(s4.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [3_u8; 32],
+        None,
+        t0,
+    );
+    block_on(setup.append_flow_decision(&na_decision))?;
+    block_on(setup.commit())?;
+
+    clock.advance(Duration::from_hours(2));
+    let req_ten = PurgePlanRequest::new(
+        job.clone(),
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(10)?,
+    )?;
+    // Cyclic {E1, E2} and cited-source E4 must be excluded; {E3, E5} selected.
+    let plan = block_on(retention.plan_purge(&req_ten))?;
+    let planned_ids = plan
+        .candidates()
+        .iter()
+        .map(oxide_batch::PurgeCandidate::job_execution_id)
+        .collect::<Vec<_>>();
+    assert_eq!(planned_ids.len(), 2, "got {planned_ids:?}");
+    assert!(planned_ids.contains(&e3.id()));
+    assert!(planned_ids.contains(&e5.id()));
+    assert!(!planned_ids.contains(&e1.id()));
+    assert!(!planned_ids.contains(&e2.id()));
+    assert!(!planned_ids.contains(&e4.id()));
+
+    // Crafted stale plans targeting [E2], [E1, E2], or [E4] alone must fail closed.
+    let actor = ActorRef::new("operator:flow-cite")?;
+    let reason = ReasonCode::new("FLOW_CITE")?;
+    for (op, candidates) in [
+        (
+            "flow-cite-e2",
+            vec![oxide_batch::PurgeCandidate::new(
+                inst_cyc.id(),
+                e2.id(),
+                e2.version(),
+            )],
+        ),
+        (
+            "flow-cite-cyc",
+            vec![
+                oxide_batch::PurgeCandidate::new(inst_cyc.id(), e1.id(), e1.version()),
+                oxide_batch::PurgeCandidate::new(inst_cyc.id(), e2.id(), e2.version()),
+            ],
+        ),
+        (
+            "flow-cite-e4",
+            vec![oxide_batch::PurgeCandidate::new(
+                inst_na.id(),
+                e4.id(),
+                e4.version(),
+            )],
+        ),
+    ] {
+        let crafted = oxide_batch::PurgePlan::new(
+            req_ten.clone(),
+            oxide_batch::PurgeSurvey::new(candidates, oxide_batch::PurgeCounts::default()),
+        );
+        let result = block_on(retention.apply_purge(
+            OperationId::new(op)?,
+            actor.clone(),
+            reason.clone(),
+            &crafted,
+        ));
+        assert!(
+            matches!(result, Err(RetentionError::RetentionPlanStale)),
+            "{op}: expected RetentionPlanStale, got {result:?}"
+        );
+    }
+
+    // Applying the valid plan removes E3 + E5 cleanly; E1, E2, S2, E4, S4 survive.
+    let report =
+        block_on(retention.apply_purge(OperationId::new("flow-cite-ok")?, actor, reason, &plan))?;
+    assert_eq!(report.counts().job_executions(), 2);
+    let mut verify = block_on(repository.begin())?;
+    assert!(block_on(verify.get_job_execution(e1.id()))?.is_some());
+    assert!(block_on(verify.get_job_execution(e2.id()))?.is_some());
+    assert!(block_on(verify.get_step_execution(s2.id()))?.is_some());
+    assert!(block_on(verify.get_job_execution(e4.id()))?.is_some());
+    assert!(block_on(verify.get_step_execution(s4.id()))?.is_some());
+    block_on(verify.rollback())?;
+    Ok(())
+}
+
+#[test]
+fn memory_purge_clears_surviving_flow_decision_reuse_citation() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let retention = RetentionService::new(repository.clone(), Arc::clone(&clock) as _);
+    let job = JobName::new("memory_flow_reuse_clear")?;
+    let node = NodeId::new("only")?;
+    let step_name = StepName::new("only")?;
+    let compiled = FlowGraph::new(node.clone())
+        .with_node(FlowNode::step(StepNode::new(
+            node.clone(),
+            step_name.clone(),
+            StepComponents::Tasklet(ComponentRevision::new("tasklet-v1")?),
+        )))
+        .with_sequence(node.clone(), FlowTarget::Terminal(TerminalKind::Complete))?
+        .compile(&job, DefinitionRevision::new("v1")?)?;
+    let definition = compiled.definition_identity().clone();
+    let fingerprint = *compiled.fingerprint();
+    let t0 = clock.now();
+
+    let key = key_named(job.as_str(), "reuse-clear")?;
+    let mut setup = block_on(repository.begin())?;
+    let instance = block_on(setup.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let e1 = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s1 = block_on(setup.create_step_execution(e1.id(), &step_name))?;
+    let s1 = block_on(setup.transition_step_execution(
+        s1.id(),
+        s1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s1 = block_on(setup.transition_step_execution(
+        s1.id(),
+        s1.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e1 = block_on(setup.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e2 = block_on(setup.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s2 = block_on(setup.create_step_execution(e2.id(), &step_name))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let s2 = block_on(setup.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Completed, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e2 = block_on(setup.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let d2_req = FlowDecisionRequest::new(
+        e2.id(),
+        FlowDecisionSequence::new(1)?,
+        node.clone(),
+        Some(s2.id()),
+        FlowTransitionKind::StepExit,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [4_u8; 32],
+        None,
+        t0,
+    );
+    let d2 = block_on(setup.append_flow_decision(&d2_req))?;
+    let d1_req = FlowDecisionRequest::new(
+        e1.id(),
+        FlowDecisionSequence::new(1)?,
+        node,
+        Some(s1.id()),
+        FlowTransitionKind::CompletedStepReuse,
+        ExitCode::new("COMPLETED")?,
+        FlowTarget::Terminal(TerminalKind::Complete),
+        fingerprint,
+        [4_u8; 32],
+        Some(d2.id()),
+        t0,
+    );
+    let d1 = block_on(setup.append_flow_decision(&d1_req))?;
+    block_on(setup.commit())?;
+
+    clock.advance(Duration::from_hours(2));
+    let req = PurgePlanRequest::new(
+        job,
+        TerminalStatusSet::all(),
+        Duration::from_hours(1),
+        PurgeBatchBound::new(1)?,
+    )?;
+    let plan = block_on(retention.plan_purge(&req))?;
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(plan.candidates()[0].job_execution_id(), e2.id());
+    block_on(retention.apply_purge(
+        OperationId::new("flow-reuse-clear")?,
+        ActorRef::new("operator:reuse")?,
+        ReasonCode::new("REUSE_CLEAR")?,
+        &plan,
+    ))?;
+
+    let mut verify = block_on(repository.begin())?;
+    assert!(block_on(verify.get_flow_decision(d2.id()))?.is_none());
+    let surviving =
+        block_on(verify.get_flow_decision(d1.id()))?.ok_or(RepositoryError::Unavailable)?;
+    assert_eq!(surviving.reused_decision_id(), None);
+    block_on(verify.rollback())?;
+    Ok(())
+}
+
+#[test]
+fn memory_restart_step_partition_plan_rejects_source_not_preceding_target()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let job = JobName::new("memory_partition_order")?;
+    let step_name = StepName::new("only")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &step_name,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+    let key = key_named(job.as_str(), "order")?;
+    let t0 = clock.now();
+    let context_bytes = serde_json::to_vec(&serde_json::json!({
+        "format": "oxide-batch.execution-context",
+        "format_version": 1,
+        "schema": "partition.state",
+        "schema_version": 1,
+        "payload": { "cursor": "alpha" }
+    }))?;
+    let context = ExecutionContext::from_json(&context_bytes, StateLimits::default())?;
+    let entry = PartitionPlanEntry::new(PartitionKey::new("p0")?, context)?;
+
+    let mut unit = block_on(repository.begin())?;
+    let instance = block_on(unit.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let e1 = block_on(unit.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s1 = block_on(unit.create_step_execution(e1.id(), &step_name))?;
+    let s1 = block_on(unit.transition_step_execution(
+        s1.id(),
+        s1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e1 = block_on(unit.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let _e1 = block_on(unit.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+
+    let e2 = block_on(unit.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s2 = block_on(unit.create_step_execution(e2.id(), &step_name))?;
+    let s2 = block_on(unit.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    block_on(unit.create_step_partition_plan(s2.id(), std::slice::from_ref(&entry)))?;
+    let _s2 = block_on(unit.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e2 = block_on(unit.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let _e2 = block_on(unit.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+
+    // Copying later attempt S2 into earlier attempt S1 must fail closed.
+    let err = block_on(unit.restart_step_partition_plan(s2.id(), s1.id()));
+    assert_eq!(err, Err(RepositoryError::PartitionStateCorrupt));
+    block_on(unit.rollback())?;
+    Ok(())
 }
