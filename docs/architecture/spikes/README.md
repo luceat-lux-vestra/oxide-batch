@@ -10,3 +10,4 @@ change.
 | [0002](0002-postgres-transactions-and-recovery.md) | #6 | Complete | ADR-0003 |
 | [0003](0003-execution-context-evolution.md) | #6 | Complete | D-007 |
 | [0004](0004-static-and-erased-item-path.md) | — | Complete | RFC-0005, ADR-0008 |
+| [0005](0005-retention-replay.md) | #755 | Reproduced on memory and PostgreSQL 18.7 | [ADR-0019](../decisions/0019-retention-replay-intent.md) proposed |
