@@ -6888,11 +6888,11 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             //   atomic groups without starving later eligible instances.
             let mut candidates = Vec::new();
             let mut last_instance_id = 0_i64;
+            let mut window_size = i64::try_from(limit_usize).unwrap_or(i64::MAX).clamp(16, 64);
             while candidates.len() < limit_usize {
                 let remaining = limit_usize - candidates.len();
                 let remaining_i64 = i64::try_from(remaining).unwrap_or(i64::MAX);
-                let window_size = remaining_i64.clamp(16, 64);
-                let window_size_usize = usize::try_from(window_size).unwrap_or(64);
+                let window_size_usize = usize::try_from(window_size).unwrap_or(256);
                 let window_ids: Vec<i64> = sqlx::query_scalar(
                     "SELECT instance.id \
                      FROM oxide_batch.ob_job_instance instance \
@@ -6906,11 +6906,18 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        AND NOT EXISTS ( \
                          SELECT 1 FROM oxide_batch.ob_job_fork_lineage lineage \
                          WHERE lineage.target_job_instance_id = instance.id) \
+                       AND EXISTS ( \
+                         SELECT 1 FROM oxide_batch.ob_job_execution cand \
+                         WHERE cand.job_instance_id = instance.id \
+                           AND cand.status = ANY($3) \
+                           AND cand.updated_at <= to_timestamp($4::double precision / 1000.0)) \
                      ORDER BY instance.id \
-                     LIMIT $3",
+                     LIMIT $5",
                 )
                 .bind(request.job_name().as_str())
                 .bind(last_instance_id)
+                .bind(&statuses)
+                .bind(threshold)
                 .bind(window_size)
                 .fetch_all(&mut **self.transaction()?)
                 .await
@@ -6921,6 +6928,14 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                 last_instance_id = *window_ids.last().unwrap_or(&last_instance_id);
                 let exhausted = window_ids.len() < window_size_usize;
 
+                // Split provenance lookups into separate indexed branches
+                // (`ob_scope_resolution_source_job` and
+                // `ob_scope_resolution_source_step`) and reuse
+                // `window_prov_edges` / `window_flow_edges` across
+                // `delete_dep_edges`, `initial_blocked`, and
+                // `non_atomic_prov_blocked`. Any owner outside the current
+                // window fails the `base_eligible` check in `initial_blocked`
+                // and therefore conservatively blocks its in-window source.
                 let rows = sqlx::query(
                     "WITH RECURSIVE job_executions AS ( \
                        SELECT execution.job_instance_id, execution.id, execution.version, \
@@ -6928,6 +6943,37 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                               execution.restart_of_execution_id \
                        FROM oxide_batch.ob_job_execution execution \
                        WHERE execution.job_instance_id = ANY($1) \
+                     ), \
+                     window_steps AS ( \
+                       SELECT step.id, step.job_execution_id \
+                       FROM oxide_batch.ob_step_execution step \
+                       JOIN job_executions execution \
+                         ON execution.id = step.job_execution_id \
+                     ), \
+                     window_prov_edges(owner_id, source_id) AS ( \
+                       SELECT provenance.owner_job_execution_id, \
+                              provenance.source_job_execution_id \
+                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                       JOIN job_executions src \
+                         ON src.id = provenance.source_job_execution_id \
+                       WHERE provenance.source_job_execution_id IS NOT NULL \
+                         AND provenance.owner_job_execution_id <> provenance.source_job_execution_id \
+                       UNION \
+                       SELECT provenance.owner_job_execution_id, \
+                              source_step.job_execution_id \
+                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
+                       JOIN window_steps source_step \
+                         ON source_step.id = provenance.source_step_execution_id \
+                       WHERE provenance.source_step_execution_id IS NOT NULL \
+                         AND provenance.owner_job_execution_id <> source_step.job_execution_id \
+                     ), \
+                     window_flow_edges(owner_id, source_id) AS ( \
+                       SELECT decision.job_execution_id, cited.job_execution_id \
+                       FROM oxide_batch.ob_flow_decision decision \
+                       JOIN window_steps cited \
+                         ON cited.id = decision.source_step_execution_id \
+                       WHERE decision.source_step_execution_id IS NOT NULL \
+                         AND decision.job_execution_id <> cited.job_execution_id \
                      ), \
                      base_eligible AS ( \
                        SELECT execution.job_instance_id, execution.id, execution.version, \
@@ -6948,22 +6994,9 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        FROM job_executions child \
                        WHERE child.restart_of_execution_id IS NOT NULL \
                        UNION \
-                       SELECT provenance.owner_job_execution_id, \
-                              COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                       LEFT JOIN oxide_batch.ob_step_execution source_step \
-                         ON source_step.id = provenance.source_step_execution_id \
-                       JOIN job_executions src \
-                         ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                       WHERE provenance.owner_job_execution_id <> src.id \
+                       SELECT owner_id, source_id FROM window_prov_edges \
                        UNION \
-                       SELECT decision.job_execution_id, cited.job_execution_id \
-                       FROM oxide_batch.ob_flow_decision decision \
-                       JOIN oxide_batch.ob_step_execution cited \
-                         ON cited.id = decision.source_step_execution_id \
-                       JOIN job_executions src \
-                         ON src.id = cited.job_execution_id \
-                       WHERE decision.job_execution_id <> cited.job_execution_id \
+                       SELECT owner_id, source_id FROM window_flow_edges \
                      ), \
                      eligible_delete_dep_edges(blocker_id, blocked_id) AS ( \
                        SELECT edge.blocker_id, edge.blocked_id \
@@ -7007,27 +7040,17 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        UNION \
                        SELECT id FROM cyclic_nodes \
                        UNION \
-                       SELECT provenance.owner_job_execution_id \
-                       FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                       LEFT JOIN oxide_batch.ob_step_execution source_step \
-                         ON source_step.id = provenance.source_step_execution_id \
-                       JOIN job_executions src \
-                         ON src.id = COALESCE(provenance.source_job_execution_id, source_step.job_execution_id) \
-                       WHERE provenance.owner_job_execution_id <> src.id \
-                         AND NOT EXISTS ( \
-                           SELECT 1 FROM base_eligible be \
-                           WHERE be.id = provenance.owner_job_execution_id) \
+                       SELECT edge.owner_id \
+                       FROM window_prov_edges edge \
+                       WHERE NOT EXISTS ( \
+                         SELECT 1 FROM base_eligible be \
+                         WHERE be.id = edge.owner_id) \
                        UNION \
-                       SELECT decision.job_execution_id \
-                       FROM oxide_batch.ob_flow_decision decision \
-                       JOIN oxide_batch.ob_step_execution cited \
-                         ON cited.id = decision.source_step_execution_id \
-                       JOIN job_executions src \
-                         ON src.id = cited.job_execution_id \
-                       WHERE decision.job_execution_id <> cited.job_execution_id \
-                         AND NOT EXISTS ( \
-                           SELECT 1 FROM base_eligible be \
-                           WHERE be.id = decision.job_execution_id) \
+                       SELECT edge.owner_id \
+                       FROM window_flow_edges edge \
+                       WHERE NOT EXISTS ( \
+                         SELECT 1 FROM base_eligible be \
+                         WHERE be.id = edge.owner_id) \
                      ), \
                      blocked(id) AS ( \
                        SELECT id FROM initial_blocked \
@@ -7062,20 +7085,11 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                        FROM closed_with_atomicity ce \
                        WHERE NOT ce.atomic_group \
                          AND (EXISTS ( \
-                           SELECT 1 \
-                           FROM oxide_batch.ob_scope_resolution_provenance provenance \
-                           LEFT JOIN oxide_batch.ob_step_execution source_step \
-                             ON source_step.id = provenance.source_step_execution_id \
-                           WHERE provenance.owner_job_execution_id <> ce.id \
-                             AND (provenance.source_job_execution_id = ce.id \
-                               OR source_step.job_execution_id = ce.id)) \
+                           SELECT 1 FROM window_prov_edges edge \
+                           WHERE edge.source_id = ce.id) \
                            OR EXISTS ( \
-                             SELECT 1 \
-                             FROM oxide_batch.ob_flow_decision decision \
-                             JOIN oxide_batch.ob_step_execution cited \
-                               ON cited.id = decision.source_step_execution_id \
-                             WHERE cited.job_execution_id = ce.id \
-                               AND decision.job_execution_id <> ce.id)) \
+                             SELECT 1 FROM window_flow_edges edge \
+                             WHERE edge.source_id = ce.id)) \
                        UNION \
                        SELECT child.restart_of_execution_id \
                        FROM closed_with_atomicity child \
@@ -7141,6 +7155,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     }
                 }
 
+                let before_len = candidates.len();
                 for (_, group) in by_instance {
                     if candidates.len() >= limit_usize {
                         break;
@@ -7176,6 +7191,9 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
 
                 if exhausted {
                     break;
+                }
+                if candidates.len() == before_len {
+                    window_size = window_size.saturating_mul(2).min(256);
                 }
             }
             candidates.sort_unstable();

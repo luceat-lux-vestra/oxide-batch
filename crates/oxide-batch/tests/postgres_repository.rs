@@ -4404,21 +4404,76 @@ fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_af
         assert!(!ids.contains(&g2_e1.id()));
         assert!(!ids.contains(&g2_e2.id()));
 
-        // Phase 2: keyset-page across the 16-instance window boundary with 20
-        // standalone eligible instances.
+        // Phase 2: seed 18 oversized atomic groups (Failed -> Completed, size 2)
+        // followed by 2 standalone Completed instances (s_a, s_b). With batch=1
+        // the initial 16-instance window makes no progress, doubles to 32, and
+        // window 2 skips the remaining 2 atomic groups to select s_a.
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
         let seed_repo = PostgresJobRepository::connect(
             plaintext_config(url.clone())?,
             Arc::new(FixedClock(t0)),
         )
         .await?;
-        let mut expected_ids = Vec::with_capacity(20);
-        for idx in 0..20 {
-            let (_, exec) =
-                seed_completed_execution_at(&seed_repo, JOB, &format!("win-{idx:02}"), t0).await?;
-            expected_ids.push(exec.id());
+        let mut atomic_owner = None;
+        let mut unit = seed_repo.begin().await?;
+        for idx in 0..18 {
+            let mut params = JobParameters::new();
+            params.insert(
+                ParameterName::new("run")?,
+                JobParameter::new(
+                    ParameterValue::string(format!("atomic-{idx:02}"))?,
+                    ParameterRole::Identifying,
+                ),
+            )?;
+            let inst = unit
+                .select_or_create_job_instance(&JobInstanceKey::new(job_name.clone(), &params))
+                .await?
+                .instance()
+                .clone();
+            let first = unit
+                .create_job_execution_with_definition_and_parameters(inst.id(), &def, &params)
+                .await?;
+            let first = unit
+                .transition_job_execution(
+                    first.id(),
+                    first.version(),
+                    LifecycleTransition::new(BatchStatus::Started, t0),
+                )
+                .await?;
+            let first = unit
+                .transition_job_execution(
+                    first.id(),
+                    first.version(),
+                    LifecycleTransition::failed(
+                        t0,
+                        FailureSummary::new(FailureCategory::UserComponent, FailureId::new(1)?),
+                    ),
+                )
+                .await?;
+            if atomic_owner.is_none() {
+                atomic_owner = Some(first.id());
+            }
+            let second = unit
+                .create_job_execution_with_definition_and_parameters(inst.id(), &def, &params)
+                .await?;
+            let second = unit
+                .transition_job_execution(
+                    second.id(),
+                    second.version(),
+                    LifecycleTransition::new(BatchStatus::Started, t0),
+                )
+                .await?;
+            unit.transition_job_execution(
+                second.id(),
+                second.version(),
+                LifecycleTransition::new(BatchStatus::Completed, t0),
+            )
+            .await?;
         }
-        seed_repo.close().await?;
+        unit.commit().await?;
+        let atomic_owner = atomic_owner.ok_or("first atomic execution recorded")?;
+        let (_, standalone_a) = seed_completed_execution_at(&seed_repo, JOB, "sa", t0).await?;
+        let (_, standalone_b) = seed_completed_execution_at(&seed_repo, JOB, "sb", t0).await?;
 
         let req_one = PurgePlanRequest::new(
             job_name.clone(),
@@ -4427,23 +4482,56 @@ fn shared_service_contract_passes_on_postgres_retention_survey_fills_capacity_af
             PurgeBatchBound::new(1)?,
         )?;
         let plan_one = retention.plan_purge(&req_one).await?;
-        assert_eq!(plan_one.candidates().len(), 1);
-
-        let req_twenty = PurgePlanRequest::new(
-            job_name,
-            TerminalStatusSet::all(),
-            Duration::from_hours(1),
-            PurgeBatchBound::new(20)?,
-        )?;
-        let plan_twenty = retention.plan_purge(&req_twenty).await?;
-        let mut got_ids = plan_twenty
+        let one_ids = plan_one
             .candidates()
             .iter()
             .map(PurgeCandidate::job_execution_id)
             .collect::<Vec<_>>();
-        expected_ids.sort_unstable();
-        got_ids.sort_unstable();
-        assert_eq!(got_ids, expected_ids);
+        assert_eq!(one_ids, vec![standalone_a.id()]);
+
+        // Phase 3: even if raw cross-instance provenance FK rows exist in
+        // Postgres (bypassing `store_scope_resolution_provenance`, which
+        // rejects cross-instance provenance with `ScopeResolutionStateCorrupt`),
+        // out-of-window owners must still block their in-window sources via
+        // `initial_blocked` and `window_prov_edges`:
+        // - standalone_a is excluded by the Query 1 age prefilter and owns a
+        //   raw reference to standalone_b;
+        // - atomic_owner sits in window 1 (skipped for batch=1) and owns a raw
+        //   reference to standalone_c in window 2.
+        let (_, standalone_c) = seed_completed_execution_at(&seed_repo, JOB, "sc", t0).await?;
+        seed_repo.close().await?;
+        let t1_ms = i64::try_from(t1.duration_since(UNIX_EPOCH)?.as_millis())?;
+        sqlx::query(
+            "UPDATE oxide_batch.ob_job_execution \
+             SET updated_at = to_timestamp($2::double precision / 1000.0) \
+             WHERE id = $1",
+        )
+        .bind(i64::try_from(standalone_a.id().get())?)
+        .bind(t1_ms)
+        .execute(&pool)
+        .await?;
+        for (owner_id, source_id) in [
+            (standalone_a.id(), standalone_b.id()),
+            (atomic_owner, standalone_c.id()),
+        ] {
+            sqlx::query(
+                "INSERT INTO oxide_batch.ob_scope_resolution_provenance \
+                 (owner_job_execution_id, scope_kind, component_id, input_name, \
+                  source_kind, source_parameter_name, source_job_execution_id) \
+                 VALUES ($1, 'job', 'client', 'run', 'job_parameter', 'run', $2)",
+            )
+            .bind(i64::try_from(owner_id.get())?)
+            .bind(i64::try_from(source_id.get())?)
+            .execute(&pool)
+            .await?;
+        }
+
+        let cross_plan = retention.plan_purge(&req_one).await?;
+        assert!(
+            cross_plan.candidates().is_empty(),
+            "expected no purgeable candidates, got {:?}",
+            cross_plan.candidates()
+        );
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
