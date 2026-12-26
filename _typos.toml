@@ -1,0 +1,21 @@
+# Minimal config: extend-words only for verified false positives found by
+# typos-cli 1.53.0 on 2026-12-26. No pre-seeded dictionary.
+# The one real spelling (`unparsable`) is aligned in the xtask diagnostic,
+# the renamed Rust test in crates/oxide-batch/tests/m5_resource_bounds_campaign.rs,
+# and the CodeQL SARIF checker.
+[default.extend-words]
+# Crate name in generated dependency-closure fixtures.
+writeable = "writeable"
+# Hex digest fragment in .trace test fixtures (e.g. digest=50f52abd).
+abd = "abd"
+# Local variable name (bytes in) in delimited/flat-file readers.
+nin = "nin"
+# Intentional "(mis)register" in evidence docs.
+mis = "mis"
+# Test identifier referenced verbatim by historical campaign evidence
+# (docs/engineering/campaigns/, m6-152 evidence); renaming would break
+# that linkage.
+policys = "policys"
+# Private one-shot seek flag name, referenced verbatim by historical
+# m6-148 evidence doc.
+seeked = "seeked"

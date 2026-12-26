@@ -229,7 +229,7 @@ def check(directory: Path, language: str, candidate_sha: str) -> dict:
             try:
                 val = float(score)
             except (TypeError, ValueError) as exc:
-                raise ValueError(f"unparseable security severity: {rule_id}") from exc
+                raise ValueError(f"unparsable security severity: {rule_id}") from exc
             if not math.isfinite(val) or not 0 <= val <= 10:
                 raise ValueError(f"out-of-range security severity: {rule_id}")
             if val >= 7.0:
@@ -308,7 +308,7 @@ def self_test() -> None:
         probe(fixture(score=None), "no severity")
         probe(fixture(score="NaN"), "out-of-range")
         probe(fixture(score="-1"), "out-of-range")
-        probe(fixture(score="not-a-number"), "unparseable")
+        probe(fixture(score="not-a-number"), "unparsable")
         probe(fixture(security=False, score=None))
         probe(fixture(), "candidate must be", current_sha="main")
         probe(fixture(), "category does not match", language="actions")

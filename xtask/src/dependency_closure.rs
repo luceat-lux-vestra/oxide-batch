@@ -353,7 +353,7 @@ fn tree_packages(root: &Path, campaign_root: &Root) -> Result<BTreeSet<(String, 
         };
         let Some(version) = fields.next().and_then(|field| field.strip_prefix('v')) else {
             return Err(format!(
-                "cargo tree emitted an unparseable package line for {}: {line}",
+                "cargo tree emitted an unparsable package line for {}: {line}",
                 campaign_root.package
             ));
         };
