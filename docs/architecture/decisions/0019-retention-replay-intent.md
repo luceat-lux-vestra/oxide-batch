@@ -179,9 +179,12 @@ preserves those commits and their operation keys before resuming writes.
 
 For legacy holds and releases with a surviving target, compare the
 action, operation ID, actor, reason and original instance ID directly.
-A legacy purge or detached legacy hold or release lacks enough evidence.
-Return `OperationIdConflict` without disclosing the receipt or performing
-a new action. Never infer missing selectors from history or the retry.
+Legacy purges retain `plan_digest` but lack the request digest needed to
+verify intent. Return `OperationIdConflict` for both `APPLIED` and
+`REJECTED` legacy purges. Only a verified exact match can return
+`Rejected`. Detached legacy holds and releases also conflict. In all
+these conflicts, withhold the receipt and perform no new action.
+Never infer missing selectors from history or the retry.
 Operators must reconcile against retained audit evidence
 before considering a separately planned operation. This proposal gives up
 automatic replay of those legacy receipts. **Owner acceptance of that
@@ -213,9 +216,13 @@ adapter, ledger promotion or archive capability follows from this decision.
   unchanged and changed candidates. Test equivalent units and rejection
   of bare v1 digests and legacy flags. Verify that the reviewed plan and
   receipt share the same v1 `plan_digest` and that apply compares the
-  separate `review_digest`. Check recorded rejections and both attached
-  and detached legacy targets. Assert that replay cannot mutate
-  a later hold or batch.
+  separate `review_digest`. Test attached and detached legacy targets.
+  Assert that replay cannot mutate a later hold or batch.
+- Seed applied and rejected legacy purges with valid v1 plan digests.
+  Retry each key through the service and CLI with valid inputs. Verify
+  `OperationIdConflict`, no receipt disclosure and no mutation. For a
+  rejected purge with a matching request digest and audit fields,
+  verify `Rejected` and the CLI guard rejection.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
