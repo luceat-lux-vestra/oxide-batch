@@ -21,16 +21,17 @@ use oxide_batch::{
     ActorRef, BatchStatus, Clock, ComponentRevision, DefinitionIdentity, DefinitionNodeUpgrade,
     DefinitionRevision, DefinitionStateKind, DefinitionStateTransform, DefinitionStateTransformId,
     DefinitionUpgrade, DefinitionUpgradeExecution, DefinitionUpgradeKey, DefinitionUpgradeRevision,
-    ExecutionVersion, ExitCode, ExplorerRepository, FailureCategory, FailureId, FailureSummary,
-    FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget, FlowTransitionKind,
-    InMemoryExplorer, InMemoryJobRepository, JobInstanceId, JobInstanceKey, JobName, JobOperator,
-    JobParameter, JobParameters, JobRepository, LifecycleTransition, MonotonicClock,
-    MonotonicInstant, NodeId, OperationId, OperatorAction, OperatorError, OperatorOutcomeClass,
-    OperatorRecordDraft, OperatorRejection, OperatorRequest, OwnerToken, ParameterName,
-    ParameterRole, ParameterValue, PurgeBatchBound, PurgePlanRequest, ReasonCode,
-    RecoveryDirective, RecoveryProposer, RepositoryError, RequestField, RequestFieldError,
-    RetentionError, RetentionService, StateSchemaId, StateSchemaVersion, StepComponents,
-    StepDefinitionUpgrade, StepName, StepNode, TerminalKind, TerminalStatusSet,
+    ExecutionContext, ExecutionVersion, ExitCode, ExplorerRepository, FailureCategory, FailureId,
+    FailureSummary, FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget,
+    FlowTransitionKind, InMemoryExplorer, InMemoryJobRepository, JobInstanceId, JobInstanceKey,
+    JobName, JobOperator, JobParameter, JobParameters, JobRepository, LifecycleTransition,
+    MonotonicClock, MonotonicInstant, NodeId, OperationId, OperatorAction, OperatorError,
+    OperatorOutcomeClass, OperatorRecordDraft, OperatorRejection, OperatorRequest, OwnerToken,
+    ParameterName, ParameterRole, ParameterValue, PartitionKey, PartitionPlanEntry,
+    PurgeBatchBound, PurgePlanRequest, ReasonCode, RecoveryDirective, RecoveryProposer,
+    RepositoryError, RequestField, RequestFieldError, RetentionError, RetentionService,
+    StateLimits, StateSchemaId, StateSchemaVersion, StepComponents, StepDefinitionUpgrade,
+    StepName, StepNode, TerminalKind, TerminalStatusSet,
 };
 
 #[derive(Debug)]
@@ -1580,5 +1581,87 @@ fn memory_purge_clears_surviving_flow_decision_reuse_citation() -> Result<(), Bo
         block_on(verify.get_flow_decision(d1.id()))?.ok_or(RepositoryError::Unavailable)?;
     assert_eq!(surviving.reused_decision_id(), None);
     block_on(verify.rollback())?;
+    Ok(())
+}
+
+#[test]
+fn memory_restart_step_partition_plan_rejects_source_not_preceding_target()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ContractClock::new(1_700_000_000_000));
+    let first_id = NonZeroU64::new(1).ok_or(RepositoryError::Unavailable)?;
+    let repository = InMemoryJobRepository::new(
+        Arc::clone(&clock) as _,
+        Arc::new(DeterministicIds::new(first_id)),
+    );
+    let job = JobName::new("memory_partition_order")?;
+    let step_name = StepName::new("only")?;
+    let definition = DefinitionIdentity::tasklet(
+        &job,
+        &step_name,
+        DefinitionRevision::new("v1")?,
+        &ComponentRevision::new("tasklet-v1")?,
+    )?;
+    let key = key_named(job.as_str(), "order")?;
+    let t0 = clock.now();
+    let context_bytes = serde_json::to_vec(&serde_json::json!({
+        "format": "oxide-batch.execution-context",
+        "format_version": 1,
+        "schema": "partition.state",
+        "schema_version": 1,
+        "payload": { "cursor": "alpha" }
+    }))?;
+    let context = ExecutionContext::from_json(&context_bytes, StateLimits::default())?;
+    let entry = PartitionPlanEntry::new(PartitionKey::new("p0")?, context)?;
+
+    let mut unit = block_on(repository.begin())?;
+    let instance = block_on(unit.select_or_create_job_instance(&key))?
+        .instance()
+        .clone();
+    let e1 = block_on(unit.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s1 = block_on(unit.create_step_execution(e1.id(), &step_name))?;
+    let s1 = block_on(unit.transition_step_execution(
+        s1.id(),
+        s1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let e1 = block_on(unit.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let _e1 = block_on(unit.transition_job_execution(
+        e1.id(),
+        e1.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+
+    let e2 = block_on(unit.create_job_execution_with_definition(instance.id(), &definition))?;
+    let s2 = block_on(unit.create_step_execution(e2.id(), &step_name))?;
+    let s2 = block_on(unit.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    block_on(unit.create_step_partition_plan(s2.id(), std::slice::from_ref(&entry)))?;
+    let _s2 = block_on(unit.transition_step_execution(
+        s2.id(),
+        s2.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+    let e2 = block_on(unit.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Started, t0),
+    ))?;
+    let _e2 = block_on(unit.transition_job_execution(
+        e2.id(),
+        e2.version(),
+        LifecycleTransition::new(BatchStatus::Stopped, t0),
+    ))?;
+
+    // Copying later attempt S2 into earlier attempt S1 must fail closed.
+    let err = block_on(unit.restart_step_partition_plan(s2.id(), s1.id()));
+    assert_eq!(err, Err(RepositoryError::PartitionStateCorrupt));
+    block_on(unit.rollback())?;
     Ok(())
 }

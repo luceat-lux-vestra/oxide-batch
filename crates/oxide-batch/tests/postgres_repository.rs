@@ -34,19 +34,20 @@ use oxide_batch::{
     FlowDecisionRequest, FlowDecisionSequence, FlowGraph, FlowNode, FlowTarget, FlowTransitionKind,
     ItemProcessor, ItemReader, ItemWriter, JobInstanceKey, JobLauncher, JobName, JobParameter,
     JobParameters, JobRepository, LifecycleTransition, NodeId, OperationId, ParameterName,
-    ParameterRole, ParameterValue, PostgresChunkStateError, PostgresChunkStateProvider,
-    PostgresChunkTransactionManager, PostgresConfig, PostgresConfigError, PostgresExplorer,
-    PostgresFaultState, PostgresJobRepository, PostgresMigrator, ProcessContext, ProcessOutcome,
-    ProcessorError, PurgeBatchBound, PurgeCandidate, PurgeCounts, PurgePlan, PurgePlanRequest,
-    PurgeSurvey, ReadContext, ReadOutcome, ReaderError, ReasonCode, RecoveryRequest,
-    RepeatCommitRequest, RepeatDecision, RepeatDefinition, RepeatId, RepeatOrdinal,
-    RepeatPolicyConfiguration, RepeatPolicyDefinition, RepeatPolicyKind, RepeatStateSchema,
-    RepositoryError, RestartabilityDeclaration, RetentionAction, RetentionError, RetentionOutcome,
-    RetentionRecordDraft, RetentionService, RetryKey, RetryLimit, RetryOrdinal, RetryReservation,
-    RetryStateLimit, ScopeKind, ScopedComponentId, SequentialIdGenerator, SkipCounts, SkipLimit,
-    StartLimit, StateCodecError, StateLimits, StateSchemaId, StateSchemaVersion, StepComponents,
-    StepExecutionId, StepName, StepNode, StopSource, TerminalKind, TerminalStatusSet, TlsMode,
-    VersionedStateCodec, WriteContext, WriteOutcome, WriterError,
+    ParameterRole, ParameterValue, PartitionKey, PartitionPlanEntry, PostgresChunkStateError,
+    PostgresChunkStateProvider, PostgresChunkTransactionManager, PostgresConfig,
+    PostgresConfigError, PostgresExplorer, PostgresFaultState, PostgresJobRepository,
+    PostgresMigrator, ProcessContext, ProcessOutcome, ProcessorError, PurgeBatchBound,
+    PurgeCandidate, PurgeCounts, PurgePlan, PurgePlanRequest, PurgeSurvey, ReadContext,
+    ReadOutcome, ReaderError, ReasonCode, RecoveryRequest, RepeatCommitRequest, RepeatDecision,
+    RepeatDefinition, RepeatId, RepeatOrdinal, RepeatPolicyConfiguration, RepeatPolicyDefinition,
+    RepeatPolicyKind, RepeatStateSchema, RepositoryError, RestartabilityDeclaration,
+    RetentionAction, RetentionError, RetentionOutcome, RetentionRecordDraft, RetentionService,
+    RetryKey, RetryLimit, RetryOrdinal, RetryReservation, RetryStateLimit, ScopeKind,
+    ScopedComponentId, SequentialIdGenerator, SkipCounts, SkipLimit, StartLimit, StateCodecError,
+    StateLimits, StateSchemaId, StateSchemaVersion, StepComponents, StepExecutionId, StepName,
+    StepNode, StopSource, TerminalKind, TerminalStatusSet, TlsMode, VersionedStateCodec,
+    WriteContext, WriteOutcome, WriterError,
 };
 use oxide_batch_repository::{ScopeResolutionProvenance, ScopeResolutionSource};
 use sqlx::postgres::PgPoolOptions;
@@ -2805,8 +2806,41 @@ fn corrupt_fault_state_fails_before_component_work() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+async fn find_instance_lock_blocker_pid(
+    pool: &sqlx::PgPool,
+    query_fragment: &str,
+) -> Result<i32, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "SELECT activity.pid \
+             FROM pg_stat_activity activity \
+             JOIN pg_locks lock ON lock.pid = activity.pid \
+             WHERE activity.datname = current_database() \
+               AND activity.pid <> pg_backend_pid() \
+               AND activity.state = 'idle in transaction' \
+               AND lock.granted \
+               AND lock.relation = 'oxide_batch.ob_job_instance'::regclass \
+               AND lock.mode IN ('RowShareLock', 'RowExclusiveLock') \
+               AND activity.query LIKE '%' || $1 || '%' \
+             LIMIT 1",
+        )
+        .bind(query_fragment)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(pid) = pid {
+            return Ok(pid);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out finding blocker pid matching {query_fragment}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_for_lock_waiter(
     pool: &sqlx::PgPool,
+    blocker_pid: i32,
     query_fragment: &str,
 ) -> Result<(), Box<dyn Error>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2823,18 +2857,21 @@ async fn wait_for_lock_waiter(
                    OR lock.relation = 'oxide_batch.ob_job_instance'::regclass \
                    OR lock.relation = 'oxide_batch.ob_job_execution'::regclass) \
                  AND activity.query LIKE '%' || $1 || '%' \
+                 AND $2 = ANY(pg_blocking_pids(activity.pid)) \
              )",
         )
         .bind(query_fragment)
+        .bind(blocker_pid)
         .fetch_one(pool)
         .await?;
         if waiting {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(
-                format!("timed out waiting for lock waiter matching {query_fragment}").into(),
-            );
+            return Err(format!(
+                "timed out waiting for lock waiter matching {query_fragment} blocked by {blocker_pid}"
+            )
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -2897,6 +2934,12 @@ async fn cleanup_retention_754_rows(
             "DELETE FROM oxide_batch.ob_scope_resolution_provenance \
              WHERE owner_job_execution_id IN ( \
                SELECT execution.id FROM oxide_batch.ob_job_execution execution \
+               JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
+               WHERE instance.job_name = $1)",
+            "DELETE FROM oxide_batch.ob_step_partition \
+             WHERE step_execution_id IN ( \
+               SELECT step.id FROM oxide_batch.ob_step_execution step \
+               JOIN oxide_batch.ob_job_execution execution ON execution.id = step.job_execution_id \
                JOIN oxide_batch.ob_job_instance instance ON instance.id = execution.job_instance_id \
                WHERE instance.job_name = $1)",
             "DELETE FROM oxide_batch.ob_step_execution WHERE job_execution_id IN ( \
@@ -3019,6 +3062,8 @@ fn shared_service_contract_passes_on_postgres_retention_hold_first_serializes_an
         hold_unit
             .place_instance_hold(instance.id(), &actor, &reason, t1)
             .await?;
+        let hold_blocker_pid =
+            find_instance_lock_blocker_pid(&pool, "UPDATE oxide_batch.ob_job_instance").await?;
 
         let retention_task = retention.clone();
         let plan_task = plan.clone();
@@ -3031,7 +3076,7 @@ fn shared_service_contract_passes_on_postgres_retention_hold_first_serializes_an
                 .await
         });
 
-        wait_for_lock_waiter(&pool, "ob_job_instance WHERE id = ANY").await?;
+        wait_for_lock_waiter(&pool, hold_blocker_pid, "ob_job_instance WHERE id = ANY").await?;
 
         let hold_draft = RetentionRecordDraft::instance_action(
             RetentionAction::Hold,
@@ -3207,6 +3252,9 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
             (counts_a.job_executions(), counts_a.job_instances()),
             (1, 1)
         );
+        let first_blocker_pid =
+            find_instance_lock_blocker_pid(&pool, "RELEASE SAVEPOINT oxide_batch_apply_purge")
+                .await?;
 
         let retention_a = retention.clone();
         let actor_a = actor.clone();
@@ -3218,7 +3266,12 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
                 .place_hold(hold_op_a, actor_a, reason_a, hold_a_id)
                 .await
         });
-        wait_for_lock_waiter(&pool, "UPDATE oxide_batch.ob_job_instance").await?;
+        wait_for_lock_waiter(
+            &pool,
+            first_blocker_pid,
+            "UPDATE oxide_batch.ob_job_instance",
+        )
+        .await?;
         purge_unit_a
             .append_retention_action(&RetentionRecordDraft::purge(
                 OperationId::new("pg754-pf-purge-a")?,
@@ -3267,6 +3320,9 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
             (counts_b.job_executions(), counts_b.job_instances()),
             (1, 0)
         );
+        let second_blocker_pid =
+            find_instance_lock_blocker_pid(&pool, "RELEASE SAVEPOINT oxide_batch_apply_purge")
+                .await?;
 
         let retention_b = retention.clone();
         let actor_b = actor.clone();
@@ -3278,7 +3334,12 @@ fn shared_service_contract_passes_on_postgres_retention_purge_first_serializes_a
                 .place_hold(hold_op_b, actor_b, reason_b, surviving_instance_id)
                 .await
         });
-        wait_for_lock_waiter(&pool, "UPDATE oxide_batch.ob_job_instance").await?;
+        wait_for_lock_waiter(
+            &pool,
+            second_blocker_pid,
+            "UPDATE oxide_batch.ob_job_instance",
+        )
+        .await?;
         purge_unit_b
             .append_retention_action(&RetentionRecordDraft::purge(
                 OperationId::new("pg754-pf-purge-b")?,
@@ -3457,7 +3518,7 @@ fn shared_service_contract_passes_on_postgres_retention_least_privilege_role_app
 -> Result<(), Box<dyn Error>> {
     const DATABASE: &str = "oxide_batch_754_retention_priv";
     const JOB: &str = "pg_754_least_priv";
-    let Some(admin) = admin_url() else {
+    let Some(admin) = security::admin_url() else {
         eprintln!("skipped: OXIDEBATCH_POSTGRES_ADMIN_TEST_URL is not set");
         return Ok(());
     };
@@ -3813,6 +3874,9 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
 
         // Hold a row lock ONLY on `ob_job_execution` (not `ob_job_instance`).
         let mut locker = pool.begin().await?;
+        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *locker)
+            .await?;
         sqlx::query("SELECT id FROM oxide_batch.ob_job_execution WHERE id = $1 FOR UPDATE")
             .bind(i64::try_from(exec.id().get())?)
             .fetch_one(&mut *locker)
@@ -3829,7 +3893,8 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
                 .await
         });
 
-        wait_for_lock_waiter(&pool, "DELETE FROM oxide_batch.ob_job_execution").await?;
+        wait_for_lock_waiter(&pool, blocker_pid, "DELETE FROM oxide_batch.ob_job_execution")
+            .await?;
         clock.set(t_regressed);
         locker.rollback().await?;
 
@@ -3867,6 +3932,9 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
         // execution, step, and instance rows intact.
         clock.set(t1);
         let mut locker_uow = pool.begin().await?;
+        let blocker_uow_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *locker_uow)
+            .await?;
         sqlx::query("SELECT id FROM oxide_batch.ob_job_execution WHERE id = $1 FOR UPDATE")
             .bind(i64::try_from(exec.id().get())?)
             .fetch_one(&mut *locker_uow)
@@ -3881,7 +3949,12 @@ fn shared_service_contract_passes_on_postgres_retention_execution_lock_wait_cloc
             Ok::<_, RepositoryError>((result, commit_result))
         });
 
-        wait_for_lock_waiter(&pool, "DELETE FROM oxide_batch.ob_job_execution").await?;
+        wait_for_lock_waiter(
+            &pool,
+            blocker_uow_pid,
+            "DELETE FROM oxide_batch.ob_job_execution",
+        )
+        .await?;
         clock.set(t_regressed);
         locker_uow.rollback().await?;
 
@@ -4616,6 +4689,132 @@ fn shared_service_contract_passes_on_postgres_retention_accounts_for_cross_execu
         .await?;
         assert_eq!(execs_left, 2);
         assert!(step_left && dec_left);
+
+        repo.close().await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+        pool.close().await;
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn shared_service_contract_passes_on_postgres_retention_partition_copy_requires_earlier_source_attempt()
+-> Result<(), Box<dyn Error>> {
+    const JOB: &str = "pg_754_part_order";
+    const OP_PREFIX: &str = "pg754-po-";
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let repo = PostgresJobRepository::connect(
+            plaintext_config(url.clone())?,
+            Arc::new(FixedClock(t0)),
+        )
+        .await?;
+        let job_name = JobName::new(JOB)?;
+        let step_name = StepName::new("only")?;
+        let definition = DefinitionIdentity::tasklet(
+            &job_name,
+            &step_name,
+            DefinitionRevision::new("v1")?,
+            &ComponentRevision::new("tasklet-v1")?,
+        )?;
+        let mut params = JobParameters::new();
+        params.insert(
+            ParameterName::new("run")?,
+            JobParameter::new(ParameterValue::string("order")?, ParameterRole::Identifying),
+        )?;
+        let context_bytes = serde_json::to_vec(&serde_json::json!({
+            "format": "oxide-batch.execution-context",
+            "format_version": 1,
+            "schema": "partition.state",
+            "schema_version": 1,
+            "payload": { "cursor": "alpha" }
+        }))?;
+        let context = ExecutionContext::from_json(&context_bytes, StateLimits::default())?;
+        let entry = PartitionPlanEntry::new(PartitionKey::new("p0")?, context)?;
+
+        let mut unit = repo.begin().await?;
+        let instance = unit
+            .select_or_create_job_instance(&JobInstanceKey::new(job_name, &params))
+            .await?
+            .instance()
+            .clone();
+        let e1 = unit
+            .create_job_execution_with_definition(instance.id(), &definition)
+            .await?;
+        let s1 = unit.create_step_execution(e1.id(), &step_name).await?;
+        let s1 = unit
+            .transition_step_execution(
+                s1.id(),
+                s1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let _e1 = unit
+            .transition_job_execution(
+                e1.id(),
+                e1.version(),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
+            )
+            .await?;
+
+        let e2 = unit
+            .create_job_execution_with_definition(instance.id(), &definition)
+            .await?;
+        let s2 = unit.create_step_execution(e2.id(), &step_name).await?;
+        let s2 = unit
+            .transition_step_execution(
+                s2.id(),
+                s2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        unit.create_step_partition_plan(s2.id(), std::slice::from_ref(&entry))
+            .await?;
+        let _s2 = unit
+            .transition_step_execution(
+                s2.id(),
+                s2.version(),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
+            )
+            .await?;
+        let e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Started, t0),
+            )
+            .await?;
+        let _e2 = unit
+            .transition_job_execution(
+                e2.id(),
+                e2.version(),
+                LifecycleTransition::new(BatchStatus::Stopped, t0),
+            )
+            .await?;
+
+        let err = unit.restart_step_partition_plan(s2.id(), s1.id()).await;
+        assert_eq!(err, Err(RepositoryError::PartitionStateCorrupt));
+        unit.rollback().await?;
 
         repo.close().await?;
         cleanup_retention_754_rows(&pool, &[JOB], OP_PREFIX).await?;

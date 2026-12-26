@@ -5834,13 +5834,17 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             )?;
             let rows = sqlx::query(
                 "SELECT source.step_logical_id = target.step_logical_id AS same_logical_id, \
+                        source_job.job_instance_id = target_job.job_instance_id \
+                          AND source_job.attempt < target_job.attempt AS source_precedes_target, \
                         source_job.status AS source_job_status, target.status AS target_status \
                  FROM oxide_batch.ob_step_execution source \
                  JOIN oxide_batch.ob_job_execution source_job \
                    ON source_job.id = source.job_execution_id \
                  CROSS JOIN oxide_batch.ob_step_execution target \
+                 JOIN oxide_batch.ob_job_execution target_job \
+                   ON target_job.id = target.job_execution_id \
                  WHERE source.id = $1 AND target.id = $2 \
-                 FOR UPDATE OF source_job, source, target",
+                 FOR UPDATE OF source_job, target_job, source, target",
             )
             .bind(source_id)
             .bind(target_id)
@@ -5850,6 +5854,9 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
             .ok_or(RepositoryError::PartitionStateCorrupt)?;
             let same_logical_id = rows
                 .try_get::<bool, _>("same_logical_id")
+                .map_err(|_| RepositoryError::PartitionStateCorrupt)?;
+            let source_precedes_target = rows
+                .try_get::<bool, _>("source_precedes_target")
                 .map_err(|_| RepositoryError::PartitionStateCorrupt)?;
             let source_job_status = decode_status(
                 rows.try_get::<String, _>("source_job_status")
@@ -5862,6 +5869,7 @@ impl RepositoryUnitOfWork for PostgresUnitOfWork<'_> {
                     .as_str(),
             )?;
             if !same_logical_id
+                || !source_precedes_target
                 || !matches!(
                     source_job_status,
                     BatchStatus::Failed | BatchStatus::Stopped

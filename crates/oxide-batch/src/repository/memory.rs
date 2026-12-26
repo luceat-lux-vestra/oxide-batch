@@ -3978,6 +3978,16 @@ impl RepositoryUnitOfWork for InMemoryUnitOfWork<'_> {
                 .ok_or(RepositoryError::StepExecutionNotFound {
                     id: target_step_execution_id,
                 })?;
+            let target_job = self
+                .staged
+                .job_executions
+                .get(&target_parent.job_execution_id())
+                .ok_or(RepositoryError::PartitionStateCorrupt)?;
+            if source_job.job_instance_id() != target_job.job_instance_id()
+                || self.staged.attempt_of(source_job) >= self.staged.attempt_of(target_job)
+            {
+                return Err(RepositoryError::PartitionStateCorrupt);
+            }
             if !matches!(
                 target_parent.metadata().status(),
                 BatchStatus::Starting | BatchStatus::Started
