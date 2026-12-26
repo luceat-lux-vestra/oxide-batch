@@ -1726,7 +1726,7 @@ mod scan {
     }
 
     #[test]
-    fn an_unparseable_file_is_a_broken_scan_rather_than_an_empty_one() {
+    fn an_unparsable_file_is_a_broken_scan_rather_than_an_empty_one() {
         // A scan that silently returned nothing would classify nothing and
         // report no gap, which is the one failure this whole reconciliation
         // cannot survive.
