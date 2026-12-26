@@ -46,10 +46,14 @@ fail on the examined base. A setup failure does not reproduce the finding.
 From the checkout root, copy the probe to an unused integration test path.
 
 ```sh
-test ! -e crates/oxide-batch-cli/tests/receipt_probe.rs &&
-  cp docs/architecture/spikes/0005-retention-replay.rs crates/oxide-batch-cli/tests/receipt_probe.rs
-cargo test --locked -p oxide-batch-cli --test operator_cli
-cargo test --locked -p oxide-batch-cli --test receipt_probe memory_receipt -- --exact --nocapture
+(
+  set -eu
+  probe=crates/oxide-batch-cli/tests/receipt_probe.rs
+  test ! -e "$probe" && test ! -L "$probe" || exit 1
+  cp docs/architecture/spikes/0005-retention-replay.rs "$probe"
+  cargo test --locked -p oxide-batch-cli --test operator_cli
+  cargo test --locked -p oxide-batch-cli --test receipt_probe memory_receipt -- --exact --nocapture
+)
 ```
 
 For the database case, use an isolated local test server with the default
@@ -60,13 +64,24 @@ migrations and performs a real purge. Use a new, empty database every time.
 ```sh
 (
   set -eu
-  export PGHOST="${OB_SPIKE_SOCKET:?set the local test socket directory}"
-  export OB_SPIKE_DB="ob_spike_$(uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]')"
-  createdb -T template0 "$OB_SPIKE_DB"
-  trap 'dropdb "$OB_SPIKE_DB"' EXIT
+  cmp docs/architecture/spikes/0005-retention-replay.rs crates/oxide-batch-cli/tests/receipt_probe.rs
+  case "${OB_SPIKE_SOCKET:?set the local test socket directory}" in
+    *[!a-zA-Z0-9_./-]*) exit 1 ;;
+    /*) test -d "$OB_SPIKE_SOCKET" ;;
+    *) exit 1 ;;
+  esac
+  unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGPORT PGDATABASE PGUSER
+  export OB_SPIKE_SOCKET
+  export PGHOST="$OB_SPIKE_SOCKET"
+  suffix=$(uuidgen | tr -d '-' | tr '[:upper:]' '[:lower:]')
+  test "${#suffix}" -eq 32
+  case "$suffix" in *[!0-9a-f]*) exit 1 ;; esac
+  export OB_SPIKE_DB="ob_spike_$suffix"
+  createdb -h "$PGHOST" -T template0 "$OB_SPIKE_DB"
+  trap 'dropdb -h "$PGHOST" "$OB_SPIKE_DB"' EXIT
   rc=0
   cargo test --locked -p oxide-batch-cli --test receipt_probe postgres_receipt -- --exact --nocapture || rc=$?
-  psql -X -d "$OB_SPIKE_DB" -c 'SELECT action, job_instance_id IS NULL AS detached,
+  psql -X -h "$PGHOST" -d "$OB_SPIKE_DB" -c 'SELECT action, job_instance_id IS NULL AS detached,
     deleted_job_executions, count(*) FROM oxide_batch.ob_retention_action
     GROUP BY 1,2,3 ORDER BY 1'
   exit "$rc"

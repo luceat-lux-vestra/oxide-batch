@@ -69,18 +69,22 @@ of the existing first-apply guard.
    exposing any receipt. Require exactly 64 ASCII hex digits for a purge.
    Dry-run only checks the current survey and guard. It never applies,
    appends or returns a previous success.
-2. The service reads the key before surveying live candidates. For an
-   applied row, require equal request identity and consistency with all
-   available audit fields. A detached hold still has its original digest.
-   Return `Replayed` with the stored action ID, outcome, timestamp at
-   durable precision and original counts. Do not recreate a hold. Reject
-   different intent with `OperationIdConflict` and no prior record.
-3. On absence, the CLI supplies the validated selection and reviewed
-   digest to the service. The service obtains a bounded plan and compares
-   the digest. Embedded calls already carry a sealed plan. In both cases
-   the adapter must still revalidate the plan and eligibility in the
-   transaction that deletes and appends. Preserve the existing hold locks,
-   lineage guards and batch ceiling. A new ID cannot recover an old receipt.
+2. The CLI supplies the validated selection and reviewed digest to the
+   service. Embedded calls already carry a sealed plan. The service reads
+   the key before surveying live candidates. Every existing row reserves
+   its key. Check request identity and all surviving audit fields before
+   returning any result. Different intent yields `OperationIdConflict`
+   without the prior record. For an exact match, return the original action
+   ID, timestamp at durable precision, counts and stored outcome. Report
+   an applied action as `Replayed` without recreating a hold. Preserve a
+   recorded rejection as `Rejected` with a guard rejection in the CLI.
+   Neither path may stage effects or append another row. Unknown durable
+   outcomes fail as repository errors.
+3. Only a confirmed miss permits fresh work. For CLI purge, obtain a
+   bounded plan and compare the digest. For both purge paths, the adapter
+   must revalidate the plan and eligibility in the transaction that deletes
+   and appends. Preserve hold locks, lineage guards and the batch ceiling.
+   A new ID cannot recover an old receipt.
 4. Two callers can both observe absence. A losing request can see a stale
    survey, stale locked candidate, duplicate audit key or in-memory
    revision conflict. Release the losing unit first, rolling back all staged
@@ -104,10 +108,12 @@ new insert. Enforce that distinction at the database boundary, including
 direct adapter writes. Restrict subsequent updates to the existing foreign
 key detachment. Test grants and restore the verified backup on rollback.
 
-Legacy rows still reserve their keys. Never infer missing selectors from
-live history or from the retry. For a legacy request whose equality cannot
-be established, reject reuse without disclosing the receipt or performing
-a new action. Operators must reconcile against retained audit evidence
+For legacy holds and releases with a surviving target, compare the
+action, operation ID, actor, reason and original instance ID directly.
+A legacy purge or detached legacy hold or release lacks enough evidence.
+Return `OperationIdConflict` without disclosing the receipt or performing
+a new action. Never infer missing selectors from history or the retry.
+Operators must reconcile against retained audit evidence
 before considering a separately planned operation. This proposal gives up
 automatic replay of those legacy receipts. **Owner acceptance of that
 upgrade limitation is required.** Corrupt or unsupported encodings fail
@@ -133,7 +139,8 @@ adapter, ledger promotion or archive capability follows from this decision.
 - Move the reproducer into the appropriate service and CLI suites.
   Verify canonical vectors, empty and nonempty purges, lost stdout,
   reconnect, actor/reason/target conflicts, declined confirmation, dry-run
-  and redaction. Assert that replay cannot mutate a later hold or batch.
+  and redaction. Check recorded rejections and both attached and detached
+  legacy targets. Assert that replay cannot mutate a later hold or batch.
 - Force both callers past the initial miss. Check exact and conflicting
   duplicates, transaction rollback, one audit row and one effect, including
   the stale-survey window and a single available database connection.
