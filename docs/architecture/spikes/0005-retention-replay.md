@@ -106,3 +106,13 @@ for the first two values. PostgreSQL returned `None` for both targets.
 Memory returned `Some(original ID)` for each. A future fix must also pass
 the remaining checks for changed inputs, original receipt ID and deletion
 count.
+
+## Validation after implementation
+
+Keep `--plan-digest` for the base reproduction above. If ADR-0019 is
+implemented, follow its [validation plan](../decisions/0019-retention-replay-intent.md#validation-required-before-implementation-is-complete)
+when moving the probe into the service and CLI suites. Before the first
+apply, capture `review_digest` from `retention plan` and pass it via
+`--review-digest` in place of `--plan-digest`. Reuse that value for the
+lost-response retry, fresh-ID stale check and dry-run. Keep comparing
+the receipt’s `plan_digest` with the original v1 plan digest.
