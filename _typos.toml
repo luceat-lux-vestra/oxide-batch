@@ -1,6 +1,7 @@
 # Minimal config: extend-words only for verified false positives found by
 # typos-cli 1.53.0 on 2026-12-26. No pre-seeded dictionary.
-# The one real spelling (`unparsable`) is aligned in xtask, its test,
+# The one real spelling (`unparsable`) is aligned in the xtask diagnostic,
+# the renamed Rust test in crates/oxide-batch/tests/m5_resource_bounds_campaign.rs,
 # and the CodeQL SARIF checker.
 [default.extend-words]
 # Crate name in generated dependency-closure fixtures.
