@@ -54,6 +54,8 @@ jobs:
       # range flags for full history across fetched branches and emits JSON
       # so the summary distinguishes zero findings from a scan failure;
       # only the count reaches the summary, never secret values.
+      # No --network none (unlike Gitleaks): --only-verified must reach
+      # credential providers to confirm candidate secrets are live.
       # Image digest-pinned (3.99.9); bump tag+digest together.
       - name: TruffleHog (advisory)
         env:
@@ -69,14 +71,15 @@ jobs:
             set --
           fi
           echo "trufflehog range args: $*"
+          status=0
           docker run --rm --cap-drop ALL \
             --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo" \
             ghcr.io/trufflesecurity/trufflehog:3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca \
             git file:///repo "$@" --only-verified --json --no-update \
-            > trufflehog.json 2> trufflehog.log
-          echo "$?" > trufflehog.exit
+            > trufflehog.json 2> trufflehog.log || status=$?
+          echo "$status" > trufflehog.exit
           # Advisory: scan outcome is reported by the summary step below.
           exit 0
       - if: always()
@@ -87,9 +90,12 @@ jobs:
           if code != "0":
               print(f"### trufflehog: scan failed (exit {code}, advisory)")
           else:
-              lines = [l for l in pathlib.Path("trufflehog.json").read_text().splitlines() if l.strip()]
-              n = sum(1 for l in lines if json.loads(l))
-              print(f"### trufflehog: {n} verified findings (advisory)")
+              try:
+                  lines = [l for l in pathlib.Path("trufflehog.json").read_text().splitlines() if l.strip()]
+                  n = sum(1 for l in lines if json.loads(l))
+                  print(f"### trufflehog: {n} verified findings (advisory)")
+              except Exception as e:
+                  print(f"### trufflehog: report unreadable ({type(e).__name__}, advisory)")
           EOF
   gitleaks:
     runs-on: ubuntu-latest
