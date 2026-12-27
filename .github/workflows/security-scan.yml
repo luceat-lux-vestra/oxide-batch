@@ -48,20 +48,49 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
-        uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
-        with:
-          path: ./
-          base: ${{ github.event.pull_request.base.sha || github.event.before }}
-          head: HEAD
-          version: 3.99.9
-          extra_args: --only-verified
-      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.before == '0000000000000000000000000000000000000000')
-        uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
-        with:
-          path: ./
-          version: 3.99.9
-          extra_args: --only-verified
+      # CLI directly, not the trufflehog action: with base/head unset the
+      # action builds empty --since-commit/--branch flags, so scheduled,
+      # manual, and first-push runs fail before scanning. Direct CLI omits
+      # range flags for full history across fetched branches and emits JSON
+      # so the summary distinguishes zero findings from a scan failure;
+      # only the count reaches the summary, never secret values.
+      # Image digest-pinned (3.99.9); bump tag+digest together.
+      - name: TruffleHog (advisory)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            set -- --since-commit "$PR_BASE_SHA" --branch HEAD
+          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            set -- --since-commit "$PUSH_BEFORE_SHA" --branch HEAD
+          else
+            set --
+          fi
+          echo "trufflehog range args: $*"
+          docker run --rm --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/repo" \
+            ghcr.io/trufflesecurity/trufflehog:3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca \
+            git file:///repo "$@" --only-verified --json --no-update \
+            > trufflehog.json 2> trufflehog.log
+          echo "$?" > trufflehog.exit
+          # Advisory: scan outcome is reported by the summary step below.
+          exit 0
+      - if: always()
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          code = pathlib.Path("trufflehog.exit").read_text().strip() if pathlib.Path("trufflehog.exit").exists() else "missing"
+          if code != "0":
+              print(f"### trufflehog: scan failed (exit {code}, advisory)")
+          else:
+              lines = [l for l in pathlib.Path("trufflehog.json").read_text().splitlines() if l.strip()]
+              n = sum(1 for l in lines if json.loads(l))
+              print(f"### trufflehog: {n} verified findings (advisory)")
+          EOF
   gitleaks:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -362,8 +362,7 @@
         "rust-lang/crates-io-auth-action@*",
         "google/osv-scanner-action/osv-scanner-action@*",
         "aquasecurity/trivy-action@*",
-        "aquasecurity/setup-trivy@*",
-        "trufflesecurity/trufflehog@*"
+        "aquasecurity/setup-trivy@*"
       ],
       "rationale": "Exact third-party allowlist required by current supply-chain and crates.io Trusted Publishing workflows."
     },

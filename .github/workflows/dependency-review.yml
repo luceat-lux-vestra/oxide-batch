@@ -29,7 +29,7 @@ jobs:
           # cargo-deny remains the authoritative full-graph license check.
           # The MongoDB graph's two unusual licenses are separately reviewed in
           # .github/supply-chain-exceptions.json with an expiry of 2027-02-12.
-          allow-dependencies-licenses: pkg:cargo/tiny-keccak@2.0.2,pkg:githubactions/trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc,pkg:githubactions/google/osv-scanner-action@b063649de1d90608953d3544d68935524358a428,pkg:cargo/unicode-properties@0.1.4, pkg:cargo/webpki-roots@1.0.12
+          allow-dependencies-licenses: pkg:cargo/tiny-keccak@2.0.2,pkg:githubactions/google/osv-scanner-action@b063649de1d90608953d3544d68935524358a428,pkg:cargo/unicode-properties@0.1.4, pkg:cargo/webpki-roots@1.0.12
 
   actions-security:
     name: actions-security
