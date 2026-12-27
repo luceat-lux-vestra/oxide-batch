@@ -24,6 +24,7 @@
     "trusted_tree_contract": "exact-git-base-sha",
     "global_direct_proof_paths": [
       ".github/scripts/pr-scope.py",
+      ".github/scripts/pr-architecture-probe.py",
       ".github/pr-scope-policy.json",
       ".github/workflows/pr-ci.yml",
       "docs/engineering/retained-evidence-policy.json"

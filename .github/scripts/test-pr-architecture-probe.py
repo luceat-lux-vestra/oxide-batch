@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import subprocess, tempfile, runpy, os, sys, json
+
+S=Path(__file__).with_name("pr-architecture-probe.py")
+M=runpy.run_path(str(S)); MARKER=M["MARKER"]; PASS=[]
+BASE_SCRIPT=S
+A="docs/architecture/spikes/0005-retention-replay.rs"
+D=A[:-3]+".md"
+E="docs/architecture/decisions/README.md"
+C="src/main.rs"
+def run(repo,*args,input=None):
+    e=os.environ.copy()
+    e.update({"GIT_AUTHOR_NAME":"Scope fixture","GIT_AUTHOR_EMAIL":"scope@example.invalid","GIT_COMMITTER_NAME":"Scope fixture","GIT_COMMITTER_EMAIL":"scope@example.invalid"})
+    return subprocess.check_output(["git","-C",str(repo),*args],input=input,stderr=subprocess.DEVNULL,env=e).decode().strip()
+def write(repo,path,content):
+    p=repo/path; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(content)
+def record(items):
+    return "".join(f"{s}\t{p}\t{prev}\n" for s,p,prev in items).encode()
+valid=[("added",A,""),("added",D,""),("modified",E,"")]
+def invoke(repo,base,head_sha,merge_sha,items=valid,**kwargs):
+    params={"repo-root":str(repo),"count":len(items),"event":"pull_request","base-ref":"main","repo":"test/repo","head-repo":"test/repo","base":base,"head":head_sha,"merge":merge_sha}
+    params.update(kwargs); args=[sys.executable,"-B",str(S)]
+    for k,v in params.items():
+        if k=="preflight":
+            if v: args+=["--preflight"]
+        else: args += ["--"+k,str(v)]
+    return json.loads(subprocess.check_output(args,input=record(items)))
+def assert_result(name,res,want=True):
+    if bool(res)!=want: raise AssertionError((name,res,want))
+    PASS.append(name)
+def native(repo,base,head,tree=None,parents=None):
+    tree=tree or run(repo,"rev-parse",head+"^{tree}")
+    pp=parents or [base,head]
+    args=["commit-tree",tree]
+    for p in pp: args+=["-p",p]
+    return run(repo,*args,input=b"merge fixture\n")
+with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
+    repo=Path(tmp)
+    run(repo,"init","-q")
+    write(repo,E,b"old\n")
+    write(repo,C,b"fn main() {}\n")
+    run(repo,"add","."); run(repo,"commit","-qm","base"); base=run(repo,"rev-parse","HEAD")
+    def reset():
+        run(repo,"checkout","-q","--detach",base)
+        run(repo,"clean","-dfq")
+    def head_with(marker=MARKER,extra=None,probe_mode=None,doc_mode=None):
+        reset()
+        write(repo,A,b"// isolated probe\n")
+        write(repo,D,b"# Purpose\n"+marker+b"\n")
+        write(repo,E,b"updated\n")
+        if extra: extra(repo)
+        for path,mode in ((A,probe_mode),(D,doc_mode)):
+            if mode=="symlink": (repo/path).unlink(); (repo/path).symlink_to("/dev/null")
+            elif mode=="executable": (repo/path).chmod(0o755)
+        run(repo,"add","."); run(repo,"commit","-qm","candidate")
+        h=run(repo,"rev-parse","HEAD"); merge=native(repo,base,h); reset()
+        return h,merge
+    h,m=head_with()
+    assert_result("positive-native-exact",invoke(repo,base,h,m))
+    positive=invoke(repo,base,h,m)
+    assert positive=={"path":A,"blob":run(repo,"rev-parse",f"{h}:{A}"),"tree":run(repo,"rev-parse",f"{m}^{{tree}}")}
+    PASS.append("positive-identity")
+    for name,key,value in [("fork","head-repo","other/repo"),("release","base-ref","release/0.7"),("merge-group","event","merge_group"),("push","event","push"),("invalid-sha","head","refs/heads/main"),("missing-object","merge","a"*40),("count-mismatch","count",10)]:
+        assert_result(name,invoke(repo,base,h,m,**{key:value}),False)
+    cases={
+      "empty":[],
+      "duplicate":valid+[valid[0]],
+      "prior-path":[("added",A,C),*valid[1:]],
+      "rename":[("renamed",A,C),*valid[1:]],
+      "copy":[("copied",A,C),*valid[1:]],
+      "delete":[("removed",A,""),*valid[1:]],
+      "modified-probe":[("modified",A,""),*valid[1:]],
+      "modified-pair":[valid[0],("modified",D,""),valid[2]],
+      "missing-pair":[valid[0],valid[2]],
+      "second-rs":valid+[("added","docs/architecture/spikes/0006-other.rs","")],
+      "mixed-product":valid+[("modified",C,"")],
+      "mixed-config":valid+[("modified",".github/workflows/ci.yml","")],
+      "mixed-lockfile":valid+[("modified","Cargo.lock","")],
+      "other-doc":valid+[("modified","README.md","")],
+      "sensitive-doc":valid+[("modified","docs/engineering/dependency-policy.md","")],
+      "absolute":valid+[("modified","/docs/architecture/decisions/README.md","")],
+      "double-slash":valid+[("modified","docs//architecture/decisions/README.md","")],
+      "traversal":valid+[("modified","docs/architecture/../architecture/decisions/README.md","")],
+      "backslash":valid+[("modified","docs\\architecture\\spikes\\README.md","")],
+      "nonascii":valid+[("modified","docs/architecture/decisions/1111-é.md","")],
+      "uppercase":valid+[("modified","docs/architecture/decisions/1111-HELLO.md","")],
+      "unknown-status":valid+[("changed",E,"")],
+      "metadata-tamper":valid+[("added","docs/architecture/decisions/0002-unobserved.md","")],
+    }
+    for name,items in cases.items(): assert_result(name,invoke(repo,base,h,m,items=items),False)
+    for name,marker in [("missing-marker",b"default"),("duplicate-marker",MARKER+b"\n"+MARKER),("indented-marker",b" "+MARKER),("oversize-doc",MARKER+b"\n"+b"a"*(1024*1024))]:
+        hh,mm=head_with(marker=marker); assert_result(name,invoke(repo,base,hh,mm),False)
+    for name,probe_mode,doc_mode in [("probe-symlink","symlink",None),("doc-symlink",None,"symlink"),("probe-executable","executable",None)]:
+        hh,mm=head_with(probe_mode=probe_mode,doc_mode=doc_mode); assert_result(name,invoke(repo,base,hh,mm),False)
+    hh,mm=head_with(extra=lambda r:write(r,C,b"fn changed() {}\n"))
+    assert_result("actual-hidden-product-delta",invoke(repo,base,hh,mm),False)
+    hh,mm=head_with(extra=lambda r:write(r,A,b"x"*(256*1024+1)))
+    assert_result("oversize-probe",invoke(repo,base,hh,mm),False)
+    wrong=native(repo,base,h,parents=[h,base])
+    assert_result("reversed-merge-parents",invoke(repo,base,h,wrong),False)
+    # Same parent IDs but unrelated merge composition must not be trusted.
+    hh,mm=head_with(extra=lambda r:write(r,A,b"changed bytes\n"))
+    spoof=native(repo,base,h,tree=run(repo,"rev-parse",hh+"^{tree}"))
+    assert_result("probe-blob-drift",invoke(repo,base,h,spoof),False)
+    # An actual base-advanced branch with a matching merge composition is qualified,
+    # while the candidate's obsolete product differs. Require exact parents/tree.
+    reset(); write(repo,C,b"fn latest() {}\n"); run(repo,"add","."); run(repo,"commit","-qm","latest"); newbase=run(repo,"rev-parse","HEAD")
+    run(repo,"checkout","-q","--detach",h); write(repo,C,b"fn latest() {}\n"); run(repo,"add","."); tree=run(repo,"write-tree")
+    merged=native(repo,newbase,h,tree=tree)
+    run(repo,"reset","--hard","HEAD")
+    run(repo,"checkout","-q","--detach",newbase)
+    assert_result("base-advanced-exact-merge",invoke(repo,newbase,h,merged))
+    assert_result("trusted-checkout-mismatch",invoke(repo,base,h,m),False)
+print("PASS",len(PASS),",".join(PASS))
+
+
+# Execute the actual checked-in aggregate Bash step, not a restatement of it.
+import textwrap
+root = Path(__file__).resolve().parents[2]
+source = (root / ".github/workflows/pr-ci.yml").read_text()
+gate = source.split("  direct-merge-gate:\n", 1)[1].split("        run: |\n", 1)[1]
+shell = textwrap.dedent(gate)
+subprocess.run(["bash", "-n"], input=shell.encode(), check=True)
+assert "      - architecture-probe\n" in source
+assert "needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.scanner_maintenance_only != 'true' && needs.scope.outputs.architecture_probe_only != 'true'" in source
+assert "if: ${{ needs.scope.outputs.classification_outcome == 'success' && needs.scope.outputs.architecture_probe_only == 'true' }}" in source
+assert "&& [ -f \"$probe_classifier\" ]; then" in source
+assert "&& timeout 60s git -C .trusted-base fetch --no-tags --depth=1 origin" in source
+campaigns = {f"CAMPAIGN_{name}_RESULT":"skipped" for name in
+             ["SOAK","GATE_B","GATE_H","UPGRADE","SECURITY","PERFORMANCE","CONFORMANCE",
+             "CANCELLATION","CRASH_RESTORE","M6_CONFORMANCE","RESOURCE_BOUNDS"]}
+full = dict(PR_DRAFT="false",SCOPE_RESULT="success",CLASSIFICATION_OUTCOME="success",
+            DOCS_ONLY="false",SCANNER_MAINTENANCE_ONLY="false",
+            ARCHITECTURE_PROBE_ONLY="false",ARCHITECTURE_PROBE_RESULT="skipped",
+            EVIDENCE_IMPACT="true",SUPPLY_IMPACT="true",DIRECT_WORKFLOWS="[]",
+            RUST_RESULT="success",DEPENDENCY_RESULT="success",
+            EVIDENCE_RESULT="success",SUPPLY_RESULT="success",
+            CODEQL_RUNTIME_CLASSIFICATION_OUTCOME="success",CODEQL_RUNTIME_REQUIRED="false",
+            CODEQL_RUNTIME_RESULT="skipped",**campaigns)
+focused = dict(full,ARCHITECTURE_PROBE_ONLY="true",ARCHITECTURE_PROBE_RESULT="success",RUST_RESULT="skipped")
+scanner = dict(full,SCANNER_MAINTENANCE_ONLY="true",RUST_RESULT="skipped")
+docs = dict(full,DOCS_ONLY="true",RUST_RESULT="skipped",DEPENDENCY_RESULT="skipped",
+            EVIDENCE_IMPACT="false",SUPPLY_IMPACT="false",EVIDENCE_RESULT="skipped",SUPPLY_RESULT="skipped")
+gate_pass = []
+def check_gate(name, env, want):
+    res = subprocess.run(["bash"], input=shell.encode(), env=dict(os.environ, **env), capture_output=True)
+    if (res.returncode == 0) != want:
+        raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
+    gate_pass.append(name)
+for name,env in (("full",full),("scanner",scanner),("docs",docs),("focused",focused)):
+    check_gate(name,env,True)
+check_gate("focused-required-CodeQL",dict(focused,CODEQL_RUNTIME_REQUIRED="true",CODEQL_RUNTIME_RESULT="success"),True)
+for name,overrides in (
+    ("no-probe",{"ARCHITECTURE_PROBE_RESULT":"skipped"}),
+    ("failed-probe",{"ARCHITECTURE_PROBE_RESULT":"failure"}),
+    ("cancelled-probe",{"ARCHITECTURE_PROBE_RESULT":"cancelled"}),
+    ("unexpected-full",{"RUST_RESULT":"success"}),
+    ("missing-dependency",{"DEPENDENCY_RESULT":"skipped"}),
+    ("missing-evidence",{"EVIDENCE_RESULT":"skipped"}),
+    ("missing-supply",{"SUPPLY_RESULT":"skipped"}),
+    ("evidence-flag-disabled",{"EVIDENCE_IMPACT":"false","EVIDENCE_RESULT":"skipped"}),
+    ("supply-flag-disabled",{"SUPPLY_IMPACT":"false","SUPPLY_RESULT":"skipped"}),
+    ("docs-class-conflict",{"DOCS_ONLY":"true","DEPENDENCY_RESULT":"skipped"}),
+    ("scanner-class-conflict",{"SCANNER_MAINTENANCE_ONLY":"true"}),
+    ("campaign-conflict",{"DIRECT_WORKFLOWS":'[".github/workflows/m5-soak.yml"]',"CAMPAIGN_SOAK_RESULT":"success"}),
+    ("unknown-probe-flag",{"ARCHITECTURE_PROBE_ONLY":""}),
+    ("unknown-classification",{"CLASSIFICATION_OUTCOME":"failure"}),
+    ("incomplete-scope",{"SCOPE_RESULT":"failure"}),
+    ("required-CodeQL-skipped",{"CODEQL_RUNTIME_REQUIRED":"true"}),
+):
+    check_gate(name,dict(focused,**overrides),False)
+check_gate("full-cannot-substitute-probe",dict(full,RUST_RESULT="skipped",ARCHITECTURE_PROBE_RESULT="success"),False)
+check_gate("unexpected-probe",dict(docs,ARCHITECTURE_PROBE_RESULT="success"),False)
+print("GATE_PASS",len(gate_pass),",".join(gate_pass))
+
+# Execute the actual embedded Python artifact receipt against fixtures.
+job = source.split("  architecture-probe:\n",1)[1].split("  dependency:\n",1)[0]
+assert job.count("cargo +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run") == 1
+assert 'test "$status" -eq 0 || exit "$status"' in job
+assert "      contents: read\n" in job and "persist-credentials: false" in job
+assert "actions/cache" not in job
+receipt = textwrap.dedent(job.split("          python3 -I - <<'PY'\n",1)[1].split("          PY\n",1)[0])
+compile(receipt,"artifact receipt","exec")
+receipt_pass=[]
+with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
+    rr=Path(td)
+    src=rr/"crates/oxide-batch-cli/tests/eg52_architecture_probe.rs"
+    manifest=rr/"crates/oxide-batch-cli/Cargo.toml"
+    exe=rr/"target/debug/deps/eg52_architecture_probe-test"
+    for p in (src,manifest,exe):
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(b"fixture only, never execute")
+    a={"reason":"compiler-artifact","target":{"kind":["test"],"name":"eg52_architecture_probe","src_path":str(src)},"profile":{"test":True},"manifest_path":str(manifest),"executable":str(exe)}
+    f={"reason":"build-finished","success":True}
+    import copy
+    def check_receipt(name,rows,want):
+        json_file=rr/"cargo.json"; json_file.write_text("".join(json.dumps(x)+"\n" for x in rows))
+        ev=dict(os.environ,CARGO_JSON=str(json_file),COMPILE_WALL_SECONDS="42",PROBE_TREE="a"*40,PROBE_BLOB="b"*40)
+        res=subprocess.run([sys.executable,"-I","-"],input=receipt.encode(),env=ev,cwd=rr,capture_output=True)
+        if (res.returncode==0)!=want: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
+        if want:
+            value=json.loads(res.stdout)
+            assert value["target_kind"]==["test"] and value["profile_test"] is True and value["test_execution"] is False and value["database"] is False
+        receipt_pass.append(name)
+    check_receipt("named-test-artifact", [a,f],True)
+    for name,field,val in (
+        ("wrong-kind","target.kind",["bin"]),("wrong-name","target.name","different"),
+        ("wrong-src","target.src_path",str(rr/"other.rs")),
+        ("not-test-profile","profile.test",False),("wrong-manifest","manifest_path",str(rr/"Cargo.toml")),
+        ("missing-exe","executable",str(rr/"missing")),("null-exe","executable",None),
+    ):
+        b=copy.deepcopy(a); parts=field.split("."); obj=b
+        for part in parts[:-1]: obj=obj[part]
+        obj[parts[-1]]=val
+        check_receipt(name,[b,f],False)
+    bad=rr/"outside-target"; bad.write_bytes(b"not executed")
+    check_receipt("outside-target",[dict(a,executable=str(bad)),f],False)
+    sl=exe.parent/"link"; sl.symlink_to(exe)
+    check_receipt("symlink",[dict(a,executable=str(sl)),f],False)
+    check_receipt("duplicate-artifact",[a,a,f],False)
+    check_receipt("missing-finish",[a],False)
+    check_receipt("failed-finish",[a,dict(f,success=False)],False)
+    check_receipt("duplicate-finish",[a,f,f],False)
+print("RECEIPT_PASS",len(receipt_pass),",".join(receipt_pass))
+
+
+# Exercise the actual scope step, including native fetch and outputs, against
+# a local fixture Git origin and deterministic PR API replies. No network.
+import shutil
+scope_step=source.split("      - name: Classify merge-time authority from trusted base\n",1)[1].split("      - name: Classify selective CodeQL runtime",1)[0]
+scope_shell=textwrap.dedent(scope_step.split("        run: |\n",1)[1])
+subprocess.run(["bash","-n"],input=scope_shell.encode(),check=True)
+scope_pass=[]
+with tempfile.TemporaryDirectory(prefix="oxide-probe-scope-shell-") as td:
+    rr=Path(td); origin=rr/"origin"; work=rr/"work"; tools=rr/"bin"
+    origin.mkdir(); work.mkdir(); tools.mkdir()
+    run(origin,"init","-q")
+    policy_paths=[
+        ".github/scripts/pr-scope.py",
+        ".github/pr-scope-policy.json",
+        "docs/engineering/retained-evidence-policy.json",
+    ]
+    policy_paths += [p.relative_to(root).as_posix() for p in
+                     sorted((root/"tests/fixtures").glob("**/campaign-semantics.json"))]
+    for name in policy_paths:
+        write(origin,name,(root/name).read_bytes())
+    write(origin,E,b"old\n")
+    write(origin,"Cargo.lock",b"base-only fixture\n")
+    run(origin,"add","."); run(origin,"commit","-qm","prior trusted base"); oldbase=run(origin,"rev-parse","HEAD")
+    write(origin,".github/scripts/pr-architecture-probe.py",S.read_bytes())
+    run(origin,"add","."); run(origin,"commit","-qm","new trusted base"); base=run(origin,"rev-parse","HEAD")
+    mock=tools/"gh"
+    mock.write_text("#!/bin/sh\ncase \"$*\" in\n  *'/files?'*) printf '%s\\n' \"$MOCK_FILES_JSON\" ;;\n  *'/pulls/'*) printf '%s\\n' \"$MOCK_PR_JSON\" ;;\n  *) exit 97 ;;\nesac\n")
+    mock.chmod(0o755)
+    def fixture_head(b,marker=MARKER,extra=False):
+        run(origin,"checkout","-q","--detach",b); run(origin,"clean","-dfq")
+        write(origin,A,b"// probe fixture\n")
+        write(origin,D,b"# purpose\n"+marker+b"\n")
+        write(origin,E,b"updated\n")
+        if extra: write(origin,"Cargo.lock",b"changed graph fixture\n")
+        run(origin,"add","."); run(origin,"commit","-qm","head")
+        h=run(origin,"rev-parse","HEAD")
+        m=native(origin,b,h)
+        run(origin,"update-ref",f"refs/heads/fixture-{m[:12]}",m)
+        return h,m
+    h,m=fixture_head(base)
+    no_marker_h,no_marker_m=fixture_head(base,marker=b"no route declaration")
+    mixed_h,mixed_m=fixture_head(base,extra=True)
+    old_h,old_m=fixture_head(oldbase)
+    wrong_m=native(origin,base,h,parents=[h,base]); run(origin,"update-ref","refs/heads/wrong-parents",wrong_m)
+    run(work,"clone","-q","--no-hardlinks",str(origin),".trusted-base")
+    def scope_case(name,b,hh,mm,items=valid,route=False,env_extra=None,count=None,scope_ok=True):
+        trusted=work/".trusted-base"
+        run(trusted,"checkout","-q","--detach",b)
+        out=work/"output"; out.write_text("")
+        pr={"base":{"sha":b,"repo":{"full_name":"test/repo"}},"head":{"sha":hh},"changed_files":len(items) if count is None else count}
+        files=[[dict(status=status,filename=path,**({"previous_filename":prev} if prev else {})) for status,path,prev in items]]
+        ev=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ["PATH"],
+                MOCK_PR_JSON=json.dumps(pr),MOCK_FILES_JSON=json.dumps(files),
+                GH_TOKEN="fixture-unused",BASE_SHA=b,HEAD_SHA=hh,HEAD_REPO="test/repo",BASE_REF="main",
+                MERGE_SHA=mm,PR_NUMBER="123",TRUSTED_CHECKOUT="success",
+                GITHUB_REPOSITORY="test/repo",GITHUB_EVENT_NAME="pull_request",GITHUB_OUTPUT=str(out))
+        ev.update(env_extra or {})
+        res=subprocess.run(["bash"],cwd=work,input=scope_shell.encode(),env=ev,capture_output=True)
+        if (res.returncode==0)!=scope_ok: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
+        outputs=dict(line.split("=",1) for line in out.read_text().splitlines())
+        assert outputs["architecture_probe_only"]==("true" if route else "false"),(name,outputs,res.stderr.decode())
+        if route:
+            assert outputs["architecture_probe_path"]==A
+            assert outputs["architecture_probe_blob"]==run(origin,"rev-parse",f"{hh}:{A}")
+            assert outputs["architecture_probe_tree"]==run(origin,"rev-parse",f"{mm}^{{tree}}")
+            assert outputs["docs_only"]=="false" and outputs["scanner_maintenance_only"]=="false"
+            assert outputs["supply_chain_impact"]=="true" and outputs["evidence_impact"]=="true"
+            assert outputs["direct_workflows"]=="[]"
+        else:
+            assert not outputs["architecture_probe_path"] and not outputs["architecture_probe_blob"] and not outputs["architecture_probe_tree"]
+        scope_pass.append(name)
+    scope_case("actual-shell-native-positive",base,h,m,route=True)
+    scope_case("missing-target-marker",base,no_marker_h,no_marker_m)
+    scope_case("fork",base,h,m,env_extra={"HEAD_REPO":"fork/repo"})
+    scope_case("release",base,h,m,env_extra={"BASE_REF":"release/0.7"})
+    scope_case("merge-group",base,h,m,env_extra={"GITHUB_EVENT_NAME":"merge_group"})
+    scope_case("mixed-lockfile",base,mixed_h,mixed_m,items=valid+[("modified","Cargo.lock","")])
+    scope_case("omitted-native-lockfile",base,mixed_h,mixed_m)
+    scope_case("missing-merge-fetch",base,h,"a"*40)
+    scope_case("wrong-merge-parents",base,h,wrong_m)
+    scope_case("old-trusted-base",oldbase,old_h,old_m)
+    scope_case("metadata-count-mismatch",base,h,m,count=4,scope_ok=False)
+print("SCOPE_SHELL_PASS",len(scope_pass),",".join(scope_pass))
