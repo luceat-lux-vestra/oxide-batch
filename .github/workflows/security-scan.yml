@@ -68,6 +68,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
+      # gitleaks reads PR commits to scan the diff range
       pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
