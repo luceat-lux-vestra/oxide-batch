@@ -3,7 +3,15 @@ from pathlib import Path
 import subprocess, tempfile, runpy, os, sys, json
 
 S=Path(__file__).with_name("pr-architecture-probe.py")
-M=runpy.run_path(str(S)); MARKER=M["MARKER"]; PASS=[]
+M=runpy.run_path(str(S)); PASS=[]
+# The documented protocol literal, not the classifier output, owns the fixture.
+MARKER=b"<!-- ci-architecture-probe: oxide-batch-cli-integration-test -->"
+if M["MARKER"] != MARKER:
+    raise AssertionError("classifier marker differs from documented contract")
+documentation=(S.resolve().parents[2]/"docs/engineering/actions-security.md").read_bytes()
+if documentation.count(b"`"+MARKER+b"`") != 1:
+    raise AssertionError("documented marker missing or ambiguous")
+PASS.append("documented-marker-contract")
 BASE_SCRIPT=S
 A="docs/architecture/spikes/0005-retention-replay.rs"
 D=A[:-3]+".md"
