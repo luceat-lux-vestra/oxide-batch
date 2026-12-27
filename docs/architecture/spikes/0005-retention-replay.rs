@@ -195,10 +195,7 @@ async fn plans<R: JobRepository>(
     )?;
     let other_age = service.plan_purge(&plus_ms).await?;
     assert_eq!(original.candidates(), other_age.candidates());
-    eprintln!(
-        "equal plan digests at +1ms = {}",
-        original.digest() == other_age.digest()
-    );
+    assert_eq!(original.digest(), other_age.digest());
 
     Ok((original, other_age))
 }

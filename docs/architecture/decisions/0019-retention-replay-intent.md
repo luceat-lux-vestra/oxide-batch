@@ -112,10 +112,17 @@ Changing the age on a committed operation ID is an intent conflict.
    the persisted millisecond value even on the first response. Keep the
    CLI's whole-second projection identical on both paths.
 
-   Report an applied action as `Replayed` without recreating a hold. Preserve a
-   recorded rejection as `Rejected` with a guard rejection in the CLI.
-   Neither path may stage effects or append another row. Unknown durable
-   outcomes fail as repository errors.
+   Report an applied action as `Replayed` without recreating a hold.
+   For a verified exact match on an existing `REJECTED` row, return
+   `Rejected` in the service and a guard rejection in the CLI.
+   Neither replay may stage effects or append another row. Unknown
+   durable outcomes fail as repository errors.
+
+   This rejection rule covers reads only. The [retention service](../../../crates/oxide-batch/src/service/retention.rs)
+   records successful actions through `RetentionRecordDraft::purge` or
+   `instance_action`, both of which set `Applied`. A fresh purge guard
+   failure writes no receipt and reserves no new key. This proposal
+   adds no production writer for `REJECTED` retention rows.
 
    For `HOLD` and `RELEASE_HOLD`, project the instance ID from the audit
    row's nullable `job_instance_id`. While attached, the receipt includes
@@ -146,8 +153,15 @@ Changing the age on a committed operation ID is an intent conflict.
    Apply step 2 to a hit, including recorded rejections and conflicts.
    If no receipt exists, return the original error (`PLAN_STALE` for a
    digest mismatch). Never loop or retry a mutation automatically.
-5. Only the named audit identity constraint identifies a duplicate insert.
-   Surface other database, decode, timeout and rollback failures. Preserve
+5. For inserts into `oxide_batch.ob_retention_action`, classify a
+   PostgreSQL error as a duplicate audit key only when SQLSTATE is
+   `23505` and the constraint is `ob_retention_action_identity_unique`
+   on `(action, operation_id)`. Map that violation to
+   `RepositoryError::ConcurrentModification` for step 4. Replace the
+   current blanket mapping in `append_retention_action`. Propagate
+   other insert failures as the appropriate repository error, falling
+   back to `RepositoryError::Unavailable` without a race lookup.
+   Surface decode, timeout and rollback failures. Preserve
    an ambiguous commit as `OperationOutcomeUnknown` for explicit recovery
    with the same ID. A failed read never implies absence. Keep digests,
    request fields and prior counts out of conflict diagnostics and telemetry.
@@ -227,11 +241,18 @@ adapter, ledger promotion or archive capability follows from this decision.
   and purge. In memory and PostgreSQL, compare `applied_at` on the first
   service receipt, a fresh audit read and an exact replay. Check the CLI
   projection separately so it cannot mask a service timestamp mismatch.
+- Verify that a fresh purge guard failure leaves no audit row or effect.
+  For the rejection cases below, use a test-only repository fixture to
+  build a `REJECTED` purge with `RetentionRecordDraft::from_durable`,
+  zero deletion counts and a valid batch bound. Commit it through
+  `append_retention_action` outside the service, using the appropriate
+  schema version. These fixtures test reads and migration only.
 - Before migration, seed `APPLIED` and `REJECTED` purges with v1 plan
   digests and no request digest. After migration, retry each legacy key
   through the service and CLI with valid inputs. Both must yield
   `OperationIdConflict` without disclosing a receipt or changing state.
-- Seed a post-upgrade `REJECTED` purge with a request digest. When the
+- Seed a post-upgrade `REJECTED` purge with the v1 plan digest and a
+  valid versioned request digest for the same selectors. When the
   retry matches the digest and all surviving audit fields, verify
   `Rejected` in the service and a guard rejection in the CLI. Changed
   intent must yield `OperationIdConflict` without disclosing the receipt.
@@ -247,6 +268,9 @@ adapter, ledger promotion or archive capability follows from this decision.
   loser writes (release a winning hold first). Verify detached replay
   for identical intent, conflict for changed intent and the original
   `JobInstanceNotFound` if no receipt exists.
+  Exercise the audit identity violation alongside a different unique
+  violation and a foreign-key failure. Only the identity violation may
+  trigger the race lookup for these insert errors.
   Inject lookup, insert, rollback, deadline and ambiguous commit failures.
 - Exercise PostgreSQL 15 and 18 migrations, legacy and malformed rows,
   least privilege, schema refusal, bounded queries and existing purge

@@ -23,6 +23,9 @@ different reasons.
 | Identical CLI apply after broken stdout | PLAN_STALE | PLAN_STALE |
 | Fresh ID with the stale digest, or dry-run with that digest | Optimistic conflict | Optimistic conflict |
 
+Before applying the purge, the probe asserts that `1h` and `3600001ms`
+select identical candidates and produce the same v1 plan digest.
+
 One execution was deleted in the first apply. Subsequent reports of one
 deletion reflect the earlier receipt. A separate database query found one
 row per action, with one execution counted only on the purge row. Both
@@ -55,7 +58,7 @@ both the copy and the database comparison.
 ```sh
 (
   set -euC
-  probe_blob=1d0044423a140e9cd5ff635d1a510b390f5b8059
+  probe_blob=5af358258106d861fa3c40b60247527e63a6b948
   source_path=docs/architecture/spikes/0005-retention-replay.rs
   test ! -e "$source_path" && test ! -L "$source_path" || exit 1
   git cat-file -e "$probe_blob^{blob}"
