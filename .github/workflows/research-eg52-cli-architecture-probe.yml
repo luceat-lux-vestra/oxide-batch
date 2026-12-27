@@ -1,0 +1,112 @@
+name: EG52 detached CLI probe qualification
+# lifecycle-owner: luceat-lux-vestra/engineering-governance#52
+# lifecycle-retire: one native compile receipt recorded; never merge this workflow
+on:
+  push:
+    branches: [spike/eg52-cli-probe-qualification-20261227]
+    paths: ['.github/workflows/research-eg52-cli-architecture-probe.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eg52-cli-probe-qualification
+  cancel-in-progress: false
+
+jobs:
+  compile-probe:
+    name: Detached CLI integration probe compile only
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact reviewed PR merge composition
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: luceat-lux-vestra/oxide-batch
+          ref: 20065ce81ac00c413330e5c0810a89da700ba0d4
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify source and detached probe identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = 20065ce81ac00c413330e5c0810a89da700ba0d4
+          test "$(git rev-parse 'HEAD^{tree}')" = 95df76d896a1f9b6f524241c11688088079ca4bc
+          actual_parents="$(git cat-file -p HEAD | sed -n '/^$/q; /^parent /p')"
+          expected_parents="$(printf 'parent %s\nparent %s\n' 72ef15438028a1a27375ad4f72f5b47d0e0adfc3 b9a3bc52d3b13c31fc0de742ba6bced770f31a70)"
+          test "$actual_parents" = "$expected_parents"
+          probe=docs/architecture/spikes/0005-retention-replay.rs
+          test -f "$probe" && test ! -L "$probe"
+          test "$(git hash-object --no-filters -- "$probe")" = 5af358258106d861fa3c40b60247527e63a6b948
+          test "$(git ls-tree HEAD -- "$probe" | cut -d' ' -f1)" = 100644
+          test -z "$(git status --porcelain)"
+          destination=crates/oxide-batch-cli/tests/eg52_architecture_probe.rs
+          test ! -e "$destination" && test ! -L "$destination"
+          cp -- "$probe" "$destination"
+          cmp -- "$probe" "$destination"
+          echo "Exact detached probe copied into disposable integration target."
+
+      - name: Resolve Rust Stable as in the normal Rust authority
+        shell: bash
+        run: bash .github/scripts/ensure-stable-rust.sh
+
+      - name: Compile named integration probe without executing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_json="$RUNNER_TEMP/eg52-detached-probe-cargo.json"
+          start="$(date +%s)"
+          status=0
+          cargo +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json-render-diagnostics > "$cargo_json" || status=$?
+          echo "CARGO_COMPILE_EXIT=$status"
+          test "$status" -eq 0 || exit "$status"
+          end="$(date +%s)"
+          test "$end" -ge "$start"
+          export COMPILE_WALL_SECONDS="$((end - start))" CARGO_JSON="$cargo_json"
+          python3 -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          src = root / "crates/oxide-batch-cli/tests/eg52_architecture_probe.rs"
+          manifest = root / "crates/oxide-batch-cli/Cargo.toml"
+          target_root = (root / "target").resolve()
+          rows = [json.loads(line) for line in Path(os.environ["CARGO_JSON"]).read_text().splitlines()]
+          artifacts = [row for row in rows
+                       if row.get("reason") == "compiler-artifact"
+                       and row.get("target", {}).get("kind") == ["test"]
+                       and row.get("target", {}).get("name") == "eg52_architecture_probe"]
+          assert len(artifacts) == 1, "named test executable proof missing/ambiguous"
+          a = artifacts[0]
+          assert a["profile"]["test"] is True and a["executable"]
+          assert Path(a["target"]["src_path"]).resolve() == src
+          assert Path(a["manifest_path"]).resolve() == manifest
+          executable = Path(a["executable"])
+          assert executable.is_file() and not executable.is_symlink()
+          assert executable.resolve().is_relative_to(target_root)
+          finishes = [row for row in rows if row.get("reason") == "build-finished"]
+          assert len(finishes) == 1 and finishes[0].get("success") is True
+          print(json.dumps({
+              "scope": "exact_detached_probe_compile_only",
+              "base": "72ef15438028a1a27375ad4f72f5b47d0e0adfc3",
+              "head": "b9a3bc52d3b13c31fc0de742ba6bced770f31a70",
+              "merge": "20065ce81ac00c413330e5c0810a89da700ba0d4",
+              "merge_tree": "95df76d896a1f9b6f524241c11688088079ca4bc",
+              "probe_blob": "5af358258106d861fa3c40b60247527e63a6b948",
+              "target": a["target"]["name"],
+              "target_kind": a["target"]["kind"],
+              "profile_test": a["profile"]["test"],
+              "artifact_bytes": executable.stat().st_size,
+              "compile_wall_seconds": int(os.environ["COMPILE_WALL_SECONDS"]),
+              "test_execution": False,
+              "database": False,
+              "production_gate_changed": False,
+          }, sort_keys=True))
+          PY
+          cmp -- docs/architecture/spikes/0005-retention-replay.rs crates/oxide-batch-cli/tests/eg52_architecture_probe.rs
+          git diff --exit-code HEAD
+
