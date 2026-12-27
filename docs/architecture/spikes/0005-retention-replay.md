@@ -46,18 +46,20 @@ restart, concurrent race, role isolation or crash was exercised.
 
 Use a clean disposable checkout of
 [`2b563ad5`](https://github.com/luceat-lux-vestra/oxide-batch/commit/2b563ad5b835e60c23cdda9cc82f44fd7a40397c)
-with the reviewed PR #785 commit referenced below available locally.
-The base lacks the probe. From the checkout root,
-extract only that file from the reviewed commit to the same path on the
-base. Keep it there for both the copy and the database comparison below.
+in a clone that includes the head of PR #785 or its squash merge.
+The base lacks the probe. From the checkout root, extract the reviewed
+file by its Git blob ID, which stays the same across rebases and squash
+merges as long as the file is unchanged. Keep it at the path below for
+both the copy and the database comparison.
 
 ```sh
 (
-  set -eu
-  revision=fb796233eb184a16ff914a945e8540377cb50b7b
+  set -euC
+  probe_blob=1d0044423a140e9cd5ff635d1a510b390f5b8059
   source_path=docs/architecture/spikes/0005-retention-replay.rs
   test ! -e "$source_path" && test ! -L "$source_path" || exit 1
-  git restore --source="$revision" --worktree -- "$source_path"
+  git cat-file -e "$probe_blob^{blob}"
+  git cat-file blob "$probe_blob" > "$source_path"
 )
 ```
 
