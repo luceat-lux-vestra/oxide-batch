@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -53,8 +54,18 @@ def candidate(records: dict[str, str]) -> tuple[str, str]:
 
 
 def git(repo: Path, *args: str) -> bytes:
+    # Resolve the runner's Git before changing cwd; relative PATH entries
+    # must keep their original meaning instead of searching the checkout.
+    executable = shutil.which("git")
+    if executable is None:
+        raise FileNotFoundError("Git executable is unavailable")
+    if not repo.is_dir():
+        raise NotADirectoryError("trusted repository directory is unavailable")
     return subprocess.check_output(
-        ["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, timeout=30
+        [str(Path(executable).absolute()), *args],
+        cwd=repo,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
     )
 
 

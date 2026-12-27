@@ -139,17 +139,17 @@ jobs:
           architecture_probe_tree=
           probe_classifier=.trusted-base/.github/scripts/pr-architecture-probe.py
           if [ "$docs_only" = "false" ] && [ "$scanner_maintenance_only" = "false" ] \
-             && jq -e '.affected_campaign_workflows == []' <<<"$classification" >/dev/null \
-             && [ -f "$probe_classifier" ]; then
+            && jq -e '.affected_campaign_workflows == []' <<<"$classification" >/dev/null \
+            && [ -f "$probe_classifier" ]; then
             probe_args=(--repo-root .trusted-base --count "$expected_count"
               --event "$GITHUB_EVENT_NAME" --base-ref "$BASE_REF"
               --repo "$GITHUB_REPOSITORY" --head-repo "$HEAD_REPO"
               --base "$BASE_SHA" --head "$HEAD_SHA" --merge "$MERGE_SHA")
             if preflight="$(python3 "$probe_classifier" "${probe_args[@]}" --preflight <"$changed_file_records")" \
-               && jq -e 'type == "object" and keys == ["path"]' <<<"$preflight" >/dev/null \
-               && timeout 60s git -C .trusted-base fetch --no-tags --depth=1 origin "$HEAD_SHA" "$MERGE_SHA" \
-               && qualification="$(python3 "$probe_classifier" "${probe_args[@]}" <"$changed_file_records")" \
-               && jq -e 'type == "object" and keys == ["blob","path","tree"] and (.path | type == "string") and (.blob | test("^[0-9a-f]{40}$")) and (.tree | test("^[0-9a-f]{40}$"))' <<<"$qualification" >/dev/null; then
+              && jq -e 'type == "object" and keys == ["path"]' <<<"$preflight" >/dev/null \
+              && timeout 60s git -C .trusted-base fetch --no-tags --depth=1 origin "$HEAD_SHA" "$MERGE_SHA" \
+              && qualification="$(python3 "$probe_classifier" "${probe_args[@]}" <"$changed_file_records")" \
+              && jq -e 'type == "object" and keys == ["blob","path","tree"] and (.path | type == "string") and (.blob | test("^[0-9a-f]{40}$")) and (.tree | test("^[0-9a-f]{40}$"))' <<<"$qualification" >/dev/null; then
               architecture_probe_only=true
               architecture_probe_path="$(jq -er '.path' <<<"$qualification")"
               architecture_probe_blob="$(jq -er '.blob' <<<"$qualification")"
@@ -359,10 +359,12 @@ jobs:
           manifest = root / "crates/oxide-batch-cli/Cargo.toml"
           target_root = (root / "target").resolve()
           rows = [json.loads(line) for line in cargo_json.read_text().splitlines()]
-          artifacts = [row for row in rows
-                       if row.get("reason") == "compiler-artifact"
-                       and row.get("target", {}).get("kind") == ["test"]
-                       and row.get("target", {}).get("name") == "eg52_architecture_probe"]
+          artifacts = [
+              row for row in rows
+              if row.get("reason") == "compiler-artifact"
+              and row.get("target", {}).get("kind") == ["test"]
+              and row.get("target", {}).get("name") == "eg52_architecture_probe"
+          ]
           assert len(artifacts) == 1, "named test executable proof missing/ambiguous"
           a = artifacts[0]
           assert a["profile"]["test"] is True and a["executable"]

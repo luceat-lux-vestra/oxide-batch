@@ -3,6 +3,7 @@ import json
 import os
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,7 +180,8 @@ def native(repo, base, head, tree=None, parents=None):
 
 
 with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
-    repo = Path(tmp)
+    repo = Path(tmp) / "-trusted base"
+    repo.mkdir()
     run(repo, "init", "-q")
     write(repo, E, b"old\n")
     write(repo, C, b"fn main() {}\n")
@@ -212,8 +214,30 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
         return h, merge
 
     h, m = head_with()
-    assert_result("positive-native-exact", invoke(repo, NativeRevision(base, h, m)))
-    positive = invoke(repo, NativeRevision(base, h, m))
+    revision = NativeRevision(base, h, m)
+    assert_result("positive-native-exact", invoke(repo, revision))
+    assert_result(
+        "relative-spaced-repository-cwd",
+        invoke(Path(os.path.relpath(repo, Path.cwd())), revision),
+    )
+    assert_result(
+        "missing-repository-cwd-fallback", invoke(repo / "missing", revision), False
+    )
+    empty_bin = Path(tmp) / "empty bin"
+    empty_bin.mkdir()
+    with patch.dict(os.environ, {"PATH": str(empty_bin)}):
+        assert_result("missing-git-executable-fallback", invoke(repo, revision), False)
+
+    # The Git executable is looked up under the caller's original cwd even
+    # when PATH is relative and the native repository is elsewhere.
+    fixture_bin = Path(tmp) / "fixture tools"
+    fixture_bin.mkdir()
+    git_path = shutil.which("git")
+    check(git_path is not None, "fixture requires Git")
+    (fixture_bin / "git").symlink_to(Path(git_path).absolute())
+    with patch.dict(os.environ, {"PATH": os.path.relpath(fixture_bin, Path.cwd())}):
+        assert_result("relative-git-search-from-original-cwd", invoke(repo, revision))
+    positive = invoke(repo, revision)
     check(
         (
             positive
