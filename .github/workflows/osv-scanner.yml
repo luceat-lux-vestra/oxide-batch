@@ -8,7 +8,7 @@ on:
     - cron: "30 12 * * 1"
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: read # Default read-only token for advisory scanning.
 concurrency:
   group: osv-scanner-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
