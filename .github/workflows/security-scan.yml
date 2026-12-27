@@ -68,13 +68,40 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read # Check out the reviewed tree for advisory scanning.
-      pull-requests: read # Read PR commits to scan the diff range.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+      # CLI directly, not gitleaks-action: the action discovers PR commits with one
+      # unpaginated API request, so commits past the first 30 go unscanned, and it
+      # uploads a SARIF artifact unless separately disabled. The exact event
+      # base..head range covers every commit; schedule/manual scans full history.
+      # Image digest-pinned (v8.30.1); bump tag+digest together. No artifact:
+      # findings land only in the job summary below, redacted.
+      - name: Gitleaks (advisory)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: 'false'
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="$PR_BASE_SHA..$PR_HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            range="$PUSH_BEFORE_SHA..$GITHUB_SHA"
+          else
+            range="HEAD"
+          fi
+          echo "gitleaks range: $range"
+          docker run --rm --network none --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/repo" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --redact --no-banner \
+              --report-format sarif --report-path /repo/gitleaks.sarif \
+              --log-opts="--diff-merges=first-parent $range" /repo
+      - if: always()
+        run: |
+          python3 -c "import json; d=json.load(open('gitleaks.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### gitleaks.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### gitleaks.sarif: no report' >> "$GITHUB_STEP_SUMMARY"
