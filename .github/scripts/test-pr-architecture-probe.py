@@ -174,14 +174,21 @@ check_gate("full-cannot-substitute-probe",dict(full,RUST_RESULT="skipped",ARCHIT
 check_gate("unexpected-probe",dict(docs,ARCHITECTURE_PROBE_RESULT="success"),False)
 print("GATE_PASS",len(gate_pass),",".join(gate_pass))
 
-# Execute the actual embedded Python artifact receipt against fixtures.
+# Execute the actual embedded Python compile invocation and artifact receipt
+# against a mock Cargo. An unsupported command must fail before Cargo is called.
 job = source.split("  architecture-probe:\n",1)[1].split("  dependency:\n",1)[0]
-assert job.count("cargo +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run") == 1
-assert 'test "$status" -eq 0 || exit "$status"' in job
 assert "      contents: read\n" in job and "persist-credentials: false" in job
 assert "actions/cache" not in job
-receipt = textwrap.dedent(job.split("          python3 -I - <<'PY'\n",1)[1].split("          PY\n",1)[0])
-compile(receipt,"artifact receipt","exec")
+import shlex
+invocation_line = next(line for line in job.splitlines() if "python3 -I - +stable test" in line)
+argv = shlex.split(invocation_line.split(" <<'PY'",1)[0])[3:]
+expected_args = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
+                 "--test", "eg52_architecture_probe", "--no-run",
+                 "--message-format=json-render-diagnostics"]
+assert argv == expected_args
+receipt = textwrap.dedent(job.split(invocation_line+"\n",1)[1].split("          PY\n",1)[0])
+compile(receipt,"compile and artifact receipt","exec")
+assert receipt.count('subprocess.run(command, stdout=output, check=False)') == 1
 receipt_pass=[]
 with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     rr=Path(td)
@@ -191,17 +198,31 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     for p in (src,manifest,exe):
         p.parent.mkdir(parents=True,exist_ok=True)
         p.write_bytes(b"fixture only, never execute")
+    mock=rr/"bin"/"cargo"; mock.parent.mkdir()
+    mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MOCK_ARGS_RECORD"\nprintf "%s" "$MOCK_CARGO_JSON"\nexit "$MOCK_CARGO_EXIT"\n')
+    mock.chmod(0o755)
+    args_record=rr/"args-record"
     a={"reason":"compiler-artifact","target":{"kind":["test"],"name":"eg52_architecture_probe","src_path":str(src)},"profile":{"test":True},"manifest_path":str(manifest),"executable":str(exe)}
     f={"reason":"build-finished","success":True}
     import copy
-    def check_receipt(name,rows,want):
-        json_file=rr/"cargo.json"; json_file.write_text("".join(json.dumps(x)+"\n" for x in rows))
-        ev=dict(os.environ,CARGO_JSON=str(json_file),COMPILE_WALL_SECONDS="42",PROBE_TREE="a"*40,PROBE_BLOB="b"*40)
-        res=subprocess.run([sys.executable,"-I","-"],input=receipt.encode(),env=ev,cwd=rr,capture_output=True)
+    def check_receipt(name,rows,want,args=expected_args,cargo_exit=0,expect_invoked=True):
+        args_record.unlink(missing_ok=True)
+        ev=dict(os.environ,RUNNER_TEMP=str(rr),PROBE_TREE="a"*40,PROBE_BLOB="b"*40,
+                PATH=str(mock.parent)+os.pathsep+os.environ["PATH"],
+                MOCK_ARGS_RECORD=str(args_record),MOCK_CARGO_EXIT=str(cargo_exit),
+                MOCK_CARGO_JSON="".join(json.dumps(x)+"\n" for x in rows))
+        res=subprocess.run([sys.executable,"-I","-",*args],input=receipt.encode(),env=ev,cwd=rr,capture_output=True)
         if (res.returncode==0)!=want: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
+        assert args_record.exists()==expect_invoked,(name,"Cargo invoked unexpectedly or missing")
+        if expect_invoked:
+            assert args_record.read_text().splitlines()==expected_args,name
         if want:
-            value=json.loads(res.stdout)
-            assert value["target_kind"]==["test"] and value["profile_test"] is True and value["test_execution"] is False and value["database"] is False
+            value=json.loads(res.stdout.decode().splitlines()[-1])
+            assert value["target_kind"]==["test"] and value["profile_test"] is True
+            assert value["cargo_invocation"]==["cargo",*expected_args] and value["cargo_no_run"] is True
+            assert "test_execution" not in value and "database" not in value
+        else:
+            assert b'"scope": "exact_detached_probe_compile_only"' not in res.stdout,name
         receipt_pass.append(name)
     check_receipt("named-test-artifact", [a,f],True)
     for name,field,val in (
@@ -222,8 +243,15 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     check_receipt("missing-finish",[a],False)
     check_receipt("failed-finish",[a,dict(f,success=False)],False)
     check_receipt("duplicate-finish",[a,f,f],False)
+    check_receipt("cargo-nonzero",[a,f],False,cargo_exit=17)
+    for name,bad_args in (
+        ("missing-no-run", [x for x in expected_args if x!="--no-run"]),
+        ("duplicate-no-run", [*expected_args,"--no-run"]),
+        ("other-test-target", ["other" if x=="eg52_architecture_probe" else x for x in expected_args]),
+        ("extra-execution-flag", [*expected_args,"--","--nocapture"]),
+    ):
+        check_receipt(name,[a,f],False,args=bad_args,expect_invoked=False)
 print("RECEIPT_PASS",len(receipt_pass),",".join(receipt_pass))
-
 
 # Exercise the actual scope step, including native fetch and outputs, against
 # a local fixture Git origin and deterministic PR API replies. No network.

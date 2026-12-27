@@ -269,25 +269,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo_json="$RUNNER_TEMP/eg52-detached-probe-cargo.json"
-          start="$(date +%s)"
-          status=0
-          cargo +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json-render-diagnostics > "$cargo_json" || status=$?
-          echo "CARGO_COMPILE_EXIT=$status"
-          test "$status" -eq 0 || exit "$status"
-          end="$(date +%s)"
-          test "$end" -ge "$start"
-          export COMPILE_WALL_SECONDS="$((end - start))" CARGO_JSON="$cargo_json"
-          python3 -I - <<'PY'
+          python3 -I - +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json-render-diagnostics <<'PY'
           import json
           import os
+          import subprocess
+          import sys
+          import time
           from pathlib import Path
+
+          # Validate before invoking Cargo, then use the same argument vector
+          # for the actual process and the receipt. Never run the test binary.
+          args = sys.argv[1:]
+          expected = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
+                      "--test", "eg52_architecture_probe", "--no-run",
+                      "--message-format=json-render-diagnostics"]
+          if args != expected:
+              raise SystemExit("unsupported detached-probe compile invocation")
+          command = ["cargo", *args]
+          cargo_json = Path(os.environ["RUNNER_TEMP"]) / "eg52-detached-probe-cargo.json"
+          start = time.monotonic()
+          with cargo_json.open("wb") as output:
+              result = subprocess.run(command, stdout=output, check=False)
+          seconds = round(time.monotonic() - start, 3)
+          print(f"CARGO_COMPILE_EXIT={result.returncode}", flush=True)
+          if result.returncode:
+              raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
 
           root = Path.cwd().resolve()
           src = root / "crates/oxide-batch-cli/tests/eg52_architecture_probe.rs"
           manifest = root / "crates/oxide-batch-cli/Cargo.toml"
           target_root = (root / "target").resolve()
-          rows = [json.loads(line) for line in Path(os.environ["CARGO_JSON"]).read_text().splitlines()]
+          rows = [json.loads(line) for line in cargo_json.read_text().splitlines()]
           artifacts = [row for row in rows
                        if row.get("reason") == "compiler-artifact"
                        and row.get("target", {}).get("kind") == ["test"]
@@ -310,9 +322,9 @@ jobs:
               "target_kind": a["target"]["kind"],
               "profile_test": a["profile"]["test"],
               "artifact_bytes": executable.stat().st_size,
-              "compile_wall_seconds": int(os.environ["COMPILE_WALL_SECONDS"]),
-              "test_execution": False,
-              "database": False,
+              "compile_wall_seconds": seconds,
+              "cargo_invocation": command,
+              "cargo_no_run": "--no-run" in args,
           }, sort_keys=True))
           PY
           cmp -- "$PROBE_PATH" crates/oxide-batch-cli/tests/eg52_architecture_probe.rs
