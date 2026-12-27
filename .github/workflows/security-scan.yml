@@ -23,6 +23,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - run: rm -f trivy.sarif
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
@@ -71,6 +72,7 @@ jobs:
             set --
           fi
           echo "trufflehog range args: $*"
+          rm -f trufflehog.json trufflehog.exit
           status=0
           docker run --rm --cap-drop ALL \
             --security-opt no-new-privileges \
@@ -130,6 +132,7 @@ jobs:
             range="--full-history --all"
           fi
           echo "gitleaks range: $range"
+          rm -f gitleaks.sarif
           docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
