@@ -32,7 +32,9 @@ For each instance action, the probe captures the original receipt, reads
 the stored row after purge and retries the original request. In both
 repositories the result was `Replayed` with the stored post-purge record.
 The action ID, timestamp, counts and stored outcome matched the original
-receipt. Neither replay returned a live hold or recreated the instance.
+receipt. The probe clock advances in whole seconds, so this comparison
+does not exercise submillisecond inputs. Neither replay returned a live
+hold or recreated the instance.
 Only the in-memory adapter retained the instance IDs.
 
 The [probe](0005-retention-replay.rs) drives CLI preparation and dispatch
@@ -44,9 +46,24 @@ restart, concurrent race, role isolation or crash was exercised.
 
 Use a clean disposable checkout of
 [`2b563ad5`](https://github.com/luceat-lux-vestra/oxide-batch/commit/2b563ad5b835e60c23cdda9cc82f44fd7a40397c)
-with the probe copied into it. The observed environment was macOS arm64,
-Rust 1.101.0, default CLI features and a temporary database on a local
-PostgreSQL 18.7 server. The existing operator CLI suite passed all 17 tests.
+with the reviewed PR #785 commit referenced below available locally.
+The base lacks the probe. From the checkout root,
+extract only that file from the reviewed commit to the same path on the
+base. Keep it there for both the copy and the database comparison below.
+
+```sh
+(
+  set -eu
+  revision=fb796233eb184a16ff914a945e8540377cb50b7b
+  source_path=docs/architecture/spikes/0005-retention-replay.rs
+  test ! -e "$source_path" && test ! -L "$source_path" || exit 1
+  git restore --source="$revision" --worktree -- "$source_path"
+)
+```
+
+The observed environment was macOS arm64, Rust 1.101.0, default CLI
+features and a temporary database on a local PostgreSQL 18.7 server.
+The existing operator CLI suite passed all 17 tests.
 The two additional cases intentionally assert the desired contract and
 fail on the examined base. A setup failure does not reproduce the finding.
 

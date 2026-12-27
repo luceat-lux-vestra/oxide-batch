@@ -106,8 +106,13 @@ Changing the age on a committed operation ID is an intent conflict.
    its key. Check request identity and all surviving audit fields before
    returning any result. Different intent yields `OperationIdConflict`
    without the prior record. For an exact match, return the original action
-   ID, timestamp at durable precision, counts and stored outcome. Report
-   an applied action as `Replayed` without recreating a hold. Preserve a
+   ID, timestamp, counts and stored outcome. The initial service receipt
+   and every exact replay must report the same `applied_at` as the stored
+   audit row at the repository's durable precision. For PostgreSQL, use
+   the persisted millisecond value even on the first response. Keep the
+   CLI's whole-second projection identical on both paths.
+
+   Report an applied action as `Replayed` without recreating a hold. Preserve a
    recorded rejection as `Rejected` with a guard rejection in the CLI.
    Neither path may stage effects or append another row. Unknown durable
    outcomes fail as repository errors.
@@ -218,6 +223,10 @@ adapter, ledger promotion or archive capability follows from this decision.
   receipt share the same v1 `plan_digest` and that apply compares the
   separate `review_digest`. Test attached and detached legacy targets.
   Assert that replay cannot mutate a later hold or batch.
+- Inject a clock with a nonzero submillisecond fraction for hold, release
+  and purge. In memory and PostgreSQL, compare `applied_at` on the first
+  service receipt, a fresh audit read and an exact replay. Check the CLI
+  projection separately so it cannot mask a service timestamp mismatch.
 - Before migration, seed `APPLIED` and `REJECTED` purges with v1 plan
   digests and no request digest. After migration, retry each legacy key
   through the service and CLI with valid inputs. Both must yield
