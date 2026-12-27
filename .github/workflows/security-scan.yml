@@ -34,6 +34,9 @@ jobs:
           format: sarif
           output: trivy.sarif
           exit-code: '0'
+      - if: always()
+        run: |
+          python3 -c "import json,collections,sys; d=json.load(open('trivy.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### trivy.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### trivy.sarif: no report' >> "$GITHUB_STEP_SUMMARY"
   trufflehog:
     runs-on: ubuntu-latest
     timeout-minutes: 15

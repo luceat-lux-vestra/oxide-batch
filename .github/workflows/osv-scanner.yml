@@ -31,3 +31,6 @@ jobs:
             --output=results.sarif
             -r
             ./
+      - if: always()
+        run: |
+          python3 -c "import json,collections,sys; d=json.load(open('results.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### results.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### results.sarif: no report' >> "$GITHUB_STEP_SUMMARY"

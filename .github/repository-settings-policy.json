@@ -359,7 +359,12 @@
       "readback": "manual-readback",
       "expected": [
         "EmbarkStudios/cargo-deny-action@*",
-        "rust-lang/crates-io-auth-action@*"
+        "rust-lang/crates-io-auth-action@*",
+        "google/osv-scanner-action@*",
+        "aquasecurity/trivy-action@*",
+        "aquasecurity/setup-trivy@*",
+        "trufflesecurity/trufflehog@*",
+        "gitleaks/gitleaks-action@*"
       ],
       "rationale": "Exact third-party allowlist required by current supply-chain and crates.io Trusted Publishing workflows."
     },
@@ -426,14 +431,5 @@
       "expected": false,
       "rationale": "Do not require signatures until contributor/bot/release compatibility is proven."
     }
-  ],
-  "actions": {
-    "patterns_allowed": [
-      "google/osv-scanner-action@*",
-      "aquasecurity/trivy-action@*",
-      "aquasecurity/setup-trivy@*",
-      "trufflesecurity/trufflehog@*",
-      "gitleaks/gitleaks-action@*"
-    ]
-  }
+  ]
 }
