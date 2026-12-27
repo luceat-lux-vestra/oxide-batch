@@ -7,7 +7,10 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
+from unittest.mock import patch
 
 S=Path(__file__).with_name("pr-architecture-probe.py")
 M=runpy.run_path(str(S)); PASS=[]
@@ -38,9 +41,10 @@ def invoke(repo,base,head_sha,merge_sha,items=None,**kwargs):
     if kwargs.keys() - (params.keys() | {"preflight"}):
         raise AssertionError("unknown fixture option")
     params.update(kwargs)
-    # Fixed option names and single-token values preserve deliberately invalid
-    # fixtures without permitting an override to add a process option.
-    argv=[sys.executable,"-B",str(S),
+    # Exercise the actual classifier main/argparse with fixed option names and
+    # single-token values. The actual workflow scope-shell cases below also
+    # execute a separate CLI process; these unit fixtures need no child process.
+    argv=[str(S),
           f"--repo-root={params['repo-root']}", f"--count={params['count']}",
           f"--event={params['event']}", f"--base-ref={params['base-ref']}",
           f"--repo={params['repo']}", f"--head-repo={params['head-repo']}",
@@ -48,8 +52,12 @@ def invoke(repo,base,head_sha,merge_sha,items=None,**kwargs):
           f"--merge={params['merge']}"]
     if params.get("preflight",False):
         argv.append("--preflight")
-    result=subprocess.run(argv,input=record(items),stdout=subprocess.PIPE,check=True,shell=False)
-    return json.loads(result.stdout)
+    output=StringIO()
+    with TextIOWrapper(BytesIO(record(items)),encoding="ascii") as stdin:
+        with patch.object(sys,"argv",argv), patch.object(sys,"stdin",stdin), redirect_stdout(output):
+            if M["main"]() != 0:
+                raise AssertionError("classifier main failed")
+    return json.loads(output.getvalue())
 def assert_result(name,res,want=True):
     if bool(res)!=want: raise AssertionError((name,res,want))
     PASS.append(name)
@@ -151,6 +159,17 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
     hh,mm=head_with(extra=lambda r:write(r,A,b"changed bytes\n"))
     spoof=native(repo,base,h,tree=run(repo,"rev-parse",hh+"^{tree}"))
     assert_result("probe-blob-drift",invoke(repo,base,h,spoof),False)
+    # The merge has the exact regular-file blob bytes, but its head parent
+    # declared the same bytes as an executable. Both source paths must remain
+    # regular in the reviewed head as well as the actual native merge.
+    for name,pm,dm,path in (
+        ("head-probe-mode-drift","executable",None,A),
+        ("head-description-mode-drift",None,"executable",D),
+    ):
+        hh,_=head_with(probe_mode=pm,doc_mode=dm)
+        assert run(repo,"rev-parse",f"{hh}:{path}")==run(repo,"rev-parse",f"{h}:{path}")
+        synthetic=native(repo,base,hh,tree=run(repo,"rev-parse",h+"^{tree}"))
+        assert_result(name,invoke(repo,base,hh,synthetic),False)
     # An actual base-advanced branch with a matching merge composition is qualified,
     # while the candidate's obsolete product differs. Require exact parents/tree.
     reset(); write(repo,C,b"fn latest() {}\n"); run(repo,"add","."); run(repo,"commit","-qm","latest"); newbase=run(repo,"rev-parse","HEAD")
@@ -230,11 +249,11 @@ invocation_line = next(line for line in job.splitlines() if "python3 -I - +stabl
 argv = shlex.split(invocation_line.split(" <<'PY'",1)[0])[3:]
 expected_args = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
                  "--test", "eg52_architecture_probe", "--no-run",
-                 "--message-format=json-render-diagnostics"]
+                 "--message-format=json"]
 assert argv == expected_args
 receipt = textwrap.dedent(job.split(invocation_line+"\n",1)[1].split("          PY\n",1)[0])
 compile(receipt,"compile and artifact receipt","exec")
-assert receipt.count('subprocess.run(command, stdout=output, check=False)') == 1
+assert receipt.count('subprocess.run(command, stdout=output, stderr=errors, check=False)') == 1
 receipt_pass=[]
 with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     rr=Path(td)
@@ -245,17 +264,17 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
         p.parent.mkdir(parents=True,exist_ok=True)
         p.write_bytes(b"fixture only, never execute")
     mock=rr/"bin"/"cargo"; mock.parent.mkdir()
-    mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MOCK_ARGS_RECORD"\nprintf "%s" "$MOCK_CARGO_JSON"\nexit "$MOCK_CARGO_EXIT"\n')
+    mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MOCK_ARGS_RECORD"\nprintf "%s" "$MOCK_CARGO_JSON"\nprintf "%s" "$MOCK_CARGO_STDERR" >&2\nexit "$MOCK_CARGO_EXIT"\n')
     mock.chmod(0o755)
     args_record=rr/"args-record"
     a={"reason":"compiler-artifact","target":{"kind":["test"],"name":"eg52_architecture_probe","src_path":str(src)},"profile":{"test":True},"manifest_path":str(manifest),"executable":str(exe)}
     f={"reason":"build-finished","success":True}
-    def check_receipt(name,rows,want,args=None,cargo_exit=0,expect_invoked=True):
+    def check_receipt(name,rows,want,args=None,cargo_exit=0,expect_invoked=True,cargo_stderr=""):
         args=list(expected_args) if args is None else args
         args_record.unlink(missing_ok=True)
         ev=dict(os.environ,RUNNER_TEMP=str(rr),PROBE_TREE="a"*40,PROBE_BLOB="b"*40,
                 PATH=str(mock.parent)+os.pathsep+os.environ["PATH"],
-                MOCK_ARGS_RECORD=str(args_record),MOCK_CARGO_EXIT=str(cargo_exit),
+                MOCK_ARGS_RECORD=str(args_record),MOCK_CARGO_EXIT=str(cargo_exit),MOCK_CARGO_STDERR=cargo_stderr,
                 MOCK_CARGO_JSON="".join(json.dumps(x)+"\n" for x in rows))
         res=subprocess.run([sys.executable,"-I","-",*args],input=receipt.encode(),env=ev,cwd=rr,capture_output=True,check=False)
         if (res.returncode==0)!=want: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
@@ -272,6 +291,9 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
         receipt_pass.append(name)
         return res
     check_receipt("named-test-artifact", [a,f],True)
+    warning={"reason":"compiler-message","message":{"rendered":"warning: fixture warning"}}
+    success=check_receipt("success-diagnostics-preserve-receipt",[warning,a,f],True,cargo_stderr="Cargo status fixture\n")
+    assert b"warning: fixture warning" in success.stderr and b"Cargo status fixture" in success.stderr
     for name,field,val in (
         ("wrong-kind","target.kind",["bin"]),("wrong-name","target.name","different"),
         ("wrong-src","target.src_path",str(rr/"other.rs")),
@@ -296,10 +318,23 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     assert failure.returncode==42
     assert b"error: mismatched types" in failure.stderr and b"fixture " in failure.stderr
     assert b"::" not in failure.stderr and b"##[" not in failure.stderr
-    long_diagnostic={"reason":"compiler-message","message":{"rendered":"x"*32769}}
+    failure=check_receipt("cargo-stderr-before-json",[],False,cargo_exit=44,
+                          cargo_stderr="error: failed before JSON\nfixture :: marker ##[ text")
+    assert failure.returncode==44 and b"error: failed before JSON" in failure.stderr
+    assert b"::" not in failure.stderr and b"##[" not in failure.stderr
+    long_diagnostic={"reason":"compiler-message","message":{"rendered":"한\x1b"*4000}}
     failure=check_receipt("bounded-cargo-diagnostics",[long_diagnostic,f],False,cargo_exit=43)
     assert failure.returncode==43 and b"diagnostics truncated" in failure.stderr
-    assert len(failure.stderr)<33000
+    assert len(failure.stderr)<=32768
+    for line in failure.stderr.decode("ascii").splitlines():
+        if line.startswith("cargo diagnostic: "):
+            assert isinstance(json.loads(line[len("cargo diagnostic: "):]),str)
+    failure=check_receipt("bounded-cargo-stderr",[],False,cargo_exit=45,cargo_stderr="한"*8000)
+    assert failure.returncode==45 and b"diagnostics truncated" in failure.stderr
+    assert len(failure.stderr)<=32768
+    for line in failure.stderr.decode("ascii").splitlines():
+        if line.startswith("cargo stderr: "):
+            assert isinstance(json.loads(line[len("cargo stderr: "):]),str)
     for name,bad_args in (
         ("missing-no-run", [x for x in expected_args if x!="--no-run"]),
         ("duplicate-no-run", [*expected_args,"--no-run"]),

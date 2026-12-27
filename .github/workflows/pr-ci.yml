@@ -269,7 +269,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I - +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json-render-diagnostics <<'PY'
+          python3 -I - +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json <<'PY'
           import json
           import os
           import subprocess
@@ -282,47 +282,76 @@ jobs:
           args = sys.argv[1:]
           expected = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
                       "--test", "eg52_architecture_probe", "--no-run",
-                      "--message-format=json-render-diagnostics"]
+                      "--message-format=json"]
           if args != expected:
               raise SystemExit("unsupported detached-probe compile invocation")
           command = ["cargo", *args]
           cargo_json = Path(os.environ["RUNNER_TEMP"]) / "eg52-detached-probe-cargo.json"
+          cargo_stderr = Path(os.environ["RUNNER_TEMP"]) / "eg52-detached-probe-cargo.stderr"
           start = time.monotonic()
-          with cargo_json.open("wb") as output:
-              result = subprocess.run(command, stdout=output, check=False)
+          with cargo_json.open("wb") as output, cargo_stderr.open("wb") as errors:
+              result = subprocess.run(command, stdout=output, stderr=errors, check=False)
           seconds = round(time.monotonic() - start, 3)
           print(f"CARGO_COMPILE_EXIT={result.returncode}", flush=True)
-          if result.returncode:
-              # Cargo emits rendered compiler diagnostics in JSON on stdout.
-              # Report bounded, inert text rather than lose the failure reason.
-              remaining = 32768
+
+          def diagnostic_lines():
+              # In plain JSON mode rustc's rendered diagnostics are in stdout;
+              # Cargo's own messages and pre-JSON failures remain on stderr.
               try:
                   with cargo_json.open(encoding="utf-8", errors="replace") as diagnostics:
                       for raw in diagnostics:
                           try:
                               row = json.loads(raw)
-                          except json.JSONDecodeError:
+                          except (ValueError, RecursionError):
                               continue
                           if not isinstance(row, dict) or row.get("reason") != "compiler-message":
                               continue
                           message = row.get("message")
-                          if not isinstance(message, dict) or not isinstance(message.get("rendered"), str):
-                              continue
-                          for line in message["rendered"].splitlines():
-                              chunk = line[:max(0, remaining)]
-                              # JSON quoting escapes control characters. Escape
-                              # runner workflow-command markers as inert text.
-                              rendered = json.dumps(chunk, ensure_ascii=True)
-                              rendered = rendered.replace("::", r"\u003a\u003a").replace("##[", r"\u0023\u0023[")
-                              print("cargo diagnostic: " + rendered, file=sys.stderr)
-                              remaining -= len(chunk) + 1
-                              if remaining <= 0:
-                                  break
-                          if remaining <= 0:
-                              print("cargo diagnostics truncated", file=sys.stderr)
-                              break
+                          if isinstance(message, dict) and isinstance(message.get("rendered"), str):
+                              for line in message["rendered"].splitlines():
+                                  yield "cargo diagnostic: ", line
               except OSError:
-                  print("cargo diagnostics unavailable", file=sys.stderr)
+                  yield "cargo diagnostic: ", "compiler JSON diagnostics unavailable"
+              try:
+                  with cargo_stderr.open(encoding="utf-8", errors="replace") as messages:
+                      for line in messages:
+                          yield "cargo stderr: ", line.rstrip("\r\n")
+              except OSError:
+                  yield "cargo stderr: ", "Cargo stderr unavailable"
+
+          def inert_line(prefix, line):
+              # Quote control characters and neutralize runner command markers.
+              rendered = json.dumps(line, ensure_ascii=True)
+              rendered = rendered.replace("::", r"\u003a\u003a").replace("##[", r"\u0023\u0023[")
+              return (prefix + rendered + "\n").encode("ascii")
+
+          def report_diagnostics():
+              # Bound actual emitted bytes, including line prefixes and the
+              # reserved truncation notice, without cutting a JSON escape.
+              notice = b"cargo diagnostics truncated\n"
+              remaining = 32768 - len(notice)
+              for prefix, line in diagnostic_lines():
+                  chunk = line[:remaining]
+                  encoded = inert_line(prefix, chunk)
+                  if len(chunk) != len(line) or len(encoded) > remaining:
+                      lo, hi = 0, len(chunk)
+                      while lo < hi:
+                          mid = (lo + hi + 1) // 2
+                          if len(inert_line(prefix, chunk[:mid])) <= remaining:
+                              lo = mid
+                          else:
+                              hi = mid - 1
+                      partial = inert_line(prefix, chunk[:lo])
+                      if len(partial) <= remaining:
+                          sys.stderr.buffer.write(partial)
+                      sys.stderr.buffer.write(notice)
+                      break
+                  sys.stderr.buffer.write(encoded)
+                  remaining -= len(encoded)
+              sys.stderr.buffer.flush()
+
+          report_diagnostics()
+          if result.returncode:
               raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
 
           root = Path.cwd().resolve()

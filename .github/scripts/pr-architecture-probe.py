@@ -90,6 +90,18 @@ def merge_tree_header(headers: list[bytes]) -> str:
     return trees[0]
 
 
+def regular_head_blob(repo: Path, head: str, path: str) -> str:
+    # Pass the validated commit and literal path separately rather than a
+    # constructed revision expression. Require one complete regular-blob row.
+    if not HEX.fullmatch(head) or not (PROBE.fullmatch(path) or DOC.fullmatch(path)):
+        raise ValueError("invalid head tree lookup")
+    entry = git(repo, "ls-tree", "--full-tree", "-z", head, "--", path)
+    match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t" + re.escape(path.encode("ascii")) + b"\0", entry)
+    if match is None:
+        raise ValueError("head path is not an exact regular blob")
+    return match.group(1).decode("ascii")
+
+
 def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: str) -> dict[str, str]:
     probe, doc = candidate(records)
     if len({base, head, merge}) != 3:
@@ -107,7 +119,7 @@ def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: st
     if {path: status for path, (status, _) in observed.items()} != records:
         raise ValueError("native merge differs from declared file inventory")
     for path in (probe, doc):
-        head_blob = git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}:{path}").decode("ascii").strip()
+        head_blob = regular_head_blob(repo, head, path)
         if head_blob != observed[path][1]:
             raise ValueError("probe/description merge composition drift")
     for path, max_bytes in ((probe, 256 * 1024), (doc, 1024 * 1024)):
