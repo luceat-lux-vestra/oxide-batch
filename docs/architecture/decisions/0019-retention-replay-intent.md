@@ -175,11 +175,20 @@ resolve uncertain commits before taking and verifying the pre-upgrade
 backup. Keep writers stopped through migration, read-only checks and
 upgrade acceptance. Reject incompatible schema versions at startup.
 Preserve existing rows and unique keys.
-Mark pre-upgrade rows explicitly as legacy during migration. Afterward,
-require a supported version and exactly 32 non-null digest bytes on every
-new insert. Enforce that distinction at the database boundary, including
-direct adapter writes. Restrict subsequent updates to the existing foreign
-key detachment. Test grants without committing application changes.
+
+Add `request_digest_version` and `request_digest` to
+`oxide_batch.ob_retention_action`. Mark pre-upgrade rows explicitly as
+legacy and leave their request digests absent. Require a supported version
+and exactly 32 non-null digest bytes on every new insert. Enforce that
+distinction at the database boundary, including direct adapter writes.
+Restrict subsequent updates to the existing foreign key detachment.
+Test grants without committing application changes.
+
+Extend `RetentionRecordDraft::from_durable` to accept either a legacy
+identity or a versioned request digest. Preserve that distinction in
+`RetentionRecord` and both repository readers. The upgraded
+`append_retention_action` must reject legacy drafts and persist the
+version and digest together for new rows.
 
 Before any writer resumes, including a canary, rollback may restore the
 verified pre-upgrade backup while writers remain stopped. Reconcile the
@@ -242,21 +251,25 @@ adapter, ledger promotion or archive capability follows from this decision.
   service receipt, a fresh audit read and an exact replay. Check the CLI
   projection separately so it cannot mask a service timestamp mismatch.
 - Verify that a fresh purge guard failure leaves no audit row or effect.
-  For the rejection cases below, use a test-only repository fixture to
-  build a `REJECTED` purge with `RetentionRecordDraft::from_durable`,
-  zero deletion counts and a valid batch bound. Commit it through
-  `append_retention_action` outside the service, using the appropriate
-  schema version. These fixtures test reads and migration only.
+  Use test-only fixtures outside the service for both `REJECTED` cases
+  below. Give each rejected row zero deletion counts and a valid batch bound.
 - Before migration, seed `APPLIED` and `REJECTED` purges with v1 plan
-  digests and no request digest. After migration, retry each legacy key
-  through the service and CLI with valid inputs. Both must yield
-  `OperationIdConflict` without disclosing a receipt or changing state.
-- Seed a post-upgrade `REJECTED` purge with the v1 plan digest and a
-  valid versioned request digest for the same selectors. When the
-  retry matches the digest and all surviving audit fields, verify
-  `Rejected` in the service and a guard rejection in the CLI. Changed
-  intent must yield `OperationIdConflict` without disclosing the receipt.
-  Neither retry may change state.
+  digests and no request digest. Use the pre-upgrade
+  `RetentionRecordDraft::from_durable` and `append_retention_action`
+  to commit the rejected row. After migration, verify both rows are
+  legacy and that a new insert marked as legacy fails.
+  Retry each key through the service and CLI with valid inputs. Both
+  must yield `OperationIdConflict` without disclosing a receipt or
+  changing state.
+- After migration, use the extended `RetentionRecordDraft::from_durable`
+  to build a `REJECTED` purge for a fresh operation ID. Supply the v1
+  plan digest and compute the [request digest](#identity) with that ID,
+  the matching review digest and the rest of the fixture request.
+  Commit it through the upgraded `append_retention_action`. Read it
+  back in a new transaction and verify the version and both digests.
+  An exact retry must return `Rejected` in the service and a guard
+  rejection in the CLI. Changed intent must yield `OperationIdConflict`
+  without disclosing the receipt. Neither retry may change state.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
