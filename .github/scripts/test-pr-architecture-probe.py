@@ -170,6 +170,27 @@ for name, headers in (
         raise AssertionError(name)
 
 
+def compare_native_tree_bytes(repo, base, merge, name):
+    # Preserve the old native commit-diff command as the independent comparator.
+    # Both invocations read exact objects from this disposable repository.
+    diff_args = (
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "--raw",
+        "--no-renames",
+        "--no-ext-diff",
+        "--abbrev=40",
+        "-z",
+    )
+    base_tree = run(repo, "rev-parse", f"{base}^{{tree}}")
+    merge_tree = run(repo, "rev-parse", f"{merge}^{{tree}}")
+    commit_bytes = M["git"](repo, *diff_args, base, merge)
+    tree_bytes = M["git"](repo, *diff_args, "--end-of-options", base_tree, merge_tree)
+    check(commit_bytes == tree_bytes, (name, "raw native tree diff drift"))
+    PASS.append(name)
+
+
 def native(repo, base, head, tree=None, parents=None):
     tree = tree or run(repo, "rev-parse", head + "^{tree}")
     pp = parents or [base, head]
@@ -216,6 +237,28 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
     h, m = head_with()
     revision = NativeRevision(base, h, m)
     assert_result("positive-native-exact", invoke(repo, revision))
+    compare_native_tree_bytes(repo, base, m, "root-base-tree-diff-parity")
+    empty_tree = run(repo, "mktree", stdin_data=b"")
+    empty_root = run(repo, "commit-tree", empty_tree, stdin_data=b"empty root\n")
+    compare_native_tree_bytes(repo, empty_root, h, "empty-root-tree-diff-parity")
+    base_tree = run(repo, "rev-parse", f"{base}^{{tree}}")
+    unchanged = native(repo, base, h, tree=base_tree)
+    compare_native_tree_bytes(repo, base, unchanged, "empty-tree-diff-parity")
+    assert_result(
+        "empty-tree-delta-rejected",
+        invoke(repo, NativeRevision(base, h, unchanged)),
+        False,
+    )
+    for name, pair in (
+        ("non-tree-base-rejected", (base, base_tree)),
+        ("non-tree-merge-rejected", (base_tree, m)),
+    ):
+        try:
+            M["merge_inventory"](repo, *pair)
+        except ValueError:
+            PASS.append(name)
+        else:
+            raise AssertionError(name)
     assert_result(
         "relative-spaced-repository-cwd",
         invoke(Path(os.path.relpath(repo, Path.cwd())), revision),
@@ -332,7 +375,25 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
         ("probe-executable", "executable", None),
     ]:
         hh, mm = head_with(probe_mode=probe_mode, doc_mode=doc_mode)
+        compare_native_tree_bytes(repo, base, mm, name + "-tree-diff-parity")
         assert_result(name, invoke(repo, NativeRevision(base, hh, mm)), False)
+    # Exercise an actual native rename, which --no-renames must enumerate as
+    # deletion/addition and the classifier must continue to reject.
+    reset()
+    write(repo, A, b"// isolated probe\n")
+    write(repo, D, b"# Purpose\n" + MARKER + b"\n")
+    run(repo, "mv", E, "docs/architecture/decisions/0007-renamed.md")
+    run(repo, "add", ".")
+    run(repo, "commit", "-qm", "rename fixture")
+    rename_head = run(repo, "rev-parse", "HEAD")
+    rename_merge = native(repo, base, rename_head)
+    reset()
+    compare_native_tree_bytes(repo, base, rename_merge, "rename-tree-diff-parity")
+    assert_result(
+        "actual-rename-tree-delta-rejected",
+        invoke(repo, NativeRevision(base, rename_head, rename_merge)),
+        False,
+    )
     hh, mm = head_with(changes={C: b"fn changed() {}\n"})
     assert_result(
         "actual-hidden-product-delta", invoke(repo, NativeRevision(base, hh, mm)), False
@@ -380,6 +441,7 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
     merged = native(repo, newbase, h, tree=tree)
     run(repo, "reset", "--hard", "HEAD")
     run(repo, "checkout", "-q", "--detach", newbase)
+    compare_native_tree_bytes(repo, newbase, merged, "advanced-base-tree-diff-parity")
     assert_result(
         "base-advanced-exact-merge", invoke(repo, NativeRevision(newbase, h, merged))
     )

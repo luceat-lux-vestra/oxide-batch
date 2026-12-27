@@ -62,7 +62,8 @@ def git(repo: Path, *args: str) -> bytes:
     if not repo.is_dir():
         raise NotADirectoryError("trusted repository directory is unavailable")
     return subprocess.check_output(
-        [str(Path(executable).absolute()), *args],
+        ["git", *args],
+        executable=str(Path(executable).absolute()),
         cwd=repo,
         stderr=subprocess.DEVNULL,
         timeout=30,
@@ -106,7 +107,17 @@ def parse_native_change(item: bytes, path_raw: bytes) -> tuple[str, tuple[str, s
     return path, (name, blob.decode("ascii"))
 
 
-def merge_inventory(repo: Path, base: str, merge: str) -> dict[str, tuple[str, str]]:
+def merge_inventory(
+    repo: Path, base_tree: str, merge_tree: str
+) -> dict[str, tuple[str, str]]:
+    # Compare the immutable tree objects from verified commit headers, not
+    # revision expressions supplied by the caller. Require actual tree type.
+    for tree in (base_tree, merge_tree):
+        if (
+            not HEX.fullmatch(tree)
+            or git(repo, "cat-file", "-t", tree).strip() != b"tree"
+        ):
+            raise ValueError("missing exact tree")
     data = git(
         repo,
         "diff-tree",
@@ -117,8 +128,9 @@ def merge_inventory(repo: Path, base: str, merge: str) -> dict[str, tuple[str, s
         "--no-ext-diff",
         "--abbrev=40",
         "-z",
-        base,
-        merge,
+        "--end-of-options",
+        base_tree,
+        merge_tree,
     )
     parts = data.split(b"\0")
     if parts[-1] or (len(parts) - 1) % 2:
@@ -136,7 +148,7 @@ def merge_tree_header(headers: list[bytes]) -> str:
     # Read the immutable commit's tree directly; no constructed revision argument.
     trees = [line[5:].decode("ascii") for line in headers if line.startswith(b"tree ")]
     if len(trees) != 1 or not HEX.fullmatch(trees[0]):
-        raise ValueError("invalid or ambiguous merge tree")
+        raise ValueError("invalid or ambiguous commit tree")
     return trees[0]
 
 
@@ -161,7 +173,8 @@ def qualify(
     probe, doc = candidate(records)
     if len({base, head, merge}) != 3:
         raise ValueError("distinct commit identities required")
-    commit(repo, base)
+    base_headers = commit(repo, base).split(b"\n\n", 1)[0].splitlines()
+    base_tree = merge_tree_header(base_headers)
     commit(repo, head)
     if git(repo, "rev-parse", "HEAD").decode("ascii").strip() != base:
         raise ValueError("trusted checkout must be exact base")
@@ -172,7 +185,7 @@ def qualify(
     ]
     if parents != [base, head]:
         raise ValueError("native merge parent mismatch")
-    observed = merge_inventory(repo, base, merge)
+    observed = merge_inventory(repo, base_tree, tree)
     if {path: status for path, (status, _) in observed.items()} != records:
         raise ValueError("native merge differs from declared file inventory")
     for path in (probe, doc):
