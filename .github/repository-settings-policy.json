@@ -426,5 +426,14 @@
       "expected": false,
       "rationale": "Do not require signatures until contributor/bot/release compatibility is proven."
     }
-  ]
+  ],
+  "actions": {
+    "patterns_allowed": [
+      "google/osv-scanner-action@*",
+      "aquasecurity/trivy-action@*",
+      "aquasecurity/setup-trivy@*",
+      "trufflesecurity/trufflehog@*",
+      "gitleaks/gitleaks-action@*"
+    ]
+  }
 }
