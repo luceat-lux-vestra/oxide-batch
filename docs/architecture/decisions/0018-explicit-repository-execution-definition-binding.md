@@ -54,34 +54,60 @@ its original binding.
    cannot establish absence. For stores that normalize JSON, validate the
    canonical input before storage and reconstruct canonical bytes using the
    shared codec on read. Never rely on database key order.
-3. Enforce one immutable digest per `(job_name, revision)` across instances.
-   Reusing a revision with a different digest is `DefinitionDrift` even
-   when that digest already exists under another revision. Multiple labels
-   can name the same digest. Persist each attempt's supplied revision and
-   exact manifest identity without relabeling earlier attempts.
-4. Apply the table below. Atomically persist the new attempt, its binding,
+3. Enforce one immutable digest per `(job_name, revision)` across instances
+   before applying the table. Reject any conflicting digest as
+   `DefinitionDrift`, including on first launch. For example, if `r1/A`
+   and `r2/B` exist for the job, requesting `r1/B` on a fresh instance
+   fails even though digest B is known. Multiple labels may name the same
+   digest.
+4. Only after checks 1–3 pass, apply the table below. Atomically persist
+   the new attempt, its supplied revision and exact manifest identity,
    ordinal, required parameters and any selected edge and transformed
    restart state. Preserve prior attempts, committed counters and effects.
-   Reject before user work. Prevent partial admission from becoming visible
-   even if a caller tries to commit after an error. Preserve separately
-   required operator rejection audits and ambiguous commit handling.
+   Reject invalid requests before user work. Prevent partial admission
+   from becoming visible even if a caller tries to commit after an error.
+   Preserve required operator rejection audits and ambiguous commit handling.
 
 | Eligible instance | Ordinary path | Explicit upgrade path |
 | --- | --- | --- |
-| No prior execution | Bind the supplied definition | Reject, no source exists |
+| No prior execution, revision unused for this job or bound to the supplied digest | Bind the supplied definition | Reject, no source exists |
 | Failed or stopped, same digest | Accept even under a new valid revision | Reject, no upgrade is needed |
 | Failed or stopped, different digest | Reject even if an edge is registered | Require the selected direct edge and all checks below |
 
 Ordinary first launch and exact restart must work with zero optional
 capabilities for the runnable-core tasklet. Other features keep their own
 requirements. An explicit upgrade requires `DefinitionRegistry`. Reject
-an unsupported request without falling back to strict admission. Verify the
-exact registered, directed edge from the checkpoint-producing definition
-to the requested target, including the source and target revisions. Require
-complete, injective mappings and bounded deterministic transforms under
-ADR-0004. Never infer an edge from a reverse or transitive path. Reject
-different-digest restart if either endpoint selects durable effects under
-[ADR-0017 §10](0017-canonical-compiled-plan-manifest-v1-reset.md#10-restart-semantics-remain-fail-closed).
+an unsupported request without falling back to strict admission.
+
+### Upgrade after a revision change
+
+Under the [M7 compatible restart contract](../m7-advanced-flow-scope-repeat-and-evolution.md#compatible-restart),
+the selected registered edge supplies the source revision for the entire
+upgrade. Match the requested upgrade to that immutable edge, including both
+endpoint revisions, fingerprints, upgrade key and revision, mappings and
+transform descriptors. Bind the new attempt to the exact target. Reject
+an ambiguous edge or a change to either endpoint label, even if the
+replacement label is registered for the same digest.
+
+Use the source **fingerprint** to check the latest eligible attempt and
+each committed input to the upgrade, including inherited node state. Retain each producer's
+original revision for audit. A label change alone cannot disqualify state
+or select a different edge. If an earlier upgrade materialized state,
+validate that state under its committed target definition. Reject any
+input whose effective fingerprint is missing or differs from the selected
+source. Never fall back to older state to obtain a match.
+
+For example, `r1/A` commits checkpoints for two nodes. A strict restart
+under `r3/A` updates only the first node and fails. The registered
+`r1/A → r4/B` edge can transform both the first node's latest checkpoint
+from `r3/A` and the second's from `r1/A`. The same edge applies if
+`r3/A` fails before updating either node. Replacing the registered source
+label with `r3` in the request still fails the exact edge check.
+
+Require complete, injective mappings and bounded deterministic transforms
+under ADR-0004. Never infer an edge from a reverse or transitive path.
+Reject different-digest restart if either endpoint selects durable effects
+under [ADR-0017 §10](0017-canonical-compiled-plan-manifest-v1-reset.md#10-restart-semantics-remain-fail-closed).
 A fork starts new lineage under [ADR-0013](0013-m7-advanced-flow-scope-repeat-and-evolution.md).
 
 ## Consequences
@@ -135,6 +161,11 @@ OxideBatch metadata only.
   Exercise both parameter forms, absent, stale, reversed and transitive-only
   edges and failed transforms. Inject failures after staging and check
   rollback, attempted commit after error and independent read-back.
+- Certify both [relabeled restart cases](#upgrade-after-a-revision-change)
+  with distinct per-node checkpoint values. Read back the transformed
+  values, selected edge and original attempt labels. Reject a substituted
+  source label and a mismatched inherited fingerprint separately, with
+  no new attempt or partial target state.
 - [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716) owns
   canonical v1 and binding. Verify identical bytes, digests and rejection
   sets across default and downstream `serde_json/preserve_order` builds.
