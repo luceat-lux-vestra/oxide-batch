@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Narrow, fail-closed eligibility for detached CLI architecture probes.
 
 This script must run from the trusted base; PR metadata is only a prefilter.
@@ -53,7 +52,7 @@ def git(repo: Path, *args: str) -> bytes:
 def commit(repo: Path, value: str) -> bytes:
     if not HEX.fullmatch(value) or git(repo, "cat-file", "-t", value).strip() != b"commit":
         raise ValueError("missing exact commit")
-    if git(repo, "rev-parse", value).decode("ascii").strip() != value:
+    if git(repo, "rev-parse", "--verify", "--end-of-options", value).decode("ascii").strip() != value:
         raise ValueError("commit identity mismatch")
     return git(repo, "cat-file", "-p", value)
 
@@ -83,6 +82,14 @@ def merge_inventory(repo: Path, base: str, merge: str) -> dict[str, tuple[str, s
         result[path] = (name, blob.decode("ascii"))
     return result
 
+def merge_tree_header(headers: list[bytes]) -> str:
+    # Read the immutable commit's tree directly; no constructed revision argument.
+    trees = [line[5:].decode("ascii") for line in headers if line.startswith(b"tree ")]
+    if len(trees) != 1 or not HEX.fullmatch(trees[0]):
+        raise ValueError("invalid or ambiguous merge tree")
+    return trees[0]
+
+
 def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: str) -> dict[str, str]:
     probe, doc = candidate(records)
     if len({base, head, merge}) != 3:
@@ -92,6 +99,7 @@ def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: st
     if git(repo, "rev-parse", "HEAD").decode("ascii").strip() != base:
         raise ValueError("trusted checkout must be exact base")
     headers = commit(repo, merge).split(b"\n\n", 1)[0].splitlines()
+    tree = merge_tree_header(headers)
     parents = [line[7:].decode("ascii") for line in headers if line.startswith(b"parent ")]
     if parents != [base, head]:
         raise ValueError("native merge parent mismatch")
@@ -99,7 +107,7 @@ def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: st
     if {path: status for path, (status, _) in observed.items()} != records:
         raise ValueError("native merge differs from declared file inventory")
     for path in (probe, doc):
-        head_blob = git(repo, "rev-parse", f"{head}:{path}").decode("ascii").strip()
+        head_blob = git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}:{path}").decode("ascii").strip()
         if head_blob != observed[path][1]:
             raise ValueError("probe/description merge composition drift")
     for path, max_bytes in ((probe, 256 * 1024), (doc, 1024 * 1024)):
@@ -109,9 +117,6 @@ def qualify(repo: Path, records: dict[str, str], base: str, head: str, merge: st
     description = git(repo, "cat-file", "blob", observed[doc][1])
     if description.splitlines().count(MARKER) != 1 or description.count(MARKER) != 1:
         raise ValueError("missing or ambiguous compile-target declaration")
-    tree = git(repo, "rev-parse", f"{merge}^{{tree}}").decode("ascii").strip()
-    if not HEX.fullmatch(tree):
-        raise ValueError("invalid merge tree")
     return {"path": probe, "blob": observed[probe][1], "tree": tree}
 
 def main() -> int:

@@ -51,6 +51,9 @@ native merge commit parents (base and head), its complete merge-to-base file
 inventory and blob modes, and source identity of both new files. Unexpected
 paths or campaign impact, an older base, fork/recovery branch, incomplete
 metadata, unavailable native objects, or uncertainty retain full Rust CI.
+The native-object fetch uses the current public repository without persisted
+credentials; a future private or inaccessible repository retains full Rust CI
+rather than introducing another credential path.
 The contract assumes these detached files are not product build inputs;
 a future product coupling to the directory requires review of this route.
 

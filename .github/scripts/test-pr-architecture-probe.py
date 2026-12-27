@@ -1,6 +1,13 @@
-#!/usr/bin/env python3
+import copy
+import json
+import os
+import runpy
+import shlex
+import subprocess
+import sys
+import tempfile
+import textwrap
 from pathlib import Path
-import subprocess, tempfile, runpy, os, sys, json
 
 S=Path(__file__).with_name("pr-architecture-probe.py")
 M=runpy.run_path(str(S)); PASS=[]
@@ -12,37 +19,60 @@ documentation=(S.resolve().parents[2]/"docs/engineering/actions-security.md").re
 if documentation.count(b"`"+MARKER+b"`") != 1:
     raise AssertionError("documented marker missing or ambiguous")
 PASS.append("documented-marker-contract")
-BASE_SCRIPT=S
 A="docs/architecture/spikes/0005-retention-replay.rs"
 D=A[:-3]+".md"
 E="docs/architecture/decisions/README.md"
 C="src/main.rs"
-def run(repo,*args,input=None):
+def run(repo,*args,stdin_data=None):
     e=os.environ.copy()
     e.update({"GIT_AUTHOR_NAME":"Scope fixture","GIT_AUTHOR_EMAIL":"scope@example.invalid","GIT_COMMITTER_NAME":"Scope fixture","GIT_COMMITTER_EMAIL":"scope@example.invalid"})
-    return subprocess.check_output(["git","-C",str(repo),*args],input=input,stderr=subprocess.DEVNULL,env=e).decode().strip()
+    return subprocess.check_output(["git","-C",str(repo),*args],input=stdin_data,stderr=subprocess.DEVNULL,env=e).decode().strip()
 def write(repo,path,content):
     p=repo/path; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(content)
 def record(items):
     return "".join(f"{s}\t{p}\t{prev}\n" for s,p,prev in items).encode()
 valid=[("added",A,""),("added",D,""),("modified",E,"")]
-def invoke(repo,base,head_sha,merge_sha,items=valid,**kwargs):
+def invoke(repo,base,head_sha,merge_sha,items=None,**kwargs):
+    items = list(valid) if items is None else items
     params={"repo-root":str(repo),"count":len(items),"event":"pull_request","base-ref":"main","repo":"test/repo","head-repo":"test/repo","base":base,"head":head_sha,"merge":merge_sha}
-    params.update(kwargs); args=[sys.executable,"-B",str(S)]
-    for k,v in params.items():
-        if k=="preflight":
-            if v: args+=["--preflight"]
-        else: args += ["--"+k,str(v)]
-    return json.loads(subprocess.check_output(args,input=record(items)))
+    if kwargs.keys() - (params.keys() | {"preflight"}):
+        raise AssertionError("unknown fixture option")
+    params.update(kwargs)
+    # Fixed option names and single-token values preserve deliberately invalid
+    # fixtures without permitting an override to add a process option.
+    argv=[sys.executable,"-B",str(S),
+          f"--repo-root={params['repo-root']}", f"--count={params['count']}",
+          f"--event={params['event']}", f"--base-ref={params['base-ref']}",
+          f"--repo={params['repo']}", f"--head-repo={params['head-repo']}",
+          f"--base={params['base']}", f"--head={params['head']}",
+          f"--merge={params['merge']}"]
+    if params.get("preflight",False):
+        argv.append("--preflight")
+    result=subprocess.run(argv,input=record(items),stdout=subprocess.PIPE,check=True,shell=False)
+    return json.loads(result.stdout)
 def assert_result(name,res,want=True):
     if bool(res)!=want: raise AssertionError((name,res,want))
     PASS.append(name)
+header = b"tree " + b"a"*40
+assert M["merge_tree_header"]([header]) == "a"*40
+PASS.append("exact-commit-tree-header")
+for name, headers in (
+    ("missing-commit-tree-header", [b"parent " + b"a"*40]),
+    ("malformed-commit-tree-header", [b"tree not-a-sha"]),
+    ("duplicate-commit-tree-header", [header, header]),
+):
+    try:
+        M["merge_tree_header"](headers)
+    except ValueError:
+        PASS.append(name)
+    else:
+        raise AssertionError(name)
 def native(repo,base,head,tree=None,parents=None):
     tree=tree or run(repo,"rev-parse",head+"^{tree}")
     pp=parents or [base,head]
     args=["commit-tree",tree]
     for p in pp: args+=["-p",p]
-    return run(repo,*args,input=b"merge fixture\n")
+    return run(repo,*args,stdin_data=b"merge fixture\n")
 with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
     repo=Path(tmp)
     run(repo,"init","-q")
@@ -69,6 +99,16 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-fixtures-") as tmp:
     positive=invoke(repo,base,h,m)
     assert positive=={"path":A,"blob":run(repo,"rev-parse",f"{h}:{A}"),"tree":run(repo,"rev-parse",f"{m}^{{tree}}")}
     PASS.append("positive-identity")
+    assert invoke(repo,base,h,m,preflight=True) == {"path":A}
+    PASS.append("fixed-options-preflight")
+    assert_result("option-like-fixture-value",invoke(repo,base,h,m,head="--preflight"),False)
+    try:
+        invoke(repo,base,h,m,unknown_fixture_option=True)
+    except AssertionError as error:
+        assert str(error) == "unknown fixture option"
+        PASS.append("unknown-fixture-option")
+    else:
+        raise AssertionError("fixture accepted an unknown process option")
     for name,key,value in [("fork","head-repo","other/repo"),("release","base-ref","release/0.7"),("merge-group","event","merge_group"),("push","event","push"),("invalid-sha","head","refs/heads/main"),("missing-object","merge","a"*40),("count-mismatch","count",10)]:
         assert_result(name,invoke(repo,base,h,m,**{key:value}),False)
     cases={
@@ -124,7 +164,6 @@ print("PASS",len(PASS),",".join(PASS))
 
 
 # Execute the actual checked-in aggregate Bash step, not a restatement of it.
-import textwrap
 root = Path(__file__).resolve().parents[2]
 source = (root / ".github/workflows/pr-ci.yml").read_text()
 gate = source.split("  direct-merge-gate:\n", 1)[1].split("        run: |\n", 1)[1]
@@ -152,7 +191,7 @@ docs = dict(full,DOCS_ONLY="true",RUST_RESULT="skipped",DEPENDENCY_RESULT="skipp
             EVIDENCE_IMPACT="false",SUPPLY_IMPACT="false",EVIDENCE_RESULT="skipped",SUPPLY_RESULT="skipped")
 gate_pass = []
 def check_gate(name, env, want):
-    res = subprocess.run(["bash"], input=shell.encode(), env=dict(os.environ, **env), capture_output=True)
+    res = subprocess.run(["bash"], input=shell.encode(), env=dict(os.environ, **env), capture_output=True,check=False)
     if (res.returncode == 0) != want:
         raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
     gate_pass.append(name)
@@ -187,7 +226,6 @@ print("GATE_PASS",len(gate_pass),",".join(gate_pass))
 job = source.split("  architecture-probe:\n",1)[1].split("  dependency:\n",1)[0]
 assert "      contents: read\n" in job and "persist-credentials: false" in job
 assert "actions/cache" not in job
-import shlex
 invocation_line = next(line for line in job.splitlines() if "python3 -I - +stable test" in line)
 argv = shlex.split(invocation_line.split(" <<'PY'",1)[0])[3:]
 expected_args = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
@@ -212,14 +250,14 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     args_record=rr/"args-record"
     a={"reason":"compiler-artifact","target":{"kind":["test"],"name":"eg52_architecture_probe","src_path":str(src)},"profile":{"test":True},"manifest_path":str(manifest),"executable":str(exe)}
     f={"reason":"build-finished","success":True}
-    import copy
-    def check_receipt(name,rows,want,args=expected_args,cargo_exit=0,expect_invoked=True):
+    def check_receipt(name,rows,want,args=None,cargo_exit=0,expect_invoked=True):
+        args=list(expected_args) if args is None else args
         args_record.unlink(missing_ok=True)
         ev=dict(os.environ,RUNNER_TEMP=str(rr),PROBE_TREE="a"*40,PROBE_BLOB="b"*40,
                 PATH=str(mock.parent)+os.pathsep+os.environ["PATH"],
                 MOCK_ARGS_RECORD=str(args_record),MOCK_CARGO_EXIT=str(cargo_exit),
                 MOCK_CARGO_JSON="".join(json.dumps(x)+"\n" for x in rows))
-        res=subprocess.run([sys.executable,"-I","-",*args],input=receipt.encode(),env=ev,cwd=rr,capture_output=True)
+        res=subprocess.run([sys.executable,"-I","-",*args],input=receipt.encode(),env=ev,cwd=rr,capture_output=True,check=False)
         if (res.returncode==0)!=want: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
         assert args_record.exists()==expect_invoked,(name,"Cargo invoked unexpectedly or missing")
         if expect_invoked:
@@ -232,6 +270,7 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
         else:
             assert b'"scope": "exact_detached_probe_compile_only"' not in res.stdout,name
         receipt_pass.append(name)
+        return res
     check_receipt("named-test-artifact", [a,f],True)
     for name,field,val in (
         ("wrong-kind","target.kind",["bin"]),("wrong-name","target.name","different"),
@@ -252,6 +291,15 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-receipt-") as td:
     check_receipt("failed-finish",[a,dict(f,success=False)],False)
     check_receipt("duplicate-finish",[a,f,f],False)
     check_receipt("cargo-nonzero",[a,f],False,cargo_exit=17)
+    diagnostic={"reason":"compiler-message","message":{"rendered":"error: mismatched types\nfixture :: marker ##[ text"}}
+    failure=check_receipt("cargo-diagnostics-on-failure",[diagnostic,"non-object",{"reason":"compiler-message"},f],False,cargo_exit=42)
+    assert failure.returncode==42
+    assert b"error: mismatched types" in failure.stderr and b"fixture " in failure.stderr
+    assert b"::" not in failure.stderr and b"##[" not in failure.stderr
+    long_diagnostic={"reason":"compiler-message","message":{"rendered":"x"*32769}}
+    failure=check_receipt("bounded-cargo-diagnostics",[long_diagnostic,f],False,cargo_exit=43)
+    assert failure.returncode==43 and b"diagnostics truncated" in failure.stderr
+    assert len(failure.stderr)<33000
     for name,bad_args in (
         ("missing-no-run", [x for x in expected_args if x!="--no-run"]),
         ("duplicate-no-run", [*expected_args,"--no-run"]),
@@ -263,7 +311,6 @@ print("RECEIPT_PASS",len(receipt_pass),",".join(receipt_pass))
 
 # Exercise the actual scope step, including native fetch and outputs, against
 # a local fixture Git origin and deterministic PR API replies. No network.
-import shutil
 scope_step=source.split("      - name: Classify merge-time authority from trusted base\n",1)[1].split("      - name: Classify selective CodeQL runtime",1)[0]
 scope_shell=textwrap.dedent(scope_step.split("        run: |\n",1)[1])
 subprocess.run(["bash","-n"],input=scope_shell.encode(),check=True)
@@ -306,7 +353,8 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-scope-shell-") as td:
     old_h,old_m=fixture_head(oldbase)
     wrong_m=native(origin,base,h,parents=[h,base]); run(origin,"update-ref","refs/heads/wrong-parents",wrong_m)
     run(work,"clone","-q","--no-hardlinks",str(origin),".trusted-base")
-    def scope_case(name,b,hh,mm,items=valid,route=False,env_extra=None,count=None,scope_ok=True):
+    def scope_case(name,b,hh,mm,items=None,route=False,env_extra=None,count=None,scope_ok=True):
+        items=list(valid) if items is None else items
         trusted=work/".trusted-base"
         run(trusted,"checkout","-q","--detach",b)
         out=work/"output"; out.write_text("")
@@ -318,7 +366,7 @@ with tempfile.TemporaryDirectory(prefix="oxide-probe-scope-shell-") as td:
                 MERGE_SHA=mm,PR_NUMBER="123",TRUSTED_CHECKOUT="success",
                 GITHUB_REPOSITORY="test/repo",GITHUB_EVENT_NAME="pull_request",GITHUB_OUTPUT=str(out))
         ev.update(env_extra or {})
-        res=subprocess.run(["bash"],cwd=work,input=scope_shell.encode(),env=ev,capture_output=True)
+        res=subprocess.run(["bash"],cwd=work,input=scope_shell.encode(),env=ev,capture_output=True,check=False)
         if (res.returncode==0)!=scope_ok: raise AssertionError((name,res.returncode,res.stdout.decode(),res.stderr.decode()))
         outputs=dict(line.split("=",1) for line in out.read_text().splitlines())
         assert outputs["architecture_probe_only"]==("true" if route else "false"),(name,outputs,res.stderr.decode())

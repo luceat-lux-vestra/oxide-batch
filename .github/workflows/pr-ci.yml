@@ -293,6 +293,36 @@ jobs:
           seconds = round(time.monotonic() - start, 3)
           print(f"CARGO_COMPILE_EXIT={result.returncode}", flush=True)
           if result.returncode:
+              # Cargo emits rendered compiler diagnostics in JSON on stdout.
+              # Report bounded, inert text rather than lose the failure reason.
+              remaining = 32768
+              try:
+                  with cargo_json.open(encoding="utf-8", errors="replace") as diagnostics:
+                      for raw in diagnostics:
+                          try:
+                              row = json.loads(raw)
+                          except json.JSONDecodeError:
+                              continue
+                          if not isinstance(row, dict) or row.get("reason") != "compiler-message":
+                              continue
+                          message = row.get("message")
+                          if not isinstance(message, dict) or not isinstance(message.get("rendered"), str):
+                              continue
+                          for line in message["rendered"].splitlines():
+                              chunk = line[:max(0, remaining)]
+                              # JSON quoting escapes control characters. Escape
+                              # runner workflow-command markers as inert text.
+                              rendered = json.dumps(chunk, ensure_ascii=True)
+                              rendered = rendered.replace("::", r"\u003a\u003a").replace("##[", r"\u0023\u0023[")
+                              print("cargo diagnostic: " + rendered, file=sys.stderr)
+                              remaining -= len(chunk) + 1
+                              if remaining <= 0:
+                                  break
+                          if remaining <= 0:
+                              print("cargo diagnostics truncated", file=sys.stderr)
+                              break
+              except OSError:
+                  print("cargo diagnostics unavailable", file=sys.stderr)
               raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
 
           root = Path.cwd().resolve()
