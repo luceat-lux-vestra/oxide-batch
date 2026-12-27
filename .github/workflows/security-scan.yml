@@ -76,7 +76,8 @@ jobs:
       # CLI directly, not gitleaks-action: the action discovers PR commits with one
       # unpaginated API request, so commits past the first 30 go unscanned, and it
       # uploads a SARIF artifact unless separately disabled. The exact event
-      # base..head range covers every commit; schedule/manual scans full history.
+      # base..head range covers every commit; schedule/manual scans full
+      # history across all fetched refs (--full-history --all).
       # Image digest-pinned (v8.30.1); bump tag+digest together. No artifact:
       # findings land only in the job summary below, redacted.
       - name: Gitleaks (advisory)
@@ -91,7 +92,7 @@ jobs:
           elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             range="$PUSH_BEFORE_SHA..$GITHUB_SHA"
           else
-            range="HEAD"
+            range="--full-history --all"
           fi
           echo "gitleaks range: $range"
           docker run --rm --network none --cap-drop ALL \
