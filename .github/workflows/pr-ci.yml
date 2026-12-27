@@ -25,6 +25,10 @@ jobs:
       classification_outcome: ${{ steps.classify.outcome }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
       scanner_maintenance_only: ${{ steps.classify.outputs.scanner_maintenance_only }}
+      architecture_probe_only: ${{ steps.classify.outputs.architecture_probe_only }}
+      architecture_probe_path: ${{ steps.classify.outputs.architecture_probe_path }}
+      architecture_probe_blob: ${{ steps.classify.outputs.architecture_probe_blob }}
+      architecture_probe_tree: ${{ steps.classify.outputs.architecture_probe_tree }}
       supply_chain_impact: ${{ steps.classify.outputs.supply_chain_impact }}
       evidence_impact: ${{ steps.classify.outputs.evidence_impact }}
       direct_workflows: ${{ steps.classify.outputs.direct_workflows }}
@@ -48,6 +52,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          MERGE_SHA: ${{ github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           TRUSTED_CHECKOUT: ${{ steps.trusted-base.outcome }}
         shell: bash
@@ -55,6 +62,10 @@ jobs:
           {
             echo 'docs_only=false'
             echo 'scanner_maintenance_only=false'
+            echo 'architecture_probe_only=false'
+            echo 'architecture_probe_path='
+            echo 'architecture_probe_blob='
+            echo 'architecture_probe_tree='
             echo 'supply_chain_impact=true'
             echo 'evidence_impact=true'
             echo 'direct_workflows=[]'
@@ -119,7 +130,38 @@ jobs:
             fi
           fi
 
+          # Detached executable architecture evidence is not Markdown-only.
+          # Its separate route is available only after the exact protected base
+          # contains the classifier and the immutable merge-tree proof succeeds.
+          architecture_probe_only=false
+          architecture_probe_path=
+          architecture_probe_blob=
+          architecture_probe_tree=
+          probe_classifier=.trusted-base/.github/scripts/pr-architecture-probe.py
+          if [ "$docs_only" = "false" ] && [ "$scanner_maintenance_only" = "false" ] \
+            && jq -e '.affected_campaign_workflows == []' <<<"$classification" >/dev/null \
+            && [ -f "$probe_classifier" ]; then
+            probe_args=(--repo-root .trusted-base --count "$expected_count"
+              --event "$GITHUB_EVENT_NAME" --base-ref "$BASE_REF"
+              --repo "$GITHUB_REPOSITORY" --head-repo "$HEAD_REPO"
+              --base "$BASE_SHA" --head "$HEAD_SHA" --merge "$MERGE_SHA")
+            if preflight="$(python3 "$probe_classifier" "${probe_args[@]}" --preflight <"$changed_file_records")" \
+              && jq -e 'type == "object" and keys == ["path"]' <<<"$preflight" >/dev/null \
+              && timeout 60s git -C .trusted-base fetch --no-tags --depth=1 origin "$HEAD_SHA" "$MERGE_SHA" \
+              && qualification="$(python3 "$probe_classifier" "${probe_args[@]}" <"$changed_file_records")" \
+              && jq -e 'type == "object" and keys == ["blob","path","tree"] and (.path | type == "string") and (.blob | test("^[0-9a-f]{40}$")) and (.tree | test("^[0-9a-f]{40}$"))' <<<"$qualification" >/dev/null; then
+              architecture_probe_only=true
+              architecture_probe_path="$(jq -er '.path' <<<"$qualification")"
+              architecture_probe_blob="$(jq -er '.blob' <<<"$qualification")"
+              architecture_probe_tree="$(jq -er '.tree' <<<"$qualification")"
+            fi
+          fi
+
           {
+            echo "architecture_probe_only=$architecture_probe_only"
+            echo "architecture_probe_path=$architecture_probe_path"
+            echo "architecture_probe_blob=$architecture_probe_blob"
+            echo "architecture_probe_tree=$architecture_probe_tree"
             echo "scanner_maintenance_only=$scanner_maintenance_only"
             echo "docs_only=$docs_only"
             echo "supply_chain_impact=$supply_chain_impact"
@@ -166,11 +208,188 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
   rust:
     needs: scope
-    if: ${{ (needs.scope.outputs.classification_outcome != 'success' || (needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.scanner_maintenance_only != 'true')) }}
+    if: ${{ (needs.scope.outputs.classification_outcome != 'success' || (needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.scanner_maintenance_only != 'true' && needs.scope.outputs.architecture_probe_only != 'true')) }}
     uses: $/.github/workflows/ci.yml
     permissions:
       actions: read # Reuse canonical exact-SHA Fast evidence in the called Rust authority.
       contents: read
+
+  architecture-probe:
+    name: Detached architecture probe compile
+    needs: scope
+    if: ${{ needs.scope.outputs.classification_outcome == 'success' && needs.scope.outputs.architecture_probe_only == 'true' }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact native PR merge tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact merge tree and copy detached CLI integration probe
+        env:
+          MERGE_SHA: ${{ github.sha }}
+          PROBE_PATH: ${{ needs.scope.outputs.architecture_probe_path }}
+          PROBE_BLOB: ${{ needs.scope.outputs.architecture_probe_blob }}
+          PROBE_TREE: ${{ needs.scope.outputs.architecture_probe_tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          [[ "$PROBE_BLOB" =~ ^[0-9a-f]{40}$ && "$PROBE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PROBE_PATH" =~ ^docs/architecture/spikes/[0-9]{4}-[a-z0-9]+(-[a-z0-9]+)*\.rs$ ]]
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PROBE_TREE"
+          test -f "$PROBE_PATH"
+          test ! -L "$PROBE_PATH"
+          test "$(git hash-object --no-filters -- "$PROBE_PATH")" = "$PROBE_BLOB"
+          test "$(git ls-tree HEAD -- "$PROBE_PATH" | cut -d' ' -f1)" = 100644
+          test -z "$(git status --porcelain)"
+          destination=crates/oxide-batch-cli/tests/eg52_architecture_probe.rs
+          test ! -e "$destination"
+          test ! -L "$destination"
+          cp -- "$PROBE_PATH" "$destination"
+          cmp -- "$PROBE_PATH" "$destination"
+
+      - name: Resolve latest Rust Stable
+        shell: bash
+        run: bash .github/scripts/ensure-stable-rust.sh
+
+      - name: Compile named integration probe without executing it
+        env:
+          PROBE_PATH: ${{ needs.scope.outputs.architecture_probe_path }}
+          PROBE_BLOB: ${{ needs.scope.outputs.architecture_probe_blob }}
+          PROBE_TREE: ${{ needs.scope.outputs.architecture_probe_tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - +stable test --locked -p oxide-batch-cli --test eg52_architecture_probe --no-run --message-format=json <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          # Validate before invoking Cargo, then use the same argument vector
+          # for the actual process and the receipt. Never run the test binary.
+          args = sys.argv[1:]
+          expected = ["+stable", "test", "--locked", "-p", "oxide-batch-cli",
+                      "--test", "eg52_architecture_probe", "--no-run",
+                      "--message-format=json"]
+          if args != expected:
+              raise SystemExit("unsupported detached-probe compile invocation")
+          command = ["cargo", *args]
+          cargo_json = Path(os.environ["RUNNER_TEMP"]) / "eg52-detached-probe-cargo.json"
+          cargo_stderr = Path(os.environ["RUNNER_TEMP"]) / "eg52-detached-probe-cargo.stderr"
+          start = time.monotonic()
+          with cargo_json.open("wb") as output, cargo_stderr.open("wb") as errors:
+              result = subprocess.run(command, stdout=output, stderr=errors, check=False)
+          seconds = round(time.monotonic() - start, 3)
+          print(f"CARGO_COMPILE_EXIT={result.returncode}", flush=True)
+
+          def diagnostic_lines():
+              # In plain JSON mode rustc's rendered diagnostics are in stdout;
+              # Cargo's own messages and pre-JSON failures remain on stderr.
+              try:
+                  with cargo_json.open(encoding="utf-8", errors="replace") as diagnostics:
+                      for raw in diagnostics:
+                          try:
+                              row = json.loads(raw)
+                          except (ValueError, RecursionError):
+                              continue
+                          if not isinstance(row, dict) or row.get("reason") != "compiler-message":
+                              continue
+                          message = row.get("message")
+                          if isinstance(message, dict) and isinstance(message.get("rendered"), str):
+                              for line in message["rendered"].splitlines():
+                                  yield "cargo diagnostic: ", line
+              except OSError:
+                  yield "cargo diagnostic: ", "compiler JSON diagnostics unavailable"
+              try:
+                  with cargo_stderr.open(encoding="utf-8", errors="replace") as messages:
+                      for line in messages:
+                          yield "cargo stderr: ", line.rstrip("\r\n")
+              except OSError:
+                  yield "cargo stderr: ", "Cargo stderr unavailable"
+
+          def inert_line(prefix, line):
+              # Quote control characters and neutralize runner command markers.
+              rendered = json.dumps(line, ensure_ascii=True)
+              rendered = rendered.replace("::", r"\u003a\u003a").replace("##[", r"\u0023\u0023[")
+              return (prefix + rendered + "\n").encode("ascii")
+
+          def report_diagnostics():
+              # Bound actual emitted bytes, including line prefixes and the
+              # reserved truncation notice, without cutting a JSON escape.
+              notice = b"cargo diagnostics truncated\n"
+              remaining = 32768 - len(notice)
+              for prefix, line in diagnostic_lines():
+                  chunk = line[:remaining]
+                  encoded = inert_line(prefix, chunk)
+                  if len(chunk) != len(line) or len(encoded) > remaining:
+                      lo, hi = 0, len(chunk)
+                      while lo < hi:
+                          mid = (lo + hi + 1) // 2
+                          if len(inert_line(prefix, chunk[:mid])) <= remaining:
+                              lo = mid
+                          else:
+                              hi = mid - 1
+                      partial = inert_line(prefix, chunk[:lo])
+                      if len(partial) <= remaining:
+                          sys.stderr.buffer.write(partial)
+                      sys.stderr.buffer.write(notice)
+                      break
+                  sys.stderr.buffer.write(encoded)
+                  remaining -= len(encoded)
+              sys.stderr.buffer.flush()
+
+          report_diagnostics()
+          if result.returncode:
+              raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
+
+          root = Path.cwd().resolve()
+          src = root / "crates/oxide-batch-cli/tests/eg52_architecture_probe.rs"
+          manifest = root / "crates/oxide-batch-cli/Cargo.toml"
+          target_root = (root / "target").resolve()
+          rows = [json.loads(line) for line in cargo_json.read_text().splitlines()]
+          artifacts = [
+              row for row in rows
+              if row.get("reason") == "compiler-artifact"
+              and row.get("target", {}).get("kind") == ["test"]
+              and row.get("target", {}).get("name") == "eg52_architecture_probe"
+          ]
+          assert len(artifacts) == 1, "named test executable proof missing/ambiguous"
+          a = artifacts[0]
+          assert a["profile"]["test"] is True and a["executable"]
+          assert Path(a["target"]["src_path"]).resolve() == src
+          assert Path(a["manifest_path"]).resolve() == manifest
+          executable = Path(a["executable"])
+          assert executable.is_file() and not executable.is_symlink()
+          assert executable.resolve().is_relative_to(target_root)
+          finishes = [row for row in rows if row.get("reason") == "build-finished"]
+          assert len(finishes) == 1 and finishes[0].get("success") is True
+          print(json.dumps({
+              "scope": "exact_detached_probe_compile_only",
+              "merge_tree": os.environ["PROBE_TREE"],
+              "probe_blob": os.environ["PROBE_BLOB"],
+              "target": a["target"]["name"],
+              "target_kind": a["target"]["kind"],
+              "profile_test": a["profile"]["test"],
+              "artifact_bytes": executable.stat().st_size,
+              "compile_wall_seconds": seconds,
+              "cargo_invocation": command,
+              "cargo_no_run": "--no-run" in args,
+          }, sort_keys=True))
+          PY
+          cmp -- "$PROBE_PATH" crates/oxide-batch-cli/tests/eg52_architecture_probe.rs
+          git diff --exit-code HEAD
 
   dependency:
     needs: scope
@@ -321,6 +540,7 @@ jobs:
     needs:
       - scope
       - rust
+      - architecture-probe
       - dependency
       - evidence
       - supply
@@ -349,6 +569,8 @@ jobs:
           CLASSIFICATION_OUTCOME: ${{ needs.scope.outputs.classification_outcome }}
           DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
           SCANNER_MAINTENANCE_ONLY: ${{ needs.scope.outputs.scanner_maintenance_only }}
+          ARCHITECTURE_PROBE_ONLY: ${{ needs.scope.outputs.architecture_probe_only }}
+          ARCHITECTURE_PROBE_RESULT: ${{ needs.architecture-probe.result }}
           EVIDENCE_IMPACT: ${{ needs.scope.outputs.evidence_impact }}
           SUPPLY_IMPACT: ${{ needs.scope.outputs.supply_chain_impact }}
           DIRECT_WORKFLOWS: ${{ needs.scope.outputs.direct_workflows }}
@@ -444,6 +666,19 @@ jobs:
           require_campaign ".github/workflows/m6-conformance.yml" "$CAMPAIGN_M6_CONFORMANCE_RESULT"
           require_campaign ".github/workflows/m5-resource-bounds.yml" "$CAMPAIGN_RESOURCE_BOUNDS_RESULT"
 
+          case "$ARCHITECTURE_PROBE_ONLY" in
+            true)
+              test "$DOCS_ONLY" = "false"
+              test "$SCANNER_MAINTENANCE_ONLY" = "false"
+              test "$EVIDENCE_IMPACT" = "true"
+              test "$SUPPLY_IMPACT" = "true"
+              test "$DIRECT_WORKFLOWS" = "[]"
+              require_success architecture-probe "$ARCHITECTURE_PROBE_RESULT"
+              ;;
+            false) require_skipped architecture-probe "$ARCHITECTURE_PROBE_RESULT" ;;
+            *) echo "::error::Invalid architecture probe classification." >&2; exit 1 ;;
+          esac
+
           case "$SCANNER_MAINTENANCE_ONLY" in
             true)
               test "$DOCS_ONLY" = "false"
@@ -457,6 +692,9 @@ jobs:
               if [ "$DOCS_ONLY" = "true" ]; then
                 require_skipped rust "$RUST_RESULT"
                 require_skipped dependency "$DEPENDENCY_RESULT"
+              elif [ "$ARCHITECTURE_PROBE_ONLY" = "true" ]; then
+                require_skipped rust "$RUST_RESULT"
+                require_success dependency "$DEPENDENCY_RESULT"
               else
                 require_success rust "$RUST_RESULT"
                 require_success dependency "$DEPENDENCY_RESULT"
