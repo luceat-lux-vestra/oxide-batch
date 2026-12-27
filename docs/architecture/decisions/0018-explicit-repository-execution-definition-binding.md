@@ -1,0 +1,153 @@
+# ADR-0018: Bind every execution attempt to its exact definition
+
+- **State:** Proposed
+- **Date:** 2026-12-12, revised 2026-12-27
+- **Owners:** repository, runtime, adapter certification and release maintainers
+- **Decider:** project owner
+- **Work item:** [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716)
+- **Extends:** [ADR-0004](0004-job-definition-restart-compatibility.md) and
+  [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md)
+- **Changes on acceptance:** only the definition-free part of the bootstrap
+  contract in [Gate A](../../project/m8-gate-a-repository-portability.md#core-repository-certification)
+  and the [repository model](../repository-and-transaction-model.md).
+  Existing certification and support obligations remain.
+
+## Context
+
+A direct caller of [the repository port](../../../crates/oxide-batch-repository/src/repository.rs)
+can create a restartable attempt with only an instance ID. Memory and
+PostgreSQL substitute a legacy definition with no job name. MySQL/MariaDB,
+SQLite, SQL Server and MongoDB can omit the reference. Neither representation
+identifies the plan that produced the checkpoint. The primitive and
+checkpoint/context certification suites exercise this path.
+
+Even the explicit path needs two separate checks. A revision identifies
+which definition the application supplied. The canonical digest decides
+whether the checkpoint can be reused. [Spike 0006](../spikes/0006-execution-binding.md)
+examines both and tests whether an upgrade can create a first attempt.
+The [pre-M8 review](../../project/pre-m8-resumption-review.md) also found
+that dependency features can change the manifest bytes. A single canonical
+codec under ADR-0017 is a prerequisite for comparing digests across builds.
+
+## Proposed decision
+
+At the next pre-1.0 minor reset, remove
+`RepositoryUnitOfWork::create_job_execution(instance_id)`. Keep
+`create_job_execution_with_definition(instance_id, definition)` as the
+ordinary path. Retain the explicit upgrade path and the parameter-bearing
+forms of both methods for adapters that support them. Require the same
+binding whenever operator actions, fork targets or nested child creation
+and continuation admit an attempt. Reusing a completed child must preserve
+its original binding.
+
+### Admission in one unit of work
+
+1. Serialize admission for the logical instance. Establish lifecycle
+   eligibility before comparing definitions. Reject completed and abandoned
+   instances. Never restart an active, orphaned or unknown attempt through
+   this path. Preserve ownership, recovery, restart policy and start limits.
+2. Validate the proposed definition, any existing binding it would reuse
+   and the prior definition needed for restart. Require an exact job-name
+   match, a valid revision, supported grammar, canonical manifest and
+   matching recomputed digest. Reject missing, null, dangling, malformed,
+   wrong-job and legacy bindings before lifecycle mutation. A failed read
+   cannot establish absence. For stores that normalize JSON, validate the
+   canonical input before storage and reconstruct canonical bytes using the
+   shared codec on read. Never rely on database key order.
+3. Enforce one immutable digest per `(job_name, revision)` across instances.
+   Reusing a revision with a different digest is `DefinitionDrift` even
+   when that digest already exists under another revision. Multiple labels
+   can name the same digest. Persist each attempt's supplied revision and
+   exact manifest identity without relabeling earlier attempts.
+4. Apply the table below. Atomically persist the new attempt, its binding,
+   ordinal, required parameters and any selected edge and transformed
+   restart state. Preserve prior attempts, committed counters and effects.
+   Reject before user work. Prevent partial admission from becoming visible
+   even if a caller tries to commit after an error. Preserve separately
+   required operator rejection audits and ambiguous commit handling.
+
+| Eligible instance | Ordinary path | Explicit upgrade path |
+| --- | --- | --- |
+| No prior execution | Bind the supplied definition | Reject, no source exists |
+| Failed or stopped, same digest | Accept even under a new valid revision | Reject, no upgrade is needed |
+| Failed or stopped, different digest | Reject even if an edge is registered | Require the selected direct edge and all checks below |
+
+Ordinary first launch and exact restart must work with zero optional
+capabilities for the runnable-core tasklet. Other features keep their own
+requirements. An explicit upgrade requires `DefinitionRegistry`. Reject
+an unsupported request without falling back to strict admission. Verify the
+exact registered, directed edge from the checkpoint-producing definition
+to the requested target, including the source and target revisions. Require
+complete, injective mappings and bounded deterministic transforms under
+ADR-0004. Never infer an edge from a reverse or transitive path. Reject
+different-digest restart if either endpoint selects durable effects under
+[ADR-0017 §10](0017-canonical-compiled-plan-manifest-v1-reset.md#10-restart-semantics-remain-fail-closed).
+A fork starts new lineage under [ADR-0013](0013-m7-advanced-flow-scope-repeat-and-evolution.md).
+
+## Consequences
+
+The bootstrap API break affects direct consumers, test doubles and
+certification. Replace the primitive and its adapter fallbacks together.
+Use real definitions compiled for the scenario's job and steps. Retire the
+legacy constructor and special execution parser paths at cutover. Recognize
+historical roots only to report explicit rejection. There is no migration
+edge from an old manifest, fabricated backfill or automatic deployment reset.
+
+Review storage separately before implementation. In particular, PostgreSQL's
+[initial schema](../../../crates/oxide-batch/migrations/0001_initial_metadata.sql)
+requires a definition reference but also makes each job's digest unique.
+The current single revision on that row cannot represent two labels for one
+digest. A change to uniqueness alone would leave row-ID comparisons and
+digest-only lookups ambiguous. Account for those consumers, upgrade edges
+and prior references together. Review nullable relational references and
+MongoDB document validation as well. Any necessary schema or validator
+change requires its own decision and migration, restore and mixed-version
+evidence. Preserve released migration bytes. The preview reset applies to
+OxideBatch metadata only.
+
+## Alternatives considered
+
+- Removing only the memory fallback leaves other adapters able to admit
+  unbound attempts.
+- A forwarding shim or synthetic plan would attribute restart semantics
+  to callers that never supplied them.
+- Requiring the full named registry for strict admission would exclude
+  runnable-core repositories that can persist exact definitions.
+- Renaming both explicit methods or splitting the transaction port adds
+  API churn without improving the binding guarantee.
+
+## Validation before implementation can close
+
+- Inventory implementations, qualified calls, wrappers, fixtures, manual
+  manifests, schema writers and readers, public snapshots and examples on
+  the actual implementation tree. Compile every affected feature combination.
+- Run primitive, runnable-core and applicable checkpoint/context suites
+  across memory and the five database adapter families. Preserve separate
+  MySQL and MariaDB evidence. Retain concurrency, rollback, recovery and
+  crash assertions. Alongside masking capabilities, instrument optional
+  registry operations to detect accidental calls by ordinary launch.
+- Read committed attempts in a fresh unit. Check both labels after an
+  equal-digest restart, reject later drift of either label on another
+  instance, and race conflicting first uses of a revision. Verify lifecycle
+  precedence when drift and terminal state coincide. Invalid bindings and
+  rejected upgrades must leave zero new attempts and unchanged prior state.
+- On capable adapters run the [upgrade contract](../../../crates/oxide-batch-test/src/certification/mod.rs).
+  Exercise both parameter forms, absent, stale, reversed and transitive-only
+  edges and failed transforms. Inject failures after staging and check
+  rollback, attempted commit after error and independent read-back.
+- [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716) owns
+  canonical v1 and binding. Verify identical bytes, digests and rejection
+  sets across default and downstream `serde_json/preserve_order` builds.
+  [#715](https://github.com/luceat-lux-vestra/oxide-batch/issues/715) owns
+  the durable-effect projection and its additional rejection tests. Both
+  are required for M8 release qualification.
+- Update the repository and certification contracts, compatibility ledger,
+  public API snapshots, changelog, support and upgrade guidance with the
+  cutover. Require real database results, exact-candidate review and native
+  CI before claiming implementation. This proposal grants no support tier.
+
+## Revisit triggers
+
+Revisit if an adapter cannot bind and validate the attempt atomically, if
+the supported upgrade model changes, or if the preview reset acquires a
+requirement to preserve historical executions.
