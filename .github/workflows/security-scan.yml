@@ -271,22 +271,50 @@ jobs:
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo" -v "$report_dir:/report" \
             "$image" \
-            git --redact --no-banner \
+            git --redact --no-banner --no-color \
               --report-format sarif --report-path /report/gitleaks.sarif \
               --log-opts="--diff-merges=first-parent $range" /repo \
             > "$report_dir/gitleaks.log" 2>&1 || status=$?
-          # Gitleaks can exit 0 with empty SARIF when Git traversal hits a
-          # missing historical object. Diagnostics stay in gitleaks.log
-          # (never printed or summarized: they may be secret-adjacent);
-          # a traversal failure marks the scan incomplete, not zero.
-          # Match Git revision/traversal errors only: a bare "fatal:" or
-          # "unable to read" from an unrelated warning must not hide a
-          # completed scan's findings behind an incomplete label.
-          if grep -Eiq '(fatal|error):.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)' "$report_dir/gitleaks.log"; then
-            echo "incomplete-traversal" > "$report_dir/gitleaks.exit"
-            echo "gitleaks scan incomplete: git traversal failure (diagnostics withheld)"
-            exit 1
-          fi
+          # Pinned v8.30.1 logs non-benign Git stderr as ERR [git], but
+          # the fragment callback may absorb the error and still exit 0/1.
+          # Match its explicit incomplete markers and prior specific traversal
+          # diagnostics, not generic warnings or remote-link-only errors.
+          # Never print the raw diagnostic log, which may be secret-adjacent.
+          diagnostic_status=0
+          python3 - "$report_dir/gitleaks.log" <<'EOF' || diagnostic_status=$?
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1])
+          previous = re.compile(
+              r"(fatal|error):.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)",
+              re.IGNORECASE,
+          )
+          sgr = re.compile(r"\x1b\[[0-9;]*m")
+          prefix = r"^\s*(?:[0-9]{1,2}:[0-9]{2}(?:AM|PM)\s+)?"
+          pinned_error = re.compile(prefix + r'ERR\s+(?:\[git\](?:\s|$)|failed to scan Git repository(?:\s|$)|could not read archive blob(?:\s|$)|error="stderr is not empty"(?:\s|$))')
+          pinned_partial = re.compile(prefix + r"WRN\s+partial scan completed(?:\s|$)")
+          try:
+              if log.is_symlink() or not log.is_file():
+                  raise OSError("invalid diagnostic file")
+              with log.open(encoding="utf-8", errors="replace") as records:
+                  for record in records:
+                      visible = sgr.sub("", record)
+                      if previous.search(visible) or pinned_error.search(visible) or pinned_partial.search(visible):
+                          sys.exit(0)
+          except (OSError, ValueError):
+              sys.exit(2)
+          sys.exit(1)
+          EOF
+          case "$diagnostic_status" in
+            0)
+              echo "incomplete-traversal" > "$report_dir/gitleaks.exit"
+              echo "gitleaks scan incomplete: git traversal failure (diagnostics withheld)"
+              exit 1 ;;
+            1) ;;
+            *)
+              echo "diagnostics-unavailable" > "$report_dir/gitleaks.exit"
+              echo "gitleaks scan diagnostics unavailable (diagnostics withheld)"
+              exit 1 ;;
+          esac
           echo "$status" > "$report_dir/gitleaks.exit"
           # Advisory via job continue-on-error: exit 0 = no leaks,
           # 1 = leaks found, other = scan failure; summary distinguishes.
@@ -348,6 +376,8 @@ jobs:
                       print("### gitleaks: range unavailable, no commits scanned (advisory)")
                   elif code == "incomplete-traversal":
                       print("### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)")
+                  elif code == "diagnostics-unavailable":
+                      print("### gitleaks: scan diagnostics unavailable; no qualified count (advisory)")
                   elif code not in ("0", "1"):
                       if not code.isascii() or not code.isdecimal() or len(code) > 3 or int(code) > 255:
                           raise ValueError("invalid scan receipt")
@@ -359,7 +389,7 @@ jobs:
                       if (code == "0" and n != 0) or (code == "1" and n == 0):
                           print(f"### gitleaks: inconsistent exit {code}, report contains {n} results; no qualified count (advisory)")
                       else:
-                          print(f"### gitleaks.sarif: {n} findings (exit {code}, advisory)")
+                          print(f"### gitleaks.sarif: {n} findings (exit {code}, advisory; observed scanner report, not proof of exhaustive coverage)")
               except (OSError, ValueError, TypeError, KeyError):
                   print("### gitleaks: missing or invalid report/receipt; no qualified count (advisory)")
           EOF

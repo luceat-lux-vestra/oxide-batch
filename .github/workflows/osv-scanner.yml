@@ -30,14 +30,38 @@ jobs:
         run: |
           rm -f results.sarif
           test ! -e results.sarif && test ! -L results.sarif
+      # Use the same upstream scanner release and scan arguments without
+      # a GitHub Actions package-license metadata exception. Verify the
+      # registry-pinned official release binary before any execution.
       - id: osv
-        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
-        with:
-          scan-args: |-
-            --format=sarif
-            --output=results.sarif
-            -r
-            ./
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --field version)"
+          url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --artifact osv-scanner-linux-amd64 --field url)"
+          sha256="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --artifact osv-scanner-linux-amd64 --field sha256)"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$url" != "https://github.com/google/osv-scanner/releases/download/$version/osv-scanner_linux_amd64" ]]; then
+            echo "OSV registry release artifact is not the expected official Linux AMD64 binary" >&2
+            exit 1
+          fi
+          dir="$(mktemp -d "$RUNNER_TEMP/osv-scanner.XXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          binary="$dir/osv-scanner"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --retry-delay 2 "$url" --output "$binary"
+          observed_sha256="$(sha256sum "$binary")"
+          if [[ "${observed_sha256%% *}" != "$sha256" ]]; then
+            echo "OSV release binary SHA-256 mismatch" >&2
+            exit 1
+          fi
+          chmod 0700 "$binary"
+          reported="$("$binary" --version 2>&1)"
+          if ! grep -Fxq "osv-scanner version: ${version#v}" <<< "$reported"; then
+            echo "OSV scanner version does not match registry" >&2
+            exit 1
+          fi
+          "$binary" --format=sarif --output=results.sarif -r ./
       - if: always()
         env:
           CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}

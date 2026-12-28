@@ -317,6 +317,27 @@
           "trufflehog": "ghcr.io/trufflesecurity/trufflehog:3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca"
         }
       }
+    },
+    {
+      "id": "osv-scanner-version",
+      "source": "OSV Scanner official CLI release binary pinned in the advisory OSV workflow",
+      "source_paths": [
+        ".github/workflows/osv-scanner.yml"
+      ],
+      "strategy": "UPDATE_PR",
+      "authority": "https://github.com/google/osv-scanner/releases",
+      "mechanism": "Resolve the upstream version, official Linux x86-64 binary URL and published SHA-256 together. Compare the latest stable upstream release during the weekly dependency review; update and qualify the same advisory scanner contract in a reviewed PR. The integrity pin is not a compatibility freeze.",
+      "owner": "luceat-lux-vestra/oxide-batch#789",
+      "validation": "Advisory OSV-Scanner workflow, actions-security, dependency-update-policy validator, and Direct Merge Gate.",
+      "provenance": {
+        "version": "v2.8.1",
+        "artifacts": {
+          "osv-scanner-linux-amd64": {
+            "url": "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64",
+            "sha256": "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+          }
+        }
+      }
     }
   ],
   "timezone": "Asia/Seoul"
