@@ -25,18 +25,26 @@ jobs:
           submodules: recursive
       - id: cleanup
         run: rm -f trivy.sarif
+      # Verified binary directly, not trivy-action: the dependency
+      # policy registry is the runtime source of truth, so resolve
+      # the registered artifact URL+SHA-256, verify the checksum,
+      # and run exactly that binary (same scan flags as before).
       - id: trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.77.0
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
-          limit-severities-for-sarif: true
-          format: sarif
-          output: trivy.sarif
-          exit-code: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trivy-version --artifact trivy-linux-64bit --field url)"
+          sha256="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trivy-version --artifact trivy-linux-64bit --field sha256)"
+          dir="$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          archive="$dir/trivy.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 "$url" --output "$archive"
+          echo "$sha256  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$dir" trivy
+          test -x "$dir/trivy"
+          "$dir/trivy" fs --scanners vuln,secret,misconfig \
+            --severity HIGH,CRITICAL \
+            --format sarif --output trivy.sarif --exit-code 0 .
       - if: always()
         env:
           CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
