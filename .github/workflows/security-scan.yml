@@ -94,9 +94,9 @@ jobs:
               try:
                   n = sarif_count("trivy.sarif")
                   if outcome == "failure":
-                      print(f"### Trivy: failed scan, report contains {n} results; not a qualified count (advisory)")
+                      print(f"### Trivy: failed scan, report contains {n} HIGH,CRITICAL-filtered results; not a qualified count (advisory)")
                   else:
-                      print(f"### trivy.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+                      print(f"### trivy.sarif: {n} HIGH,CRITICAL findings (other severities excluded; advisory, scanner outcome: {outcome})")
               except (OSError, ValueError, TypeError):
                   print(f"### Trivy: missing or invalid report, no qualified count (scanner {outcome}, advisory)")
           EOF
