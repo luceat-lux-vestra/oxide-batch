@@ -203,6 +203,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
@@ -215,13 +216,17 @@ jobs:
             "ghcr.io/trufflesecurity/trufflehog:${version}@sha256:"*) ;;
             *) echo "TruffleHog registry image/version mismatch" >&2; exit 1 ;;
           esac
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            set -- --since-commit "$PR_BASE_SHA" --branch HEAD
-          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            set -- --since-commit "$PUSH_BEFORE_SHA" --branch HEAD
-          else
-            set --
+          if ! selection="$(bash .github/scripts/security_scan_range.sh "$EVENT_NAME" "$PR_BASE_SHA" "$PR_HEAD_SHA" "$PUSH_BEFORE_SHA" "$GITHUB_SHA")"; then
+            echo "unavailable-range" > "$report_dir/trufflehog.exit"
+            echo "TruffleHog event range unavailable; no scan attempted"
+            exit 1
           fi
+          read -r mode base _head <<< "$selection"
+          case "$mode" in
+            range) set -- --since-commit "$base" --branch HEAD ;;
+            full) set -- ;;
+            *) echo "unavailable-range" > "$report_dir/trufflehog.exit"; exit 1 ;;
+          esac
           echo "trufflehog range args: $*"
           status=0
           docker run --rm --network none --cap-drop ALL \
@@ -233,8 +238,8 @@ jobs:
             --json --no-update --fail-on-scan-errors \
             > "$report_dir/trufflehog.json" 2> "$report_dir/trufflehog.log" || status=$?
           echo "$status" > "$report_dir/trufflehog.exit"
-          # Advisory: scan outcome is reported by the summary step below.
-          exit 0
+          # Keep the underlying step outcome; the job stays advisory.
+          exit "$status"
       - if: always()
         env:
           REPORT_DIR: ${{ steps.trufflehog.outputs.report_dir }}
@@ -256,15 +261,21 @@ jobs:
                   raise ValueError("missing or invalid scan file")
               return path
           outcome = os.environ.get("SCAN_STEP_OUTCOME", "missing")
-          if outcome != "success":
+          if outcome not in ("success", "failure"):
               print(f"### trufflehog: no qualified count (scan step {outcome}, advisory)")
           else:
               try:
                   directory = report_dir()
                   code = owned_file(directory, "trufflehog.exit").read_text().strip()
-                  if code != "0":
-                      if not code.isascii() or not code.isdecimal() or len(code) > 3 or int(code) > 255:
-                          raise ValueError("invalid scan receipt")
+                  if code == "unavailable-range":
+                      if outcome != "failure":
+                          raise ValueError("inconsistent unavailable range receipt")
+                      print("### trufflehog: event range unavailable, no scan attempted (advisory)")
+                  elif code not in {str(n) for n in range(256)}:
+                      raise ValueError("invalid scan receipt")
+                  elif (code == "0") != (outcome == "success"):
+                      print("### trufflehog: inconsistent step/exit outcome; no qualified count (advisory)")
+                  elif code != "0":
                       print(f"### trufflehog: scan failed (exit {code}, advisory)")
                   else:
                       counts = {"verified": 0, "unverified": 0, "unknown": 0}
@@ -324,23 +335,18 @@ jobs:
             "ghcr.io/gitleaks/gitleaks:${version}@sha256:"*) ;;
             *) echo "Gitleaks registry image/version mismatch" >&2; exit 1 ;;
           esac
-          base=""; head=""
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            base="$PR_BASE_SHA"; head="$PR_HEAD_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            base="$PUSH_BEFORE_SHA"; head="$GITHUB_SHA"
-          fi
-          if [ -n "$base" ]; then
-            range="$base..$head"
-          else
-            range="--full-history --all"
-          fi
-          echo "gitleaks range: $range"
-          if [ -n "$base" ] && ! { git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null; }; then
-            echo "gitleaks range unavailable: $range"
+          if ! selection="$(bash .github/scripts/security_scan_range.sh "$EVENT_NAME" "$PR_BASE_SHA" "$PR_HEAD_SHA" "$PUSH_BEFORE_SHA" "$GITHUB_SHA")"; then
             echo "unavailable-range" > "$report_dir/gitleaks.exit"
+            echo "Gitleaks event range unavailable; no scan attempted"
             exit 1
           fi
+          read -r mode base head <<< "$selection"
+          case "$mode" in
+            range) range="$base..$head" ;;
+            full) range="--full-history --all" ;;
+            *) echo "unavailable-range" > "$report_dir/gitleaks.exit"; exit 1 ;;
+          esac
+          echo "gitleaks range: $range"
           status=0
           docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges \
@@ -448,18 +454,21 @@ jobs:
               try:
                   directory = report_dir()
                   code = owned_file(directory, "gitleaks.exit").read_text().strip()
-                  if code == "unavailable-range":
-                      print("### gitleaks: range unavailable, no commits scanned (advisory)")
-                  elif code == "incomplete-traversal":
-                      print("### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)")
-                  elif code == "diagnostics-unavailable":
-                      print("### gitleaks: scan diagnostics unavailable; no qualified count (advisory)")
-                  elif code not in ("0", "1"):
-                      if not code.isascii() or not code.isdecimal() or len(code) > 3 or int(code) > 255:
-                          raise ValueError("invalid scan receipt")
-                      print(f"### gitleaks: scan failed (exit {code}, advisory)")
+                  if code in ("unavailable-range", "incomplete-traversal", "diagnostics-unavailable"):
+                      if outcome != "failure":
+                          raise ValueError("inconsistent incomplete scan receipt")
+                      messages = {
+                          "unavailable-range": "### gitleaks: range unavailable, no commits scanned (advisory)",
+                          "incomplete-traversal": "### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)",
+                          "diagnostics-unavailable": "### gitleaks: scan diagnostics unavailable; no qualified count (advisory)",
+                      }
+                      print(messages[code])
+                  elif code not in {str(n) for n in range(256)}:
+                      raise ValueError("invalid scan receipt")
                   elif outcome != ("success" if code == "0" else "failure"):
                       print("### gitleaks: inconsistent step/exit outcome; no qualified count (advisory)")
+                  elif code not in ("0", "1"):
+                      print(f"### gitleaks: scan failed (exit {code}, advisory)")
                   else:
                       n = sarif_count(directory / "gitleaks.sarif")
                       if (code == "0" and n != 0) or (code == "1" and n == 0):
