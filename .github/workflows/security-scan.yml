@@ -177,7 +177,7 @@ jobs:
           # Match Git revision/traversal errors only: a bare "fatal:" or
           # "unable to read" from an unrelated warning must not hide a
           # completed scan's findings behind an incomplete label.
-          if grep -Eiq 'fatal:.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)' gitleaks.log; then
+          if grep -Eiq '(fatal|error):.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)' gitleaks.log; then
             echo "incomplete-traversal" > gitleaks.exit
             echo "gitleaks scan incomplete: git traversal failure (diagnostics withheld)"
             exit 1
