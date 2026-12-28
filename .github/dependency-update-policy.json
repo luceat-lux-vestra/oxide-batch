@@ -262,6 +262,21 @@
       }
     },
     {
+      "id": "trivy-version",
+      "source": "Trivy CLI version pinned in the advisory security-scan workflow",
+      "source_paths": [
+        ".github/workflows/security-scan.yml"
+      ],
+      "strategy": "UPDATE_PR",
+      "authority": "https://github.com/aquasecurity/trivy/releases",
+      "mechanism": "Advisory security-scan trial pin. During each weekly dependency review, compare the latest stable upstream release; migrate the pinned version in one reviewed PR and re-run the advisory scan. The pin is not a compatibility freeze.",
+      "owner": "luceat-lux-vestra/oxide-batch#789",
+      "validation": "Advisory security-scan workflow, actions-security, dependency-update-policy validator, and Direct Merge Gate.",
+      "provenance": {
+        "version": "v0.77.0"
+      }
+    },
+    {
       "id": "gitleaks-image",
       "source": "Gitleaks CLI image digest-pinned in the advisory security-scan workflow",
       "source_paths": [

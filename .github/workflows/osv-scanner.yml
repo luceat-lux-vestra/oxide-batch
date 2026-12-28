@@ -50,8 +50,12 @@ jobs:
           else:
               try:
                   d = json.load(open("results.sarif"))
-                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
-                  print(f"### results.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+                  runs = d.get("runs", [])
+                  if outcome != "success" and not runs:
+                      print(f"### results.sarif: not counted, scanner {outcome} with no runs (advisory)")
+                  else:
+                      n = sum(len(r.get("results", [])) for r in runs)
+                      print(f"### results.sarif: {n} findings (advisory, scanner outcome: {outcome})")
               except Exception:
                   print(f"### results.sarif: no report (advisory, scanner outcome: {outcome})")
           EOF

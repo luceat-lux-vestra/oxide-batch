@@ -51,8 +51,12 @@ jobs:
           else:
               try:
                   d = json.load(open("trivy.sarif"))
-                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
-                  print(f"### trivy.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+                  runs = d.get("runs", [])
+                  if outcome != "success" and not runs:
+                      print(f"### trivy.sarif: not counted, scanner {outcome} with no runs (advisory)")
+                  else:
+                      n = sum(len(r.get("results", [])) for r in runs)
+                      print(f"### trivy.sarif: {n} findings (advisory, scanner outcome: {outcome})")
               except Exception:
                   print(f"### trivy.sarif: no report (advisory, scanner outcome: {outcome})")
           EOF
@@ -97,7 +101,7 @@ jobs:
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo" \
             ghcr.io/trufflesecurity/trufflehog:3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca \
-            git file:///repo "$@" --only-verified --json --no-update \
+            git file:///repo "$@" --only-verified --json --no-update --fail-on-scan-errors \
             > trufflehog.json 2> trufflehog.log || status=$?
           echo "$status" > trufflehog.exit
           # Advisory: scan outcome is reported by the summary step below.
