@@ -154,7 +154,7 @@ jobs:
             range="--full-history --all"
           fi
           echo "gitleaks range: $range"
-          rm -f gitleaks.sarif gitleaks.exit
+          rm -f gitleaks.sarif gitleaks.exit gitleaks.log
           if [ -n "$base" ] && ! { git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null; }; then
             echo "gitleaks range unavailable: $range"
             echo "unavailable-range" > gitleaks.exit
@@ -168,7 +168,17 @@ jobs:
             ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             git --redact --no-banner \
               --report-format sarif --report-path /repo/gitleaks.sarif \
-              --log-opts="--diff-merges=first-parent $range" /repo || status=$?
+              --log-opts="--diff-merges=first-parent $range" /repo \
+            > gitleaks.log 2>&1 || status=$?
+          # Gitleaks can exit 0 with empty SARIF when Git traversal hits a
+          # missing historical object. Diagnostics stay in gitleaks.log
+          # (never printed or summarized: they may be secret-adjacent);
+          # a traversal failure marks the scan incomplete, not zero.
+          if grep -Eiq 'fatal:|missing blob|object not found|unable to read|failed to (walk|traverse)|traversal (failed|error)' gitleaks.log; then
+            echo "incomplete-traversal" > gitleaks.exit
+            echo "gitleaks scan incomplete: git traversal failure (diagnostics withheld)"
+            exit 1
+          fi
           echo "$status" > gitleaks.exit
           # Advisory via job continue-on-error: exit 0 = no leaks,
           # 1 = leaks found, other = scan failure; summary distinguishes.
@@ -180,6 +190,8 @@ jobs:
           code = pathlib.Path("gitleaks.exit").read_text().strip() if pathlib.Path("gitleaks.exit").exists() else "missing"
           if code == "unavailable-range":
               print("### gitleaks: range unavailable, no commits scanned (advisory)")
+          elif code == "incomplete-traversal":
+              print("### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)")
           elif code not in ("0", "1"):
               print(f"### gitleaks: scan failed (exit {code}, advisory)")
           else:
