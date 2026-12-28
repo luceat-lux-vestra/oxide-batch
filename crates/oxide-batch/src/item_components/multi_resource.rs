@@ -736,13 +736,11 @@ struct StreamHandle<S> {
     /// `true` once this handle's `stream` has already been closed at a
     /// resource boundary (see [`crate::StreamRuntimeOutcome::ResourceBoundary`]).
     /// A handle is replaced (never mutated back to `false` in place) once
-    /// the transition to the next resource completes, so this flag exists
-    /// only to let [`MultiResourceReaderStream::close`] recognize -- and
-    /// skip -- a handle whose stream a resource-transition attempt already
-    /// closed but has not yet been able to replace (the transition's own
-    /// next-resource open failed and is pending retry). Without this, the
-    /// outer terminal close would close the same already-closed delegate a
-    /// second time.
+    /// the transition to the next resource completes. Until replacement
+    /// succeeds (for example while a failed next-resource open is pending
+    /// retry), this flag ensures [`MultiResourceReaderStream::update`] fails
+    /// closed without invoking `update` on the already-closed delegate and
+    /// [`MultiResourceReaderStream::close`] skips closing it a second time.
     retired: bool,
 }
 
@@ -954,6 +952,10 @@ where
                 .open(next_resource, next_index, &self.shared.identity)
                 .await
                 .map_err(|error| ReaderError::with_category(error.category()))?;
+            // Per `ItemStream::close`'s contract (`close` runs only for
+            // streams whose `open` returned `Ok`), a failed `stream.open`
+            // drops the unopened delegate directly without calling `close`,
+            // matching `open_streams` and `MultiResourceReaderStream::open`.
             stream
                 .open(StreamOpenContext::new(None, context.stop_token()))
                 .await
@@ -1096,6 +1098,9 @@ where
         let guard = self.shared.handle.lock().await;
         let (resource_index, delegate) = match guard.as_ref() {
             Some(handle) => {
+                if handle.retired {
+                    return Err(StreamUpdateError::with_category(FailureCategory::Invariant));
+                }
                 let envelope = handle
                     .stream
                     .update(StreamUpdateContext::new(context.stop_token()))
@@ -1292,8 +1297,9 @@ struct ActiveWriteResource<W, S> {
     /// (see [`crate::StreamRuntimeOutcome::ResourceBoundary`]) but rollover
     /// has not yet been able to replace this entry with the next resource
     /// (the next resource's own open failed and is pending retry). Guards
-    /// against closing the same delegate twice, both on a retried rollover
-    /// and at the outer terminal close.
+    /// against writing to, calling `update` on, or closing the retired
+    /// delegate again across a retried rollover, `update`, or outer terminal
+    /// close.
     retired: bool,
 }
 
@@ -1405,9 +1411,11 @@ where
                 return Err(WriterError::with_category(*category));
             }
             Some(WriterState::Active(active)) => (
-                self.shared
-                    .rollover
-                    .should_roll_over(active.batches_written),
+                active.retired
+                    || self
+                        .shared
+                        .rollover
+                        .should_roll_over(active.batches_written),
                 active.index,
             ),
             None => return Err(WriterError::with_category(FailureCategory::Invariant)),
@@ -1458,6 +1466,10 @@ where
                     .open(next_resource, next_index, &self.shared.identity)
                     .await
                     .map_err(|error| WriterError::with_category(error.category()))?;
+                // Per `ItemStream::close`'s contract (`close` runs only for
+                // streams whose `open` returned `Ok`), a failed `stream.open`
+                // drops the unopened delegate directly without calling `close`,
+                // matching `open_streams` and `MultiResourceWriterStream::open`.
                 stream
                     .open(StreamOpenContext::new(None, stop))
                     .await
@@ -1603,7 +1615,12 @@ where
     ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
         let guard = self.shared.active.lock().await;
         let active = match guard.as_ref() {
-            Some(WriterState::Active(active)) => active,
+            Some(WriterState::Active(active)) => {
+                if active.retired {
+                    return Err(StreamUpdateError::with_category(FailureCategory::Invariant));
+                }
+                active
+            }
             Some(WriterState::Poisoned(category)) => {
                 return Err(StreamUpdateError::with_category(*category));
             }
@@ -3766,6 +3783,401 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let sink = sink.lock().unwrap();
+        assert_eq!(sink.get("a"), Some(&vec![1]));
+        assert_eq!(sink.get("b"), Some(&vec![2]));
+    }
+
+    #[test]
+    fn reader_update_fails_closed_after_rollover_opener_open_failure() {
+        let mut data = HashMap::new();
+        data.insert("a".to_owned(), vec![1]);
+        let mut fail_open = HashSet::new();
+        fail_open.insert("b".to_owned());
+        let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opener = RecordingReaderOpener {
+            data,
+            log: Arc::clone(&log),
+            fail_open,
+            fail_close: HashMap::new(),
+        };
+        let (mut reader, stream, _contract) = multi_resource_reader::<u64, _>(
+            resource_set(&["a", "b"]),
+            opener,
+            identity("reader-retired-update-opener-fail"),
+            RestartabilityDeclaration::Restartable,
+        );
+        let (_source, token) = stop();
+        futures_executor::block_on(async {
+            stream
+                .open(StreamOpenContext::new(None, &token))
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.read(read_context(&token)).await.unwrap(),
+                ReadOutcome::Item(1)
+            );
+            assert!(reader.read(read_context(&token)).await.is_err());
+            let err = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .expect_err("update must fail closed when active reader handle is retired");
+            assert_eq!(err.category(), FailureCategory::Invariant);
+            stream
+                .close(StreamCloseContext::new(
+                    &token,
+                    StreamRuntimeOutcome::Failed,
+                ))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                LifecycleEvent::Open("a".to_owned()),
+                LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_update_fails_closed_and_recovers_after_rollover_stream_open_failure() {
+        struct ToggleOpenStream {
+            inner: RecordingReaderStream,
+            fail_open: Option<Arc<std::sync::atomic::AtomicBool>>,
+        }
+        impl ItemStream for ToggleOpenStream {
+            async fn open(
+                &self,
+                ctx: StreamOpenContext<'_>,
+            ) -> Result<StreamOpenOutcome, StreamOpenError> {
+                if self
+                    .fail_open
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    log_event(
+                        &self.inner.log,
+                        LifecycleEvent::Open(self.inner.resource.clone()),
+                    );
+                    return Err(StreamOpenError::with_category(
+                        FailureCategory::TransientInfrastructure,
+                    ));
+                }
+                self.inner.open(ctx).await
+            }
+            async fn update(
+                &self,
+                ctx: StreamUpdateContext<'_>,
+            ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
+                self.inner.update(ctx).await
+            }
+            async fn close(
+                &self,
+                ctx: StreamCloseContext<'_>,
+            ) -> Result<StreamCloseOutcome, StreamCloseError> {
+                self.inner.close(ctx).await
+            }
+        }
+        struct ToggleOpener {
+            inner: RecordingReaderOpener,
+            fail_stream_open: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+        }
+        impl MultiResourceReaderOpener<u64> for ToggleOpener {
+            type Reader = VecItemReader;
+            type Stream = ToggleOpenStream;
+            async fn open(
+                &self,
+                resource: &ResourceIdentity,
+                ordinal: u32,
+                id: &ComponentStreamIdentity,
+            ) -> Result<(Self::Reader, Self::Stream, StreamStateContract), MultiResourceOpenError>
+            {
+                let (reader, inner, contract) = self.inner.open(resource, ordinal, id).await?;
+                let fail_open = self.fail_stream_open.get(resource.as_str()).cloned();
+                Ok((reader, ToggleOpenStream { inner, fail_open }, contract))
+            }
+        }
+        let mut data = HashMap::new();
+        data.insert("a".to_owned(), vec![1]);
+        data.insert("b".to_owned(), vec![2]);
+        let fail_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut fail_stream_open = HashMap::new();
+        fail_stream_open.insert("b".to_owned(), Arc::clone(&fail_b));
+        let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opener = ToggleOpener {
+            inner: RecordingReaderOpener {
+                data,
+                log: Arc::clone(&log),
+                fail_open: HashSet::new(),
+                fail_close: HashMap::new(),
+            },
+            fail_stream_open,
+        };
+        let (mut reader, stream, _contract) = multi_resource_reader::<u64, _>(
+            resource_set(&["a", "b"]),
+            opener,
+            identity("reader-retired-update-stream-open-fail"),
+            RestartabilityDeclaration::Restartable,
+        );
+        let (_source, token) = stop();
+        futures_executor::block_on(async {
+            stream
+                .open(StreamOpenContext::new(None, &token))
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.read(read_context(&token)).await.unwrap(),
+                ReadOutcome::Item(1)
+            );
+            let err = reader
+                .read(read_context(&token))
+                .await
+                .expect_err("stream.open must fail");
+            assert_eq!(err.category(), FailureCategory::TransientInfrastructure);
+            let update_err = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .expect_err("update must fail closed while reader handle is retired");
+            assert_eq!(update_err.category(), FailureCategory::Invariant);
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec![
+                    LifecycleEvent::Open("a".to_owned()),
+                    LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+                    LifecycleEvent::Open("b".to_owned()),
+                ]
+            );
+            fail_b.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                reader.read(read_context(&token)).await.unwrap(),
+                ReadOutcome::Item(2)
+            );
+            let env = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .unwrap();
+            let decoded: MultiResourceState = env
+                .decode(&multi_resource_position_codec(
+                    RestartabilityDeclaration::Restartable,
+                ))
+                .unwrap();
+            assert_eq!(decoded.resource_index, 1);
+            stream
+                .close(StreamCloseContext::new(
+                    &token,
+                    StreamRuntimeOutcome::Committed,
+                ))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                LifecycleEvent::Open("a".to_owned()),
+                LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+                LifecycleEvent::Open("b".to_owned()),
+                LifecycleEvent::Open("b".to_owned()),
+                LifecycleEvent::Update("b".to_owned()),
+                LifecycleEvent::Close("b".to_owned(), RecordedOutcome::Committed),
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_update_fails_closed_after_rollover_opener_open_failure() {
+        let sink = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut fail_open = HashSet::new();
+        fail_open.insert("b".to_owned());
+        let opener = RecordingWriterOpener {
+            sink: Arc::clone(&sink),
+            log: Arc::clone(&log),
+            fail_open,
+            fail_close: HashMap::new(),
+        };
+        let (writer, stream, _contract) = multi_resource_writer::<u64, _, _>(
+            resource_set(&["a", "b"]),
+            opener,
+            identity("writer-retired-update-opener-fail"),
+            BatchCountRollover::new(1),
+            RestartabilityDeclaration::Restartable,
+        )
+        .unwrap();
+        let (_source, token) = stop();
+        futures_executor::block_on(async {
+            stream
+                .open(StreamOpenContext::new(None, &token))
+                .await
+                .unwrap();
+            writer.write(&[1], write_context(&token)).await.unwrap();
+            assert!(writer.write(&[2], write_context(&token)).await.is_err());
+            let err = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .expect_err("update must fail closed when active writer resource is retired");
+            assert_eq!(err.category(), FailureCategory::Invariant);
+            stream
+                .close(StreamCloseContext::new(
+                    &token,
+                    StreamRuntimeOutcome::Failed,
+                ))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                LifecycleEvent::Open("a".to_owned()),
+                LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+            ]
+        );
+    }
+
+    #[test]
+    fn writer_update_fails_closed_and_recovers_after_rollover_stream_open_failure() {
+        struct ToggleOpenWriterStream {
+            inner: RecordingWriterStream,
+            fail_open: Option<Arc<std::sync::atomic::AtomicBool>>,
+        }
+        impl ItemStream for ToggleOpenWriterStream {
+            async fn open(
+                &self,
+                ctx: StreamOpenContext<'_>,
+            ) -> Result<StreamOpenOutcome, StreamOpenError> {
+                if self
+                    .fail_open
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    log_event(
+                        &self.inner.log,
+                        LifecycleEvent::Open(self.inner.resource.clone()),
+                    );
+                    return Err(StreamOpenError::with_category(
+                        FailureCategory::TransientInfrastructure,
+                    ));
+                }
+                self.inner.open(ctx).await
+            }
+            async fn update(
+                &self,
+                ctx: StreamUpdateContext<'_>,
+            ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
+                self.inner.update(ctx).await
+            }
+            async fn close(
+                &self,
+                ctx: StreamCloseContext<'_>,
+            ) -> Result<StreamCloseOutcome, StreamCloseError> {
+                self.inner.close(ctx).await
+            }
+        }
+        struct ToggleWriterOpener {
+            inner: RecordingWriterOpener,
+            fail_stream_open: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+        }
+        impl MultiResourceWriterOpener<u64> for ToggleWriterOpener {
+            type Writer = VecItemWriter;
+            type Stream = ToggleOpenWriterStream;
+            async fn open(
+                &self,
+                resource: &ResourceIdentity,
+                ordinal: u32,
+                id: &ComponentStreamIdentity,
+            ) -> Result<(Self::Writer, Self::Stream, StreamStateContract), MultiResourceOpenError>
+            {
+                let (writer, inner, contract) = self.inner.open(resource, ordinal, id).await?;
+                let fail_open = self.fail_stream_open.get(resource.as_str()).cloned();
+                Ok((
+                    writer,
+                    ToggleOpenWriterStream { inner, fail_open },
+                    contract,
+                ))
+            }
+        }
+        let sink = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut fail_stream_open = HashMap::new();
+        fail_stream_open.insert("b".to_owned(), Arc::clone(&fail_b));
+        let opener = ToggleWriterOpener {
+            inner: RecordingWriterOpener {
+                sink: Arc::clone(&sink),
+                log: Arc::clone(&log),
+                fail_open: HashSet::new(),
+                fail_close: HashMap::new(),
+            },
+            fail_stream_open,
+        };
+        let (writer, stream, _contract) = multi_resource_writer::<u64, _, _>(
+            resource_set(&["a", "b"]),
+            opener,
+            identity("writer-retired-update-stream-open-fail"),
+            BatchCountRollover::new(1),
+            RestartabilityDeclaration::Restartable,
+        )
+        .unwrap();
+        let (_source, token) = stop();
+        futures_executor::block_on(async {
+            stream
+                .open(StreamOpenContext::new(None, &token))
+                .await
+                .unwrap();
+            writer.write(&[1], write_context(&token)).await.unwrap();
+            let err = writer
+                .write(&[2], write_context(&token))
+                .await
+                .expect_err("stream.open must fail");
+            assert_eq!(err.category(), FailureCategory::TransientInfrastructure);
+            let update_err = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .expect_err("update must fail closed while active writer resource is retired");
+            assert_eq!(update_err.category(), FailureCategory::Invariant);
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec![
+                    LifecycleEvent::Open("a".to_owned()),
+                    LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+                    LifecycleEvent::Open("b".to_owned()),
+                ]
+            );
+            fail_b.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                writer.write(&[2], write_context(&token)).await.unwrap(),
+                WriteOutcome::Written
+            );
+            let env = stream
+                .update(StreamUpdateContext::new(&token))
+                .await
+                .unwrap();
+            let decoded: MultiResourceState = env
+                .decode(&multi_resource_position_codec(
+                    RestartabilityDeclaration::Restartable,
+                ))
+                .unwrap();
+            assert_eq!(decoded.resource_index, 1);
+            assert_eq!(decoded.resource_batches_written, 1);
+            stream
+                .close(StreamCloseContext::new(
+                    &token,
+                    StreamRuntimeOutcome::Committed,
+                ))
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                LifecycleEvent::Open("a".to_owned()),
+                LifecycleEvent::Close("a".to_owned(), RecordedOutcome::ResourceBoundary),
+                LifecycleEvent::Open("b".to_owned()),
+                LifecycleEvent::Open("b".to_owned()),
+                LifecycleEvent::Update("b".to_owned()),
+                LifecycleEvent::Close("b".to_owned(), RecordedOutcome::Committed),
+            ]
+        );
         let sink = sink.lock().unwrap();
         assert_eq!(sink.get("a"), Some(&vec![1]));
         assert_eq!(sink.get("b"), Some(&vec![2]));
