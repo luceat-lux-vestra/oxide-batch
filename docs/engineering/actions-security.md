@@ -40,6 +40,33 @@ removed, renamed, unknown, workflow, product and campaign changes retain the
 existing route. An older base or unconfirmed comparison runs full Rust CI.
 This does not establish a fast path for release or workflow changes.
 
+A detached architecture probe is deliberately **not** docs-only. Its separate,
+compile-only route applies to same-repository pull requests to main only, with
+one newly added regular `docs/architecture/spikes/NNNN-name.rs` and a matching
+new Markdown description containing the exact line
+`<!-- ci-architecture-probe: oxide-batch-cli-integration-test -->`. Any additional
+changes must be regular, added or modified numbered architecture-decision/spike
+Markdown or their indexes. The exact protected-base classifier verifies the
+native merge commit parents (base and head), its complete merge-to-base file
+inventory and blob modes, and source identity of both new files. Unexpected
+paths or campaign impact, an older base, fork/recovery branch, incomplete
+metadata, unavailable native objects, or uncertainty retain full Rust CI.
+The native-object fetch uses the current public repository without persisted
+credentials; a future private or inaccessible repository retains full Rust CI
+rather than introducing another credential path.
+The contract assumes these detached files are not product build inputs;
+a future product coupling to the directory requires review of this route.
+
+The route compiles the named copied CLI integration target with current Stable,
+the locked dependencies and `cargo test --no-run`, in the disposable exact merge
+checkout. A successful named test artifact is required by Direct Merge Gate.
+No test is executed; a deliberately failing research behavior is not a
+successful behavioral test, and no DB is provisioned or purged. Reviewed
+behavioral reproduction remains separate evidence. Dependency review, real
+Actions security and diff hygiene, supply-chain, evidence, existing campaign
+and CodeQL applicability are unchanged. Product, workflow or combined changes
+retain the complete product/DB DAG. Release and scheduled proofs are unchanged.
+
 No separate `pull_request_target` merge authority, workflow-run polling layer, caller-run correlation protocol, or protected-workflow blob allowlist is part of the current design. Pull-request labels remain isolated in `.github/workflows/pr-labeler.yml` with job-scoped write permissions and do not participate in merge authorization.
 
 Ordinary pushes to `main` do not repeat pull-request validation. The exact final pull-request HEAD is the validation surface; scheduled/manual security and campaign workflows retain their independent responsibilities.
