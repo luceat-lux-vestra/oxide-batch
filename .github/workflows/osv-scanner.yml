@@ -27,7 +27,9 @@ jobs:
       # Clear any committed/stale report so the summary can only count
       # a report produced by this scan; missing = no report, not zero.
       - id: cleanup
-        run: rm -f results.sarif
+        run: |
+          rm -f results.sarif
+          test ! -e results.sarif && test ! -L results.sarif
       - id: osv
         uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
         with:
@@ -42,20 +44,48 @@ jobs:
           SCAN_OUTCOME: ${{ steps.osv.outcome }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json, os
+          import json, os, pathlib
+          def sarif_count(path):
+              path = pathlib.Path(path)
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid report file")
+              with path.open(encoding="utf-8") as report:
+                  data = json.load(report)
+              if not isinstance(data, dict) or data.get("version") != "2.1.0":
+                  raise ValueError("invalid SARIF version")
+              runs = data.get("runs")
+              if not isinstance(runs, list) or not runs:
+                  raise ValueError("missing SARIF runs")
+              count = 0
+              for run in runs:
+                  if not isinstance(run, dict):
+                      raise ValueError("invalid SARIF run")
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  name = driver.get("name") if isinstance(driver, dict) else None
+                  results = run.get("results")
+                  if not isinstance(name, str) or name.casefold() != "osv-scanner" or not isinstance(results, list):
+                      raise ValueError("invalid SARIF driver or results")
+                  for result in results:
+                      if not isinstance(result, dict) or not isinstance(result.get("ruleId"), str) or not result["ruleId"]:
+                          raise ValueError("invalid SARIF result")
+                  count += len(results)
+              return count
           cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
           outcome = os.environ.get("SCAN_OUTCOME", "missing")
-          if cleanup != "success":
-              print(f"### results.sarif: not counted, stale-report cleanup {cleanup} (advisory)")
+          if cleanup != "success" or outcome not in ("success", "failure"):
+              print(f"### OSV: no qualified count (cleanup {cleanup}, scanner {outcome}, advisory)")
           else:
               try:
-                  d = json.load(open("results.sarif"))
-                  runs = d.get("runs", [])
-                  if outcome != "success" and not runs:
-                      print(f"### results.sarif: not counted, scanner {outcome} with no runs (advisory)")
+                  n = sarif_count("results.sarif")
+                  if outcome == "success" and n > 0:
+                      print(f"### OSV: inconsistent outcome, report contains {n} results (advisory)")
+                  elif outcome == "failure" and n == 0:
+                      print("### OSV: scanner failed with an empty report; no qualified zero (advisory)")
+                  elif outcome == "failure":
+                      print(f"### OSV: report contains {n} findings; scanner failure, completeness unverified (advisory)")
                   else:
-                      n = sum(len(r.get("results", [])) for r in runs)
                       print(f"### results.sarif: {n} findings (advisory, scanner outcome: {outcome})")
-              except Exception:
-                  print(f"### results.sarif: no report (advisory, scanner outcome: {outcome})")
+              except (OSError, ValueError, TypeError):
+                  print(f"### OSV: missing or invalid report, no qualified count (scanner {outcome}, advisory)")
           EOF

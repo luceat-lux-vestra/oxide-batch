@@ -24,7 +24,9 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - id: cleanup
-        run: rm -f trivy.sarif
+        run: |
+          rm -f trivy.sarif
+          test ! -e trivy.sarif && test ! -L trivy.sarif
       # Verified binary directly, not trivy-action: the dependency
       # policy registry is the runtime source of truth, so resolve
       # the registered artifact URL+SHA-256, verify the checksum,
@@ -57,22 +59,46 @@ jobs:
           SCAN_OUTCOME: ${{ steps.trivy.outcome }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json, os
+          import json, os, pathlib
+          def sarif_count(path):
+              path = pathlib.Path(path)
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid report file")
+              with path.open(encoding="utf-8") as report:
+                  data = json.load(report)
+              if not isinstance(data, dict) or data.get("version") != "2.1.0":
+                  raise ValueError("invalid SARIF version")
+              runs = data.get("runs")
+              if not isinstance(runs, list) or not runs:
+                  raise ValueError("missing SARIF runs")
+              count = 0
+              for run in runs:
+                  if not isinstance(run, dict):
+                      raise ValueError("invalid SARIF run")
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  name = driver.get("name") if isinstance(driver, dict) else None
+                  results = run.get("results")
+                  if not isinstance(name, str) or name.casefold() != "trivy" or not isinstance(results, list):
+                      raise ValueError("invalid SARIF driver or results")
+                  for result in results:
+                      if not isinstance(result, dict) or not isinstance(result.get("ruleId"), str) or not result["ruleId"]:
+                          raise ValueError("invalid SARIF result")
+                  count += len(results)
+              return count
           cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
           outcome = os.environ.get("SCAN_OUTCOME", "missing")
-          if cleanup != "success":
-              print(f"### trivy.sarif: not counted, stale-report cleanup {cleanup} (advisory)")
+          if cleanup != "success" or outcome not in ("success", "failure"):
+              print(f"### Trivy: no qualified count (cleanup {cleanup}, scanner {outcome}, advisory)")
           else:
               try:
-                  d = json.load(open("trivy.sarif"))
-                  runs = d.get("runs", [])
-                  if outcome != "success" and not runs:
-                      print(f"### trivy.sarif: not counted, scanner {outcome} with no runs (advisory)")
+                  n = sarif_count("trivy.sarif")
+                  if outcome == "failure":
+                      print(f"### Trivy: failed scan, report contains {n} results; not a qualified count (advisory)")
                   else:
-                      n = sum(len(r.get("results", [])) for r in runs)
                       print(f"### trivy.sarif: {n} findings (advisory, scanner outcome: {outcome})")
-              except Exception:
-                  print(f"### trivy.sarif: no report (advisory, scanner outcome: {outcome})")
+              except (OSError, ValueError, TypeError):
+                  print(f"### Trivy: missing or invalid report, no qualified count (scanner {outcome}, advisory)")
           EOF
   trufflehog:
     runs-on: ubuntu-latest
@@ -91,15 +117,28 @@ jobs:
       # range flags for full history across fetched branches and emits JSON
       # so the summary distinguishes zero findings from a scan failure;
       # only the count reaches the summary, never secret values.
-      # No --network none (unlike Gitleaks): --only-verified must reach
-      # credential providers to confirm candidate secrets are live.
-      # Image digest-pinned (3.99.9); bump tag+digest together.
+      # Offline detection only: no provider credential verification or network
+      # access. Keep scanner-marked verified, unverified, and unknown results
+      # distinct; none establishes that a credential is live at its provider.
+      # Resolve the registry's immutable image reference; only the count
+      # reaches the summary. All raw reports stay in the runner-owned temp dir.
       - name: TruffleHog (advisory)
+        id: trufflehog
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
+          set -euo pipefail
+          umask 077
+          report_dir="$(mktemp -d "$RUNNER_TEMP/trufflehog.XXXXXX")"
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+          image="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trufflehog-image --image trufflehog --field image)"
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trufflehog-image --field version)"
+          case "$image" in
+            "ghcr.io/trufflesecurity/trufflehog:${version}@sha256:"*) ;;
+            *) echo "TruffleHog registry image/version mismatch" >&2; exit 1 ;;
+          esac
           if [ "$EVENT_NAME" = "pull_request" ]; then
             set -- --since-commit "$PR_BASE_SHA" --branch HEAD
           elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
@@ -108,32 +147,70 @@ jobs:
             set --
           fi
           echo "trufflehog range args: $*"
-          rm -f trufflehog.json trufflehog.exit
           status=0
-          docker run --rm --cap-drop ALL \
+          docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/repo" \
-            ghcr.io/trufflesecurity/trufflehog:3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca \
-            git file:///repo "$@" --only-verified --json --no-update --fail-on-scan-errors \
-            > trufflehog.json 2> trufflehog.log || status=$?
-          echo "$status" > trufflehog.exit
+            "$image" \
+            git file:///repo "$@" --no-verification --results=verified,unverified,unknown \
+            --json --no-update --fail-on-scan-errors \
+            > "$report_dir/trufflehog.json" 2> "$report_dir/trufflehog.log" || status=$?
+          echo "$status" > "$report_dir/trufflehog.exit"
           # Advisory: scan outcome is reported by the summary step below.
           exit 0
       - if: always()
+        env:
+          REPORT_DIR: ${{ steps.trufflehog.outputs.report_dir }}
+          SCAN_STEP_OUTCOME: ${{ steps.trufflehog.outcome }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json, pathlib
-          code = pathlib.Path("trufflehog.exit").read_text().strip() if pathlib.Path("trufflehog.exit").exists() else "missing"
-          if code != "0":
-              print(f"### trufflehog: scan failed (exit {code}, advisory)")
+          import json, os, pathlib
+          def report_dir():
+              raw = os.environ.get("REPORT_DIR", "")
+              root = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
+              path = pathlib.Path(raw)
+              if (not raw or path.is_symlink() or not path.is_dir()
+                      or path.resolve().parent != root or not path.name.startswith("trufflehog.")):
+                  raise ValueError("missing or invalid scan directory")
+              return path
+          def owned_file(directory, name):
+              path = directory / name
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid scan file")
+              return path
+          outcome = os.environ.get("SCAN_STEP_OUTCOME", "missing")
+          if outcome != "success":
+              print(f"### trufflehog: no qualified count (scan step {outcome}, advisory)")
           else:
               try:
-                  lines = [l for l in pathlib.Path("trufflehog.json").read_text().splitlines() if l.strip()]
-                  n = sum(1 for l in lines if json.loads(l))
-                  print(f"### trufflehog: {n} verified findings (advisory)")
-              except Exception as e:
-                  print(f"### trufflehog: report unreadable ({type(e).__name__}, advisory)")
+                  directory = report_dir()
+                  code = owned_file(directory, "trufflehog.exit").read_text().strip()
+                  if code != "0":
+                      if not code.isascii() or not code.isdecimal() or len(code) > 3 or int(code) > 255:
+                          raise ValueError("invalid scan receipt")
+                      print(f"### trufflehog: scan failed (exit {code}, advisory)")
+                  else:
+                      counts = {"verified": 0, "unverified": 0, "unknown": 0}
+                      with owned_file(directory, "trufflehog.json").open(encoding="utf-8") as report:
+                          for line in report:
+                              if not line.strip():
+                                  continue
+                              result = json.loads(line)
+                              if (not isinstance(result, dict) or type(result.get("Verified")) is not bool
+                                      or not isinstance(result.get("DetectorName"), str) or not result["DetectorName"]):
+                                  raise ValueError("invalid offline result")
+                              error = result.get("VerificationError", "")
+                              if not isinstance(error, str) or (result["Verified"] and error):
+                                  raise ValueError("inconsistent verification status")
+                              status = "verified" if result["Verified"] else ("unknown" if error else "unverified")
+                              counts[status] += 1
+                      print(f"### trufflehog: offline detection (advisory): "
+                            f"scanner-marked verified {counts['verified']}; "
+                            f"unverified {counts['unverified']}; unknown {counts['unknown']}. "
+                            "Provider credential verification not performed; counts are not proof of active credentials.")
+              except (OSError, ValueError, TypeError, KeyError):
+                  print("### trufflehog: missing or invalid report/receipt; no qualified count (advisory)")
           EOF
   gitleaks:
     runs-on: ubuntu-latest
@@ -151,15 +228,26 @@ jobs:
       # uploads a SARIF artifact unless separately disabled. The exact event
       # base..head range covers every commit; schedule/manual scans full
       # history across all fetched refs (--full-history --all).
-      # Image digest-pinned (v8.30.1); bump tag+digest together. No artifact:
-      # findings land only in the job summary below, redacted.
+      # Resolve the registry's immutable image reference. No artifact:
+      # report/log/receipt stay in a runner-owned temp directory.
       - name: Gitleaks (advisory)
+        id: gitleaks
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
+          set -euo pipefail
+          umask 077
+          report_dir="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+          image="$(python3 .github/scripts/validate_dependency_update_policy.py --entry gitleaks-image --image gitleaks --field image)"
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry gitleaks-image --field version)"
+          case "$image" in
+            "ghcr.io/gitleaks/gitleaks:${version}@sha256:"*) ;;
+            *) echo "Gitleaks registry image/version mismatch" >&2; exit 1 ;;
+          esac
           base=""; head=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base="$PR_BASE_SHA"; head="$PR_HEAD_SHA"
@@ -172,22 +260,21 @@ jobs:
             range="--full-history --all"
           fi
           echo "gitleaks range: $range"
-          rm -f gitleaks.sarif gitleaks.exit gitleaks.log
           if [ -n "$base" ] && ! { git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null; }; then
             echo "gitleaks range unavailable: $range"
-            echo "unavailable-range" > gitleaks.exit
+            echo "unavailable-range" > "$report_dir/gitleaks.exit"
             exit 1
           fi
           status=0
           docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD:/repo" \
-            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            -v "$PWD:/repo" -v "$report_dir:/report" \
+            "$image" \
             git --redact --no-banner \
-              --report-format sarif --report-path /repo/gitleaks.sarif \
+              --report-format sarif --report-path /report/gitleaks.sarif \
               --log-opts="--diff-merges=first-parent $range" /repo \
-            > gitleaks.log 2>&1 || status=$?
+            > "$report_dir/gitleaks.log" 2>&1 || status=$?
           # Gitleaks can exit 0 with empty SARIF when Git traversal hits a
           # missing historical object. Diagnostics stay in gitleaks.log
           # (never printed or summarized: they may be secret-adjacent);
@@ -195,31 +282,84 @@ jobs:
           # Match Git revision/traversal errors only: a bare "fatal:" or
           # "unable to read" from an unrelated warning must not hide a
           # completed scan's findings behind an incomplete label.
-          if grep -Eiq '(fatal|error):.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)' gitleaks.log; then
-            echo "incomplete-traversal" > gitleaks.exit
+          if grep -Eiq '(fatal|error):.*(bad object|missing|object not found|unable to read|corrupt|invalid object|not a (tree|blob) object)|missing blob|object not found|failed to (walk|traverse)|traversal (failed|error)' "$report_dir/gitleaks.log"; then
+            echo "incomplete-traversal" > "$report_dir/gitleaks.exit"
             echo "gitleaks scan incomplete: git traversal failure (diagnostics withheld)"
             exit 1
           fi
-          echo "$status" > gitleaks.exit
+          echo "$status" > "$report_dir/gitleaks.exit"
           # Advisory via job continue-on-error: exit 0 = no leaks,
           # 1 = leaks found, other = scan failure; summary distinguishes.
           exit "$status"
       - if: always()
+        env:
+          REPORT_DIR: ${{ steps.gitleaks.outputs.report_dir }}
+          SCAN_STEP_OUTCOME: ${{ steps.gitleaks.outcome }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json, pathlib
-          code = pathlib.Path("gitleaks.exit").read_text().strip() if pathlib.Path("gitleaks.exit").exists() else "missing"
-          if code == "unavailable-range":
-              print("### gitleaks: range unavailable, no commits scanned (advisory)")
-          elif code == "incomplete-traversal":
-              print("### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)")
-          elif code not in ("0", "1"):
-              print(f"### gitleaks: scan failed (exit {code}, advisory)")
+          import json, os, pathlib
+          def sarif_count(path):
+              path = pathlib.Path(path)
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid report file")
+              with path.open(encoding="utf-8") as report:
+                  data = json.load(report)
+              if not isinstance(data, dict) or data.get("version") != "2.1.0":
+                  raise ValueError("invalid SARIF version")
+              runs = data.get("runs")
+              if not isinstance(runs, list) or not runs:
+                  raise ValueError("missing SARIF runs")
+              count = 0
+              for run in runs:
+                  if not isinstance(run, dict):
+                      raise ValueError("invalid SARIF run")
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  name = driver.get("name") if isinstance(driver, dict) else None
+                  results = run.get("results")
+                  if not isinstance(name, str) or name.casefold() != "gitleaks" or not isinstance(results, list):
+                      raise ValueError("invalid SARIF driver or results")
+                  for result in results:
+                      if not isinstance(result, dict) or not isinstance(result.get("ruleId"), str) or not result["ruleId"]:
+                          raise ValueError("invalid SARIF result")
+                  count += len(results)
+              return count
+          def report_dir():
+              raw = os.environ.get("REPORT_DIR", "")
+              root = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
+              path = pathlib.Path(raw)
+              if (not raw or path.is_symlink() or not path.is_dir()
+                      or path.resolve().parent != root or not path.name.startswith("gitleaks.")):
+                  raise ValueError("missing or invalid scan directory")
+              return path
+          def owned_file(directory, name):
+              path = directory / name
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid scan file")
+              return path
+          outcome = os.environ.get("SCAN_STEP_OUTCOME", "missing")
+          if outcome not in ("success", "failure"):
+              print(f"### gitleaks: no qualified count (scan step {outcome}, advisory)")
           else:
               try:
-                  d = json.load(open("gitleaks.sarif"))
-                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
-                  print(f"### gitleaks.sarif: {n} findings (advisory)")
-              except Exception:
-                  print("### gitleaks.sarif: no report (advisory)")
+                  directory = report_dir()
+                  code = owned_file(directory, "gitleaks.exit").read_text().strip()
+                  if code == "unavailable-range":
+                      print("### gitleaks: range unavailable, no commits scanned (advisory)")
+                  elif code == "incomplete-traversal":
+                      print("### gitleaks: scan incomplete, git traversal failure; findings not counted (advisory)")
+                  elif code not in ("0", "1"):
+                      if not code.isascii() or not code.isdecimal() or len(code) > 3 or int(code) > 255:
+                          raise ValueError("invalid scan receipt")
+                      print(f"### gitleaks: scan failed (exit {code}, advisory)")
+                  elif outcome != ("success" if code == "0" else "failure"):
+                      print("### gitleaks: inconsistent step/exit outcome; no qualified count (advisory)")
+                  else:
+                      n = sarif_count(directory / "gitleaks.sarif")
+                      if (code == "0" and n != 0) or (code == "1" and n == 0):
+                          print(f"### gitleaks: inconsistent exit {code}, report contains {n} results; no qualified count (advisory)")
+                      else:
+                          print(f"### gitleaks.sarif: {n} findings (exit {code}, advisory)")
+              except (OSError, ValueError, TypeError, KeyError):
+                  print("### gitleaks: missing or invalid report/receipt; no qualified count (advisory)")
           EOF
