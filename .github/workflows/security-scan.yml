@@ -33,6 +33,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trivy-version --field version)"
           url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trivy-version --artifact trivy-linux-64bit --field url)"
           sha256="$(python3 .github/scripts/validate_dependency_update_policy.py --entry trivy-version --artifact trivy-linux-64bit --field sha256)"
           dir="$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXX")"
@@ -42,6 +43,11 @@ jobs:
           echo "$sha256  $archive" | sha256sum --check --strict
           tar -xzf "$archive" -C "$dir" trivy
           test -x "$dir/trivy"
+          reported="$("$dir/trivy" --version | awk '/^Version:/ {print $2; exit}')"
+          if [ "v$reported" != "$version" ]; then
+            echo "trivy version mismatch: registry $version, binary v$reported" >&2
+            false
+          fi
           "$dir/trivy" fs --scanners vuln,secret,misconfig \
             --severity HIGH,CRITICAL \
             --format sarif --output trivy.sarif --exit-code 0 .
