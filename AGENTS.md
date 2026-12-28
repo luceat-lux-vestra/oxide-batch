@@ -22,7 +22,12 @@ This reference is not a copy of the shared policy. Public contributors follow
 [CONTRIBUTING.md](CONTRIBUTING.md) and the local project contracts; review-only
 tools assess the assigned target scope. Neither requires nor gains private
 shared-policy access, owner execution, managed branch, checkpoint, merge or
-release authority. Governed maintainer work requires the verified shared load.
+release authority. The generic rolling-checkpoint, authoritative execution-state
+reconciliation and crash-recovery procedure intentionally resides in the shared
+policy for governed maintainer work. Public contributors and review-only tools
+use public Issue/PR state and the local evidence rules; they do not administer
+the maintainer's execution/checkpoint record. Governed maintainer work requires
+the verified shared load.
 
 ## Required local authorities
 

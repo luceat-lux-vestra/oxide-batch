@@ -57,9 +57,16 @@ correctness or security, prevent merge-readiness. Incidental statuses from
 optional unselected or retired reviewers do not create obligations; applicable
 selected results and genuine findings remain subject to current qualification.
 A governed maintainer's required final review must establish current candidate
-coverage, with exceptional
-admission only by the owner and applicable substitute evidence under EG-AI-001;
-public contributors and advisory reviewers do not grant exceptions.
+coverage. Any exception follows the accepted OxideBatch contract and the shared
+EG-AI-001 authority, with an explicit owner decision for the exact candidate and
+scope and applicable substitute review evidence. Record the rationale, scope,
+substitute evidence and the omitted final-review status as UNVERIFIED or scoped
+N/A, never PASS; do not waive genuine actionable findings, required native checks
+or live rules. Public contributors and advisory reviewers do not grant
+exceptions. Generic execution checkpoint/recovery administration and
+authoritative reconciliation are intentionally governed-only shared procedures
+under the [Agent instructions](../../AGENTS.md#shared-policy-reference);
+public roles use the local evidence rules and public Issue/PR state.
 
 The current non-strict native ruleset does not alone require a branch update
 after an unaffected base advance. On an unchanged HEAD assess actual required
