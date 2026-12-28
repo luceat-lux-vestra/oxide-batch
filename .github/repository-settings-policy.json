@@ -359,8 +359,7 @@
       "readback": "manual-readback",
       "expected": [
         "EmbarkStudios/cargo-deny-action@*",
-        "rust-lang/crates-io-auth-action@*",
-        "google/osv-scanner-action/osv-scanner-action@*"
+        "rust-lang/crates-io-auth-action@*"
       ],
       "rationale": "Exact third-party allowlist required by current supply-chain and crates.io Trusted Publishing workflows."
     },

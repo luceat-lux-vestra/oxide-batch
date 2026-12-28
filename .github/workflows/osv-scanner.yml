@@ -61,11 +61,15 @@ jobs:
             echo "OSV scanner version does not match registry" >&2
             exit 1
           fi
-          "$binary" --format=sarif --output=results.sarif -r ./
+          scanner_exit=0
+          "$binary" --format=sarif --output=results.sarif -r ./ || scanner_exit=$?
+          printf 'scanner_exit=%s\n' "$scanner_exit" >> "$GITHUB_OUTPUT"
+          exit "$scanner_exit"
       - if: always()
         env:
           CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
           SCAN_OUTCOME: ${{ steps.osv.outcome }}
+          SCANNER_EXIT: ${{ steps.osv.outputs.scanner_exit }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json, os, pathlib
@@ -97,19 +101,26 @@ jobs:
               return count
           cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
           outcome = os.environ.get("SCAN_OUTCOME", "missing")
+          raw_exit = os.environ.get("SCANNER_EXIT", "")
+          scanner_exit = int(raw_exit) if raw_exit in {str(n) for n in range(256)} else None
           if cleanup != "success" or outcome not in ("success", "failure"):
               print(f"### OSV: no qualified count (cleanup {cleanup}, scanner {outcome}, advisory)")
           else:
               try:
                   n = sarif_count("results.sarif")
-                  if outcome == "success" and n > 0:
-                      print(f"### OSV: inconsistent outcome, report contains {n} results (advisory)")
-                  elif outcome == "failure" and n == 0:
-                      print("### OSV: scanner failed with an empty report; no qualified zero (advisory)")
-                  elif outcome == "failure":
-                      print(f"### OSV: report contains {n} findings; scanner failure, completeness unverified (advisory)")
+                  # OSV's pinned CLI uses exit 1 for a vulnerabilities-found
+                  # signal, not a general execution error. Preserve actual exit
+                  # status; a report and code alone do not certify full coverage.
+                  if scanner_exit is None or (scanner_exit == 0) != (outcome == "success"):
+                      print(f"### OSV: report contains {n} results; invocation receipt missing or inconsistent, no qualified count (advisory)")
+                  elif scanner_exit == 0 and n == 0:
+                      print("### results.sarif: 0 findings (advisory, scanner exit 0)")
+                  elif scanner_exit == 1 and n > 0:
+                      print(f"### OSV: report contains {n} findings (advisory, scanner findings exit 1; completeness not independently certified)")
+                  elif scanner_exit in (0, 1):
+                      print(f"### OSV: inconsistent scanner exit {scanner_exit}, report contains {n} results; no qualified count (advisory)")
                   else:
-                      print(f"### results.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+                      print(f"### OSV: scanner exit {scanner_exit}, report contains {n} results; completeness unverified (advisory)")
               except (OSError, ValueError, TypeError):
                   print(f"### OSV: missing or invalid report, no qualified count (scanner {outcome}, advisory)")
           EOF
