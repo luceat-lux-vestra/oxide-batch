@@ -273,7 +273,13 @@
       "owner": "luceat-lux-vestra/oxide-batch#789",
       "validation": "Advisory security-scan workflow, actions-security, dependency-update-policy validator, and Direct Merge Gate.",
       "provenance": {
-        "version": "v0.77.0"
+        "version": "v0.77.0",
+        "artifacts": {
+          "trivy-linux-64bit": {
+            "url": "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz",
+            "sha256": "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          }
+        }
       }
     },
     {
