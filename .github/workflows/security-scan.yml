@@ -23,8 +23,10 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - run: rm -f trivy.sarif
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - id: cleanup
+        run: rm -f trivy.sarif
+      - id: trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
           scan-type: fs
@@ -36,8 +38,24 @@ jobs:
           output: trivy.sarif
           exit-code: '0'
       - if: always()
+        env:
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
+          SCAN_OUTCOME: ${{ steps.trivy.outcome }}
         run: |
-          python3 -c "import json,collections,sys; d=json.load(open('trivy.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### trivy.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### trivy.sarif: no report' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
+          outcome = os.environ.get("SCAN_OUTCOME", "missing")
+          if cleanup != "success":
+              print(f"### trivy.sarif: not counted, stale-report cleanup {cleanup} (advisory)")
+          else:
+              try:
+                  d = json.load(open("trivy.sarif"))
+                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
+                  print(f"### trivy.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+              except Exception:
+                  print(f"### trivy.sarif: no report (advisory, scanner outcome: {outcome})")
+          EOF
   trufflehog:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -124,15 +142,25 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
+          base=""; head=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            range="$PR_BASE_SHA..$PR_HEAD_SHA"
+            base="$PR_BASE_SHA"; head="$PR_HEAD_SHA"
           elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            range="$PUSH_BEFORE_SHA..$GITHUB_SHA"
+            base="$PUSH_BEFORE_SHA"; head="$GITHUB_SHA"
+          fi
+          if [ -n "$base" ]; then
+            range="$base..$head"
           else
             range="--full-history --all"
           fi
           echo "gitleaks range: $range"
-          rm -f gitleaks.sarif
+          rm -f gitleaks.sarif gitleaks.exit
+          if [ -n "$base" ] && ! { git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null; }; then
+            echo "gitleaks range unavailable: $range"
+            echo "unavailable-range" > gitleaks.exit
+            exit 1
+          fi
+          status=0
           docker run --rm --network none --cap-drop ALL \
             --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -e HOME=/tmp \
@@ -140,7 +168,25 @@ jobs:
             ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             git --redact --no-banner \
               --report-format sarif --report-path /repo/gitleaks.sarif \
-              --log-opts="--diff-merges=first-parent $range" /repo
+              --log-opts="--diff-merges=first-parent $range" /repo || status=$?
+          echo "$status" > gitleaks.exit
+          # Advisory via job continue-on-error: exit 0 = no leaks,
+          # 1 = leaks found, other = scan failure; summary distinguishes.
+          exit "$status"
       - if: always()
         run: |
-          python3 -c "import json; d=json.load(open('gitleaks.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### gitleaks.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### gitleaks.sarif: no report' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          code = pathlib.Path("gitleaks.exit").read_text().strip() if pathlib.Path("gitleaks.exit").exists() else "missing"
+          if code == "unavailable-range":
+              print("### gitleaks: range unavailable, no commits scanned (advisory)")
+          elif code not in ("0", "1"):
+              print(f"### gitleaks: scan failed (exit {code}, advisory)")
+          else:
+              try:
+                  d = json.load(open("gitleaks.sarif"))
+                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
+                  print(f"### gitleaks.sarif: {n} findings (advisory)")
+              except Exception:
+                  print("### gitleaks.sarif: no report (advisory)")
+          EOF

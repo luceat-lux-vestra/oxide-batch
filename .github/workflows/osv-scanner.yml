@@ -26,8 +26,10 @@ jobs:
           submodules: recursive
       # Clear any committed/stale report so the summary can only count
       # a report produced by this scan; missing = no report, not zero.
-      - run: rm -f results.sarif
-      - uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+      - id: cleanup
+        run: rm -f results.sarif
+      - id: osv
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
         with:
           scan-args: |-
             --format=sarif
@@ -35,5 +37,21 @@ jobs:
             -r
             ./
       - if: always()
+        env:
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
+          SCAN_OUTCOME: ${{ steps.osv.outcome }}
         run: |
-          python3 -c "import json,collections,sys; d=json.load(open('results.sarif')); n=sum(len(r.get('results',[])) for r in d.get('runs',[])); print(f'### results.sarif: {n} findings (advisory)')" >> "$GITHUB_STEP_SUMMARY" || echo '### results.sarif: no report' >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
+          outcome = os.environ.get("SCAN_OUTCOME", "missing")
+          if cleanup != "success":
+              print(f"### results.sarif: not counted, stale-report cleanup {cleanup} (advisory)")
+          else:
+              try:
+                  d = json.load(open("results.sarif"))
+                  n = sum(len(r.get("results", [])) for r in d.get("runs", []))
+                  print(f"### results.sarif: {n} findings (advisory, scanner outcome: {outcome})")
+              except Exception:
+                  print(f"### results.sarif: no report (advisory, scanner outcome: {outcome})")
+          EOF
