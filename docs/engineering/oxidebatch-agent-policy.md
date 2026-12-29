@@ -1,6 +1,6 @@
 # OxideBatch domain engineering instructions
 
-**Status:** Repository-local normative domain instructions. Read with the local [agent execution policy](agent-execution-policy.md) and [recovery contract](agent-recovery.md). Paths in code spans are repository-relative unless otherwise stated. Accepted ADRs and canonical owned contracts govern product semantics.
+**Status:** Repository-local normative domain instructions. Read with [Agent instructions](../../AGENTS.md) and [repository policy](../governance/repository-policy.md). Owner-authorized governed work also requires the verified common EG-AI-001 policy reference. Paths in code spans are repository-relative unless otherwise stated. Accepted ADRs and canonical owned contracts govern product semantics.
 
 ## Mission and non-negotiable direction
 
@@ -217,7 +217,7 @@ root cause far enough to justify the owning layer before changing product code,
 tests/oracles, evidence/provenance, workflow policy, or the execution environment.
 
 Material unknown or insufficient evidence blocks the dependent decision;
-record the actual evidence status under the local agent execution policy.
+record the actual reviewed candidate, scope and evidence status under the repository policy and, for governed maintainer work, common EG-AI-001.
 Do not weaken, delete, bypass, or reconfigure valid tests, conformance
 requirements, evidence obligations, or hardening/review policy merely to obtain
 a green run.
