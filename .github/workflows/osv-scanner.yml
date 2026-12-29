@@ -1,0 +1,126 @@
+name: OSV-Scanner
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "30 12 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read # Default read-only token for advisory scanning.
+concurrency:
+  group: osv-scanner-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read # Check out the reviewed tree for advisory scanning.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: recursive
+      # Clear any committed/stale report so the summary can only count
+      # a report produced by this scan; missing = no report, not zero.
+      - id: cleanup
+        run: |
+          rm -f results.sarif
+          test ! -e results.sarif && test ! -L results.sarif
+      # Use the same upstream scanner release and scan arguments without
+      # a GitHub Actions package-license metadata exception. Verify the
+      # registry-pinned official release binary before any execution.
+      - id: osv
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          version="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --field version)"
+          url="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --artifact osv-scanner-linux-amd64 --field url)"
+          sha256="$(python3 .github/scripts/validate_dependency_update_policy.py --entry osv-scanner-version --artifact osv-scanner-linux-amd64 --field sha256)"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$url" != "https://github.com/google/osv-scanner/releases/download/$version/osv-scanner_linux_amd64" ]]; then
+            echo "OSV registry release artifact is not the expected official Linux AMD64 binary" >&2
+            exit 1
+          fi
+          dir="$(mktemp -d "$RUNNER_TEMP/osv-scanner.XXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          binary="$dir/osv-scanner"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --retry-delay 2 "$url" --output "$binary"
+          observed_sha256="$(sha256sum "$binary")"
+          if [[ "${observed_sha256%% *}" != "$sha256" ]]; then
+            echo "OSV release binary SHA-256 mismatch" >&2
+            exit 1
+          fi
+          chmod 0700 "$binary"
+          reported="$("$binary" --version 2>&1)"
+          if ! grep -Fxq "osv-scanner version: ${version#v}" <<< "$reported"; then
+            echo "OSV scanner version does not match registry" >&2
+            exit 1
+          fi
+          scanner_exit=0
+          "$binary" --format=sarif --output=results.sarif -r ./ || scanner_exit=$?
+          printf 'scanner_exit=%s\n' "$scanner_exit" >> "$GITHUB_OUTPUT"
+          exit "$scanner_exit"
+      - if: always()
+        env:
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
+          SCAN_OUTCOME: ${{ steps.osv.outcome }}
+          SCANNER_EXIT: ${{ steps.osv.outputs.scanner_exit }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          def sarif_count(path):
+              path = pathlib.Path(path)
+              if path.is_symlink() or not path.is_file():
+                  raise ValueError("missing or invalid report file")
+              with path.open(encoding="utf-8") as report:
+                  data = json.load(report)
+              if not isinstance(data, dict) or data.get("version") != "2.1.0":
+                  raise ValueError("invalid SARIF version")
+              runs = data.get("runs")
+              if not isinstance(runs, list) or not runs:
+                  raise ValueError("missing SARIF runs")
+              count = 0
+              for run in runs:
+                  if not isinstance(run, dict):
+                      raise ValueError("invalid SARIF run")
+                  tool = run.get("tool")
+                  driver = tool.get("driver") if isinstance(tool, dict) else None
+                  name = driver.get("name") if isinstance(driver, dict) else None
+                  results = run.get("results")
+                  if not isinstance(name, str) or name.casefold() != "osv-scanner" or not isinstance(results, list):
+                      raise ValueError("invalid SARIF driver or results")
+                  for result in results:
+                      if not isinstance(result, dict) or not isinstance(result.get("ruleId"), str) or not result["ruleId"]:
+                          raise ValueError("invalid SARIF result")
+                  count += len(results)
+              return count
+          cleanup = os.environ.get("CLEANUP_OUTCOME", "missing")
+          outcome = os.environ.get("SCAN_OUTCOME", "missing")
+          raw_exit = os.environ.get("SCANNER_EXIT", "")
+          scanner_exit = int(raw_exit) if raw_exit in {str(n) for n in range(256)} else None
+          if cleanup != "success" or outcome not in ("success", "failure"):
+              print(f"### OSV: no qualified count (cleanup {cleanup}, scanner {outcome}, advisory)")
+          else:
+              try:
+                  n = sarif_count("results.sarif")
+                  # OSV's pinned CLI uses exit 1 for a vulnerabilities-found
+                  # signal, not a general execution error. Preserve actual exit
+                  # status; a report and code alone do not certify full coverage.
+                  if scanner_exit is None or (scanner_exit == 0) != (outcome == "success"):
+                      print(f"### OSV: report contains {n} results; invocation receipt missing or inconsistent, no qualified count (advisory)")
+                  elif scanner_exit == 0 and n == 0:
+                      print("### results.sarif: 0 findings (advisory, scanner exit 0)")
+                  elif scanner_exit == 1 and n > 0:
+                      print(f"### OSV: report contains {n} findings (advisory, scanner findings exit 1; completeness not independently certified)")
+                  elif scanner_exit in (0, 1):
+                      print(f"### OSV: inconsistent scanner exit {scanner_exit}, report contains {n} results; no qualified count (advisory)")
+                  else:
+                      print(f"### OSV: scanner exit {scanner_exit}, report contains {n} results; completeness unverified (advisory)")
+              except (OSError, ValueError, TypeError):
+                  print(f"### OSV: missing or invalid report, no qualified count (scanner {outcome}, advisory)")
+          EOF
