@@ -5077,9 +5077,9 @@ fn one_item_counts_756() -> Result<ChunkCounts, Box<dyn Error>> {
 fn retry_job_revisions_756() -> Result<ChunkComponentRevisions, Box<dyn Error>> {
     let v1 = StateSchemaVersion::new(1)?;
     let contract = ChunkRestartContract::new(
-        StateSchemaId::new("pg.756.pos")?,
+        StateSchemaId::new("postgres.chunk.position")?,
         v1,
-        StateSchemaId::new("pg.756.ctx")?,
+        StateSchemaId::new("postgres.chunk.context")?,
         v1,
         ChunkDeliveryMode::AtomicSameResource,
     );

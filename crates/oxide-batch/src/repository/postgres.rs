@@ -7550,9 +7550,269 @@ impl PostgresChunkTransaction {
             .ok_or(ChunkTransactionError::NotCommitted)
     }
 
+    fn prepare_step_commit(
+        &self,
+        counts: ChunkCounts,
+    ) -> Result<StepCommitMetadata, ChunkTransactionError> {
+        let empty_state = FaultStateEnvelope::empty();
+        let empty_payload = durable_fault_payload(&empty_state)?;
+        let empty_checksum = empty_state
+            .checksum()
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let receipt = catch_unwind(AssertUnwindSafe(|| {
+            self.state_provider
+                .state_for_commit(self.committed_counts, counts)
+        }))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(ChunkTransactionError::NotCommitted)?;
+        let payloads = EncodedReceiptPayloads::encode(&receipt)?;
+        let next_version = self
+            .expected_version
+            .get()
+            .checked_add(1)
+            .map(ExecutionVersion::new)
+            .ok_or(ChunkTransactionError::NotCommitted)?;
+        let step_id = database_id(
+            self.context.step_execution_id().get(),
+            IdentifierKind::StepExecution,
+        )
+        .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let job_id = database_id(
+            self.context.job_execution_id().get(),
+            IdentifierKind::JobExecution,
+        )
+        .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let updated_at_millis = system_time_millis(self.clock.now())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let next_version_db =
+            database_version(next_version).map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let expected_version_db = database_version(self.expected_version)
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        Ok(StepCommitMetadata {
+            receipt,
+            payloads,
+            empty_payload,
+            empty_checksum,
+            updated_at_millis,
+            next_version,
+            next_version_db,
+            expected_version_db,
+            step_id,
+            job_id,
+        })
+    }
+
+    async fn execute_step_commit_update(
+        &mut self,
+        meta: &StepCommitMetadata,
+        counts: &StepCommitCounts,
+    ) -> Result<(), ChunkTransactionError> {
+        let fault_format_version = i16::try_from(FaultStateEnvelope::FORMAT_VERSION)
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let fault_schema_version = i32::try_from(FaultStateEnvelope::SCHEMA_VERSION)
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let result = sqlx::query(
+            "UPDATE oxide_batch.ob_step_execution SET \
+             read_count = $1, processed_count = $2, write_count = $3, \
+             filter_count = $4, commit_count = $5, rollback_count = $6, \
+             checkpoint_format = $7, checkpoint_schema = $8, \
+             checkpoint_schema_version = $9, checkpoint_payload = $10, \
+             context_format = $11, context_schema = $12, \
+             context_schema_version = $13, context_payload = $14, \
+             read_skip_count = read_skip_count + $20, \
+             process_skip_count = process_skip_count + $21, \
+             write_skip_count = write_skip_count + $22, \
+             no_rollback_count = no_rollback_count + $23, \
+             fault_state_format = $24, fault_state_schema = $25, \
+             fault_state_schema_version = $26, fault_state_payload = $27, \
+             fault_state_checksum = $28, \
+             updated_at = to_timestamp($15::double precision / 1000.0), version = $16 \
+             WHERE id = $17 AND job_execution_id = $18 \
+             AND version = $19 AND status = 'STARTED'",
+        )
+        .bind(counts.read)
+        .bind(counts.processed)
+        .bind(counts.written)
+        .bind(counts.filtered)
+        .bind(counts.committed)
+        .bind(counts.rolled_back)
+        .bind(meta.payloads.checkpoint_format_version)
+        .bind(meta.receipt.checkpoint().schema_id().as_str())
+        .bind(meta.payloads.checkpoint_schema_version)
+        .bind(Json(&meta.payloads.checkpoint_payload))
+        .bind(meta.payloads.context_format_version)
+        .bind(meta.receipt.execution_context().schema_id().as_str())
+        .bind(meta.payloads.context_schema_version)
+        .bind(Json(&meta.payloads.context_payload))
+        .bind(meta.updated_at_millis)
+        .bind(meta.next_version_db)
+        .bind(meta.step_id)
+        .bind(meta.job_id)
+        .bind(meta.expected_version_db)
+        .bind(counts.read_skips)
+        .bind(counts.process_skips)
+        .bind(counts.write_skips)
+        .bind(counts.no_rollbacks)
+        .bind(fault_format_version)
+        .bind(FaultStateEnvelope::FORMAT)
+        .bind(fault_schema_version)
+        .bind(Json(&meta.empty_payload))
+        .bind(meta.empty_checksum.as_slice())
+        .execute(&mut **self.connection()?)
+        .await;
+        if !matches!(result, Ok(done) if done.rows_affected() == 1) {
+            rollback_chunk_transaction(&mut self.connection).await;
+            return Err(ChunkTransactionError::NotCommitted);
+        }
+        Ok(())
+    }
+
+    async fn upsert_component_state_envelope(
+        &mut self,
+        step_id: i64,
+        envelope: &ComponentStateEnvelope,
+    ) -> Result<(), ChunkTransactionError> {
+        let schema_version = i32::try_from(envelope.schema_version().get())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let codec_version = i32::try_from(envelope.codec_version().get())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let checksum_algorithm = i16::try_from(envelope.checksum_algorithm())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let checksum_algorithm_version = i16::try_from(envelope.checksum_algorithm_version())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let checksum = envelope.checksum().to_vec();
+        let payload = envelope
+            .payload()
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        // `payload` binds to `bytea`: the exact codec-produced bytes are stored
+        // and later read back verbatim, so the checksum recomputed in
+        // `ComponentStateEnvelope::from_durable` always matches the checksum
+        // computed at encode time -- no `jsonb` round-trip can reserialize the
+        // payload in between.
+        let (payload_kind, payload_bytes, external_content_id, external_encoded_len) =
+            encode_component_state_payload(payload)?;
+        let updated_at_millis = system_time_millis(self.clock.now())
+            .map_err(|_| ChunkTransactionError::NotCommitted)?;
+        let result = sqlx::query(COMPONENT_STATE_UPSERT)
+            .bind(step_id)
+            .bind(envelope.namespace().as_str())
+            .bind(envelope.schema_id().as_str())
+            .bind(schema_version)
+            .bind(envelope.codec_id().as_str())
+            .bind(codec_version)
+            .bind(checksum_algorithm)
+            .bind(checksum_algorithm_version)
+            .bind(checksum)
+            .bind(payload_kind)
+            .bind(payload_bytes)
+            .bind(external_content_id)
+            .bind(external_encoded_len)
+            .bind(updated_at_millis)
+            .execute(&mut **self.connection()?)
+            .await;
+        if !matches!(result, Ok(done) if done.rows_affected() == 1) {
+            rollback_chunk_transaction(&mut self.connection).await;
+            return Err(ChunkTransactionError::NotCommitted);
+        }
+        Ok(())
+    }
+
     fn discard_connection(&mut self) {
         if let Some(connection) = &mut self.connection {
             connection.close_on_drop();
+        }
+    }
+}
+
+struct StepCommitCounts {
+    read: i64,
+    processed: i64,
+    written: i64,
+    filtered: i64,
+    committed: i64,
+    rolled_back: i64,
+    read_skips: i64,
+    process_skips: i64,
+    write_skips: i64,
+    no_rollbacks: i64,
+}
+
+impl StepCommitCounts {
+    fn encode(
+        next_counts: ExecutionCounts,
+        fault: ChunkFaultProgress,
+    ) -> Result<Self, ChunkTransactionError> {
+        Ok(Self {
+            read: chunk_database_count(next_counts.read())?,
+            processed: chunk_database_count(next_counts.processed())?,
+            written: chunk_database_count(next_counts.written())?,
+            filtered: chunk_database_count(next_counts.filtered())?,
+            committed: chunk_database_count(next_counts.committed())?,
+            rolled_back: chunk_database_count(next_counts.rolled_back())?,
+            read_skips: chunk_database_count(fault.skips().read())?,
+            process_skips: chunk_database_count(fault.skips().process())?,
+            write_skips: chunk_database_count(fault.skips().write())?,
+            no_rollbacks: chunk_database_count(fault.no_rollbacks())?,
+        })
+    }
+}
+
+struct EncodedReceiptPayloads {
+    checkpoint_payload: Value,
+    checkpoint_format_version: i16,
+    checkpoint_schema_version: i32,
+    context_payload: Value,
+    context_format_version: i16,
+    context_schema_version: i32,
+}
+
+impl EncodedReceiptPayloads {
+    fn encode(receipt: &ChunkCommitReceipt) -> Result<Self, ChunkTransactionError> {
+        let checkpoint = receipt.checkpoint();
+        let context = receipt.execution_context();
+        Ok(Self {
+            checkpoint_payload: durable_payload(checkpoint)?,
+            checkpoint_format_version: i16::try_from(checkpoint.format_version())
+                .map_err(|_| ChunkTransactionError::NotCommitted)?,
+            checkpoint_schema_version: i32::try_from(checkpoint.schema_version().get())
+                .map_err(|_| ChunkTransactionError::NotCommitted)?,
+            context_payload: durable_payload(context)?,
+            context_format_version: i16::try_from(context.format_version())
+                .map_err(|_| ChunkTransactionError::NotCommitted)?,
+            context_schema_version: i32::try_from(context.schema_version().get())
+                .map_err(|_| ChunkTransactionError::NotCommitted)?,
+        })
+    }
+}
+
+struct StepCommitMetadata {
+    receipt: ChunkCommitReceipt,
+    payloads: EncodedReceiptPayloads,
+    empty_payload: Value,
+    empty_checksum: [u8; 32],
+    updated_at_millis: i64,
+    next_version: ExecutionVersion,
+    next_version_db: i64,
+    expected_version_db: i64,
+    step_id: i64,
+    job_id: i64,
+}
+
+fn encode_component_state_payload(
+    payload: ComponentStatePayload,
+) -> Result<ComponentStatePayloadColumns, ChunkTransactionError> {
+    match payload {
+        ComponentStatePayload::Inline(bytes) => Ok(("INLINE", Some(bytes), None, None)),
+        ComponentStatePayload::External(reference) => {
+            let encoded_len = i64::try_from(reference.encoded_len())
+                .map_err(|_| ChunkTransactionError::NotCommitted)?;
+            Ok((
+                "EXTERNAL",
+                None,
+                Some(reference.content_id().as_bytes().to_vec()),
+                Some(encoded_len),
+            ))
         }
     }
 }
@@ -7640,10 +7900,6 @@ impl ChunkTransaction for PostgresChunkTransaction {
         self.commit_with_component_state(counts, fault, &[])
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the atomic business/progress bind and commit boundary remains visible"
-    )]
     fn commit_with_component_state<'a>(
         &'a mut self,
         counts: ChunkCounts,
@@ -7656,182 +7912,13 @@ impl ChunkTransaction for PostgresChunkTransaction {
                 return Err(ChunkTransactionError::NotCommitted);
             }
             let next_counts = add_chunk_counts(self.committed_counts, counts)?;
-            let empty_state = FaultStateEnvelope::empty();
-            let empty_payload = durable_fault_payload(&empty_state)?;
-            let empty_checksum = empty_state
-                .checksum()
-                .map_err(|_| ChunkTransactionError::NotCommitted)?;
-            let receipt = catch_unwind(AssertUnwindSafe(|| {
-                self.state_provider
-                    .state_for_commit(self.committed_counts, counts)
-            }))
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ChunkTransactionError::NotCommitted)?;
-            let checkpoint_payload = durable_payload(receipt.checkpoint())?;
-            let context_payload = durable_payload(receipt.execution_context())?;
-            let next_version = self
-                .expected_version
-                .get()
-                .checked_add(1)
-                .map(ExecutionVersion::new)
-                .ok_or(ChunkTransactionError::NotCommitted)?;
-            let step_id = database_id(
-                self.context.step_execution_id().get(),
-                IdentifierKind::StepExecution,
-            )
-            .map_err(|_| ChunkTransactionError::NotCommitted)?;
-            let job_id = database_id(
-                self.context.job_execution_id().get(),
-                IdentifierKind::JobExecution,
-            )
-            .map_err(|_| ChunkTransactionError::NotCommitted)?;
-            let result = sqlx::query(
-                "UPDATE oxide_batch.ob_step_execution SET \
-                 read_count = $1, processed_count = $2, write_count = $3, \
-                 filter_count = $4, commit_count = $5, rollback_count = $6, \
-                 checkpoint_format = $7, checkpoint_schema = $8, \
-                 checkpoint_schema_version = $9, checkpoint_payload = $10, \
-                 context_format = $11, context_schema = $12, \
-                 context_schema_version = $13, context_payload = $14, \
-                 read_skip_count = read_skip_count + $20, \
-                 process_skip_count = process_skip_count + $21, \
-                 write_skip_count = write_skip_count + $22, \
-                 no_rollback_count = no_rollback_count + $23, \
-                 fault_state_format = $24, fault_state_schema = $25, \
-                 fault_state_schema_version = $26, fault_state_payload = $27, \
-                 fault_state_checksum = $28, \
-                 updated_at = to_timestamp($15::double precision / 1000.0), version = $16 \
-                 WHERE id = $17 AND job_execution_id = $18 \
-                 AND version = $19 AND status = 'STARTED'",
-            )
-            .bind(chunk_database_count(next_counts.read())?)
-            .bind(chunk_database_count(next_counts.processed())?)
-            .bind(chunk_database_count(next_counts.written())?)
-            .bind(chunk_database_count(next_counts.filtered())?)
-            .bind(chunk_database_count(next_counts.committed())?)
-            .bind(chunk_database_count(next_counts.rolled_back())?)
-            .bind(
-                i16::try_from(receipt.checkpoint().format_version())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(receipt.checkpoint().schema_id().as_str())
-            .bind(
-                i32::try_from(receipt.checkpoint().schema_version().get())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(Json(checkpoint_payload))
-            .bind(
-                i16::try_from(receipt.execution_context().format_version())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(receipt.execution_context().schema_id().as_str())
-            .bind(
-                i32::try_from(receipt.execution_context().schema_version().get())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(Json(context_payload))
-            .bind(
-                system_time_millis(self.clock.now())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(database_version(next_version).map_err(|_| ChunkTransactionError::NotCommitted)?)
-            .bind(step_id)
-            .bind(job_id)
-            .bind(
-                database_version(self.expected_version)
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(chunk_database_count(fault.skips().read())?)
-            .bind(chunk_database_count(fault.skips().process())?)
-            .bind(chunk_database_count(fault.skips().write())?)
-            .bind(chunk_database_count(fault.no_rollbacks())?)
-            .bind(
-                i16::try_from(FaultStateEnvelope::FORMAT_VERSION)
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(FaultStateEnvelope::FORMAT)
-            .bind(
-                i32::try_from(FaultStateEnvelope::SCHEMA_VERSION)
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?,
-            )
-            .bind(Json(empty_payload))
-            .bind(empty_checksum.as_slice())
-            .execute(&mut **self.connection()?)
-            .await;
-
-            let Ok(result) = result else {
-                rollback_chunk_transaction(&mut self.connection).await;
-                return Err(ChunkTransactionError::NotCommitted);
-            };
-            let affected = result.rows_affected();
-            if affected != 1 {
-                rollback_chunk_transaction(&mut self.connection).await;
-                return Err(ChunkTransactionError::NotCommitted);
-            }
-
+            let step_counts = StepCommitCounts::encode(next_counts, fault)?;
+            let meta = self.prepare_step_commit(counts)?;
+            self.execute_step_commit_update(&meta, &step_counts).await?;
             for envelope in component_state {
-                let schema_version = i32::try_from(envelope.schema_version().get())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                let codec_version = i32::try_from(envelope.codec_version().get())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                let checksum_algorithm = i16::try_from(envelope.checksum_algorithm())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                let checksum_algorithm_version =
-                    i16::try_from(envelope.checksum_algorithm_version())
-                        .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                let checksum = envelope.checksum().to_vec();
-                let payload = envelope
-                    .payload()
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                // `payload` binds to `bytea`: the exact codec-produced bytes
-                // are stored and later read back verbatim, so the checksum
-                // recomputed in `ComponentStateEnvelope::from_durable` always
-                // matches the checksum computed at encode time -- no `jsonb`
-                // round-trip can reserialize the payload in between.
-                let (payload_kind, payload_bytes, external_content_id, external_encoded_len): ComponentStatePayloadColumns =
-                    match payload {
-                    ComponentStatePayload::Inline(bytes) => ("INLINE", Some(bytes), None, None),
-                    ComponentStatePayload::External(reference) => {
-                        let encoded_len = i64::try_from(reference.encoded_len())
-                            .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                        (
-                            "EXTERNAL",
-                            None,
-                            Some(reference.content_id().as_bytes().to_vec()),
-                            Some(encoded_len),
-                        )
-                    }
-                };
-                let updated_at_millis = system_time_millis(self.clock.now())
-                    .map_err(|_| ChunkTransactionError::NotCommitted)?;
-                let result = sqlx::query(COMPONENT_STATE_UPSERT)
-                    .bind(step_id)
-                    .bind(envelope.namespace().as_str())
-                    .bind(envelope.schema_id().as_str())
-                    .bind(schema_version)
-                    .bind(envelope.codec_id().as_str())
-                    .bind(codec_version)
-                    .bind(checksum_algorithm)
-                    .bind(checksum_algorithm_version)
-                    .bind(checksum)
-                    .bind(payload_kind)
-                    .bind(payload_bytes)
-                    .bind(external_content_id)
-                    .bind(external_encoded_len)
-                    .bind(updated_at_millis)
-                    .execute(&mut **self.connection()?)
-                    .await;
-                let Ok(result) = result else {
-                    rollback_chunk_transaction(&mut self.connection).await;
-                    return Err(ChunkTransactionError::NotCommitted);
-                };
-                if result.rows_affected() != 1 {
-                    rollback_chunk_transaction(&mut self.connection).await;
-                    return Err(ChunkTransactionError::NotCommitted);
-                }
+                self.upsert_component_state_envelope(meta.step_id, envelope)
+                    .await?;
             }
-
             let connection = self
                 .connection
                 .take()
@@ -7839,9 +7926,9 @@ impl ChunkTransaction for PostgresChunkTransaction {
             commit_postgres_connection(connection)
                 .await
                 .map_err(|()| ChunkTransactionError::CommitOutcomeUnknown)?;
-            self.expected_version = next_version;
+            self.expected_version = meta.next_version;
             self.committed_counts = next_counts;
-            Ok(receipt)
+            Ok(meta.receipt)
         })
     }
 
