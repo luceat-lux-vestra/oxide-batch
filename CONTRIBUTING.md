@@ -14,6 +14,10 @@ Thank you for helping build OxideBatch.
   definition-of-ready, definition-of-done, RFC, and review requirements.
 - Follow the [coding conventions](docs/engineering/coding-conventions.md) and
   [Rust API design guidelines](docs/api/design-guidelines.md).
+- Follow the public project contracts in [AGENTS.md](AGENTS.md) and the
+  [repository policy](docs/governance/repository-policy.md#pull-requests).
+  Public contributors and review-only tools do not require private shared-policy
+  access; owner-authorized governed execution is a separate responsibility.
 
 ## Development workflow
 
@@ -37,7 +41,11 @@ spike/123-short-description
 
 ## Quality checks
 
-Run these commands before opening a pull request:
+Run applicable local checks before opening a pull request, expanding coverage
+with the changed contract and risk under the [domain validation instructions](docs/engineering/oxidebatch-agent-policy.md#local-validation).
+These are examples for affected product changes, not a blanket full-workspace
+local requirement for unrelated narrow changes. Required native CI and product
+evidence remain unchanged:
 
 ```shell
 cargo fmt --all -- --check

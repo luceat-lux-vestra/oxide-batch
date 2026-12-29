@@ -24,10 +24,11 @@ Allowed branch prefixes are `feat/`, `fix/`, `docs/`, `refactor/`, `test/`,
 - Every post-bootstrap change to `main` must use a pull request.
 - Review conversations must be resolved.
 - The required GitHub Actions `Direct Merge Gate` must pass.
-- Exact-final-HEAD review/evidence and current-composition judgment remain
-  mandatory; a green gate is necessary but never sufficient. The current
-  native ruleset is non-strict; follow the local [recovery contract](../engineering/agent-recovery.md#same-head-evidence-after-base-advancement)
-  rather than assuming base freshness or blanket evidence reuse.
+- Exact current candidate evidence, applicable required final review and
+  current-composition judgment remain mandatory; a green gate is necessary but
+  never sufficient. Use the repository-specific evidence rules below and the
+  [shared policy reference](../../AGENTS.md#shared-policy-reference) for governed
+  maintainer work rather than assuming base freshness or blanket evidence reuse.
 - Reconcile the exact required context and GitHub Actions producer from the
   live ruleset and checked-in settings policy. Only a verified exact candidate
   may be squash-merged with the expected HEAD guard; read back merged main.
@@ -39,6 +40,46 @@ Allowed branch prefixes are `feat/`, `fix/`, `docs/`, `refactor/`, `test/`,
 - Only squash merge is enabled.
 - The live main ruleset has **no bypass actors**. Do not assume owner/admin
   bypass authority; read live enforcement before a consequential merge action.
+
+### OxideBatch candidate evidence
+
+Public contributor and review-only evidence identifies the actual reviewed
+candidate and applicable scope. A PASS describes only that reviewed candidate
+and scope, not fresh coverage of a later HEAD. Re-review changed relevant
+content; an earlier advisory finding may be cited only after comparing both
+HEADs and their relevant diff, confirming the reviewed content and relevant
+evidence inputs (including dependencies and configuration) are unchanged, and
+establishing the current composition does not invalidate affected interactions.
+Record both HEADs, unchanged scope and rationale; otherwise re-review. Report
+UNVERIFIED if current affirmative coverage is missing. Pending or conflicting
+applicable required checks or review obligations, or material unknowns affecting
+correctness or security, prevent merge-readiness. Incidental statuses from
+optional unselected or retired reviewers do not create obligations; applicable
+selected results and genuine findings remain subject to current qualification.
+A governed maintainer's required final review must establish current candidate
+coverage. Any exception follows the accepted OxideBatch contract and the shared
+EG-AI-001 authority, with an explicit owner decision for the exact candidate and
+scope and applicable substitute review evidence. Record the rationale, scope,
+substitute evidence and the omitted final-review status as UNVERIFIED or scoped
+N/A, never PASS; do not waive genuine actionable findings, required native checks
+or live rules. Public contributors and advisory reviewers do not grant
+exceptions. Generic execution checkpoint/recovery administration and
+authoritative reconciliation are intentionally governed-only shared procedures
+under the [Agent instructions](../../AGENTS.md#shared-policy-reference);
+public roles use the local evidence rules and public Issue/PR state.
+
+The current non-strict native ruleset does not alone require a branch update
+after an unaffected base advance. On an unchanged HEAD assess actual required
+check provenance, current mergeability and semantic interaction. An old
+synthetic merge result is proof of its old composition, not the new one.
+In OxideBatch, relevant interaction includes Cargo manifests/lockfile and the
+feature graph, toolchain or workflow changes, durable state schema/codec and
+migrations, restart/recovery, APIs/protocols, generated artifacts, test inputs,
+and runtime/delivery contracts. Requalify affected proof when any such input or
+the current composition materially changes. A separately protected release
+recovery lineage retains its own enforceable obligations; never bypass current
+native rules, required Direct Merge Gate or product/release proof, irrespective
+of any retained evidence.
 
 The checked-in `.github/repository-settings-policy.json` records desired
 repository controls, not proof of live enforcement. Reconcile known material
@@ -85,10 +126,10 @@ resolve them. No recurring or blanket manual audit, replacement checker,
 new required status context or dedicated privileged credential is needed.
 Arbitrary out-of-band settings drift may not be detected immediately.
 
-This local policy adopts the scoped verification contract from
-[EG #59](https://github.com/luceat-lux-vestra/engineering-governance/issues/59);
-the [central revision](https://github.com/luceat-lux-vestra/engineering-governance/blob/e9adde756f4eb183e14f8c5b89e5f7b7fad1ce3e/docs/engineering/ci-policy.md)
-is decision provenance, not a runtime dependency.
+The scoped live-settings verification contract has historical decision
+provenance in EG #59. That historical central revision is not a runtime
+locator; current owner-authorized common execution uses the verified stable
+[EG-AI-001 reference](../../AGENTS.md#shared-policy-reference).
 
 The initial repository commit is the sole bootstrap exception because the
 ruleset cannot exist until the repository and its default branch exist.
@@ -119,8 +160,10 @@ public runtime release.
   status, and breaking-change disposition remain maintainer decisions.
 - CODEOWNERS remains the reviewer mechanism; automation does not fabricate an
   approving reviewer for the single-maintainer repository.
-- AI review is optional advisory output for trusted contributors, is not a
-  required check, and has no approval or merge authority.
+- Public contributor and review-only AI output is advisory, not a required
+  native status check, and grants neither approval nor merge authority.
+  Owner-authorized governed work follows the shared final-review admission
+  contract and the local candidate evidence rules above.
 - Scheduled supply-chain failures create or update one owned issue.
 - Protected version tags prepare draft Releases. A maintainer publishes the
   reviewed draft; no tag workflow publishes a release automatically.
