@@ -1057,7 +1057,7 @@ pub enum ChunkFailure {
     ItemListenerPanic,
     /// A retry ordinal could not be reserved durably.
     RetryReservation,
-    /// Durable fault state was unusable, so no component work began.
+    /// Durable fault state was unavailable or unusable.
     FaultState,
     /// The step already retains its maximum unresolved retry keys.
     RetryStateExhausted,
@@ -2591,7 +2591,15 @@ where
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
-                let fault = with_reserved_ordinal(components, key, fault).await;
+                let fault = match with_reserved_ordinal(components, key, fault).await {
+                    Ok(fault) => fault,
+                    Err(lookup_error) => {
+                        if unknown {
+                            return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                        }
+                        return Verdict::Terminal(fault_lookup_outcome(lookup_error));
+                    }
+                };
 
                 let failures = components
                     .item_listeners
@@ -2818,7 +2826,15 @@ where
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
-                let fault = with_reserved_ordinal(components, key, fault).await;
+                let fault = match with_reserved_ordinal(components, key, fault).await {
+                    Ok(fault) => fault,
+                    Err(lookup_error) => {
+                        if unknown {
+                            return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                        }
+                        return Verdict::Terminal(fault_lookup_outcome(lookup_error));
+                    }
+                };
 
                 let failures = components
                     .item_listeners
@@ -3023,7 +3039,15 @@ where
                 }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
-            let fault = with_reserved_ordinal(components, key, fault).await;
+            let fault = match with_reserved_ordinal(components, key, fault).await {
+                Ok(fault) => fault,
+                Err(lookup_error) => {
+                    if unknown {
+                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
+                    }
+                    return Verdict::Terminal(fault_lookup_outcome(lookup_error));
+                }
+            };
 
             let failures = components
                 .item_listeners
@@ -3607,34 +3631,44 @@ where
     ))
 }
 
+/// Maps a retry-lookup storage error to its fail-closed terminal outcome.
+const fn fault_lookup_outcome(error: crate::FaultStateError) -> ChunkExecutionOutcome {
+    match error {
+        crate::FaultStateError::ReservationCommitUnknown => ChunkExecutionOutcome::Unknown,
+        _ => ChunkExecutionOutcome::Failed(ChunkFailure::FaultState),
+    }
+}
+
 /// Replaces the descriptor ordinal with the durably reserved one.
+///
+/// Storage and integrity errors propagate explicitly instead of collapsing to
+/// [`RetryOrdinal::INITIAL`]. Only an absent reservation (`Ok(None)`) maps to
+/// `RetryOrdinal::INITIAL`.
 async fn with_reserved_ordinal<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
     key: RetryKey,
     fault: FaultDescriptor,
-) -> FaultDescriptor
+) -> Result<FaultDescriptor, crate::FaultStateError>
 where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
     let Some(fault_runtime) = components.fault else {
-        return fault;
+        return Ok(fault);
     };
     let ordinal = fault_runtime
         .state()
         .reserved_ordinal(key)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .unwrap_or(RetryOrdinal::INITIAL);
-    FaultDescriptor::new(
+    Ok(FaultDescriptor::new(
         fault.phase(),
         fault.summary(),
         ordinal,
         fault.committed_skips(),
         fault.is_transaction_open(),
         fault.delivery_mode(),
-    )
+    ))
 }
 
 /// Marks one retry key resolved because its unit of work finished.

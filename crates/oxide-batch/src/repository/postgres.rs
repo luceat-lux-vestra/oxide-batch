@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -826,6 +827,84 @@ impl PostgresMigrator {
     }
 }
 
+type ActiveChunkKey = (u64, u64);
+
+struct ActiveChunkFaultSnapshot {
+    token: u64,
+    checkpoint_digest: [u8; 32],
+    envelope: FaultStateEnvelope,
+}
+
+#[derive(Default)]
+struct ActiveChunkFaultStates {
+    next_token: AtomicU64,
+    entries: Mutex<HashMap<ActiveChunkKey, Vec<ActiveChunkFaultSnapshot>>>,
+}
+
+impl ActiveChunkFaultStates {
+    const fn key(context: ChunkTransactionContext) -> ActiveChunkKey {
+        (
+            context.job_execution_id().get(),
+            context.step_execution_id().get(),
+        )
+    }
+
+    fn register(
+        &self,
+        context: ChunkTransactionContext,
+        checkpoint_digest: [u8; 32],
+        envelope: FaultStateEnvelope,
+    ) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .entry(Self::key(context))
+            .or_default()
+            .push(ActiveChunkFaultSnapshot {
+                token,
+                checkpoint_digest,
+                envelope,
+            });
+        token
+    }
+
+    fn release(&self, context: ChunkTransactionContext, token: u64) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::key(context);
+        if let Some(list) = entries.get_mut(&key) {
+            list.retain(|entry| entry.token != token);
+            if list.is_empty() {
+                entries.remove(&key);
+            }
+        }
+    }
+
+    fn invalidate(&self, context: ChunkTransactionContext) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&Self::key(context));
+    }
+
+    fn unique_snapshot(
+        &self,
+        context: ChunkTransactionContext,
+    ) -> Option<([u8; 32], FaultStateEnvelope)> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = entries.get(&Self::key(context))?;
+        (list.len() == 1).then(|| (list[0].checkpoint_digest, list[0].envelope.clone()))
+    }
+}
+
 /// Durable `PostgreSQL` implementation of [`JobRepository`].
 ///
 /// `PostgreSQL` identity columns issue instance and execution identifiers, so
@@ -835,6 +914,7 @@ pub struct PostgresJobRepository {
     pool: PgPool,
     clock: Arc<dyn Clock>,
     config: PostgresConfig,
+    active_chunk_fault_states: Arc<ActiveChunkFaultStates>,
 }
 
 impl PostgresJobRepository {
@@ -872,6 +952,7 @@ impl PostgresJobRepository {
             pool,
             clock,
             config,
+            active_chunk_fault_states: Arc::new(ActiveChunkFaultStates::default()),
         })
     }
 
@@ -1145,6 +1226,15 @@ impl FaultStateStore for PostgresFaultState {
         key: RetryKey,
     ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>> {
         Box::pin(async move {
+            let context = self.context()?;
+            if let Some((checkpoint_digest, envelope)) = self
+                .repository
+                .active_chunk_fault_states
+                .unique_snapshot(context)
+            {
+                envelope.validate_for(self.retry_limit, self.state_limit, &checkpoint_digest)?;
+                return Ok(envelope.reserved_ordinal(key));
+            }
             let row = self.load(&self.repository.pool, false).await?;
             Ok(row.envelope.reserved_ordinal(key))
         })
@@ -1153,6 +1243,9 @@ impl FaultStateStore for PostgresFaultState {
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>> {
         Box::pin(async move {
             let context = self.context()?;
+            self.repository
+                .active_chunk_fault_states
+                .invalidate(context);
             let mut connection = self
                 .repository
                 .begin_connection()
@@ -1453,6 +1546,11 @@ impl ChunkTransactionManager for PostgresChunkTransactionManager {
                 rollback_chunk_connection(&mut connection).await;
                 return Err(ChunkTransactionError::NotCommitted);
             }
+            let active_fault_token = Some(self.repository.active_chunk_fault_states.register(
+                context,
+                durable.checkpoint.generation_digest(),
+                durable.fault_state,
+            ));
             Ok(Box::new(PostgresChunkTransaction {
                 connection: Some(connection),
                 context,
@@ -1460,6 +1558,8 @@ impl ChunkTransactionManager for PostgresChunkTransactionManager {
                 committed_counts: durable.step_execution.metadata().counts(),
                 clock: Arc::clone(&self.repository.clock),
                 state_provider: Arc::clone(&self.state_provider),
+                active_chunk_fault_states: Arc::clone(&self.repository.active_chunk_fault_states),
+                active_fault_token,
             }) as Box<dyn ChunkTransaction>)
         })
     }
@@ -7473,6 +7573,8 @@ struct PostgresChunkTransaction {
     committed_counts: ExecutionCounts,
     clock: Arc<dyn Clock>,
     state_provider: Arc<dyn PostgresChunkStateProvider>,
+    active_chunk_fault_states: Arc<ActiveChunkFaultStates>,
+    active_fault_token: Option<u64>,
 }
 
 impl PostgresChunkTransaction {
@@ -7485,6 +7587,12 @@ impl PostgresChunkTransaction {
     fn discard_connection(&mut self) {
         if let Some(connection) = &mut self.connection {
             connection.close_on_drop();
+        }
+    }
+
+    fn release_active_fault_snapshot(&mut self) {
+        if let Some(token) = self.active_fault_token.take() {
+            self.active_chunk_fault_states.release(self.context, token);
         }
     }
 }
@@ -7583,6 +7691,7 @@ impl ChunkTransaction for PostgresChunkTransaction {
         component_state: &'a [ComponentStateEnvelope],
     ) -> BoxFuture<'a, Result<ChunkCommitReceipt, ChunkTransactionError>> {
         Box::pin(async move {
+            self.release_active_fault_snapshot();
             let next_counts = add_chunk_counts(self.committed_counts, counts)?;
             let empty_state = FaultStateEnvelope::empty();
             let empty_payload = durable_fault_payload(&empty_state)?;
@@ -7776,6 +7885,7 @@ impl ChunkTransaction for PostgresChunkTransaction {
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
         Box::pin(async move {
             let Some(mut connection) = self.connection.take() else {
+                self.release_active_fault_snapshot();
                 return Ok(());
             };
             if sqlx::query("ROLLBACK")
@@ -7785,6 +7895,8 @@ impl ChunkTransaction for PostgresChunkTransaction {
             {
                 connection.close_on_drop();
             }
+            drop(connection);
+            self.release_active_fault_snapshot();
             Ok(())
         })
     }
@@ -7792,6 +7904,7 @@ impl ChunkTransaction for PostgresChunkTransaction {
 
 impl Drop for PostgresChunkTransaction {
     fn drop(&mut self) {
+        self.release_active_fault_snapshot();
         if let Some(connection) = &mut self.connection {
             connection.close_on_drop();
         }
