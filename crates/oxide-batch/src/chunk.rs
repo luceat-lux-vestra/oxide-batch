@@ -1661,6 +1661,27 @@ pub trait ChunkTransaction: Send {
         }
     }
 
+    /// Reads and validates the durably persisted fault-state envelope through
+    /// this open chunk transaction's own connection when the adapter supports
+    /// in-transaction retry lookups.
+    ///
+    /// Returns `Ok(None)` by default for transactions that do not share a
+    /// connection pool with a durable [`crate::FaultStateStore`], signaling
+    /// the caller to fall back to [`crate::FaultStateStore::reserved_ordinal`].
+    /// Returning `Ok(Some(...))` performs a live, transaction-scoped read
+    /// validated against `retry_limit`, `state_limit`, and the durable
+    /// checkpoint generation digest without acquiring a second pool
+    /// connection; returning `Err(...)` surfaces storage or integrity failure
+    /// directly so the runtime fails closed.
+    fn load_fault_state(
+        &mut self,
+        _context: ChunkTransactionContext,
+        _retry_limit: crate::RetryLimit,
+        _state_limit: crate::RetryStateLimit,
+    ) -> BoxFuture<'_, Result<Option<crate::FaultStateEnvelope>, crate::FaultStateError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
     /// Rolls back all provisional work in this chunk attempt.
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>>;
 }

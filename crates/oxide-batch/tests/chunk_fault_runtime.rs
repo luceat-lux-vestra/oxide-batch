@@ -821,7 +821,7 @@ fn retryable_failure_succeeds_within_limit() {
             0,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -864,7 +864,7 @@ fn retry_exhaustion_uses_initial_plus_reserved_retries() {
             0,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -906,7 +906,7 @@ fn retry_rolls_back_before_reinvoke() {
             0,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -967,7 +967,7 @@ fn backoff_uses_injected_monotonic_time() {
             BackoffPolicy::exponential(Duration::from_millis(50), 2, Duration::from_secs(5))
                 .expect("static backoff is valid"),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1051,7 +1051,7 @@ fn exercise_stop_during_backoff(fail: bool) {
             0,
             BackoffPolicy::fixed(Duration::from_millis(20)).expect("static backoff is valid"),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ))
     .with_item_listeners(
@@ -1133,7 +1133,7 @@ fn skip_limit_is_shared_across_phases() {
             2,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1185,7 +1185,7 @@ fn next_skip_after_limit_fails() {
             0,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1230,7 +1230,7 @@ fn skip_count_commits_with_chunk() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1282,7 +1282,7 @@ fn write_skip_requires_located_known_rollback() {
                 4,
                 BackoffPolicy::none(),
             ),
-            sleeper.clone(),
+            Arc::clone(&sleeper),
             ChunkDeliveryMode::AtLeastOnce,
         ));
 
@@ -1326,7 +1326,7 @@ fn read_skip_requires_forward_checkpoint_proof() {
                 4,
                 BackoffPolicy::none(),
             ),
-            sleeper.clone(),
+            Arc::clone(&sleeper),
             ChunkDeliveryMode::AtLeastOnce,
         ));
 
@@ -1425,7 +1425,7 @@ fn commit_safe_skip_counts_a_skip_without_rolling_back() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtomicSameResource,
     ));
 
@@ -1469,7 +1469,7 @@ fn unknown_commit_is_never_retried() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1514,7 +1514,7 @@ fn unknown_commit_category_is_never_retried_or_skipped() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -1978,7 +1978,7 @@ fn writer_unknown_survives_optional_fault_runtime_and_error_listener_failure() {
                         4,
                         BackoffPolicy::none(),
                     ),
-                    sleeper.clone(),
+                    Arc::clone(&sleeper),
                     ChunkDeliveryMode::AtLeastOnce,
                 ));
             }
@@ -2096,7 +2096,7 @@ fn writer_unknown_after_known_retry_survives_retry_completion_failure() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -2176,7 +2176,7 @@ fn replay_unknown_closes_pending_retry_at_different_key() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -2264,7 +2264,7 @@ fn replay_switching_retry_keys_completes_both_scopes() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -2341,7 +2341,7 @@ fn replay_begin_unknown_closes_pending_retry() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -2717,7 +2717,7 @@ fn read_and_process_unknown_survive_policy_and_error_listener_paths() {
                             4,
                             BackoffPolicy::none(),
                         ),
-                        sleeper.clone(),
+                        Arc::clone(&sleeper),
                         ChunkDeliveryMode::AtLeastOnce,
                     ));
                 }
@@ -4346,7 +4346,7 @@ fn replay_retry_boundary_rollback_unknown() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -4401,7 +4401,7 @@ fn replay_retry_boundary_terminal_rollback_unknown() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -4483,7 +4483,7 @@ fn exercise_retry_boundary_callback_stop(before: bool, fail: bool) {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ))
     .with_chunk_listener(Arc::new(ChunkTracer {
@@ -4563,7 +4563,7 @@ fn replay_retry_boundary_known_rollback_failure() {
             4,
             BackoffPolicy::none(),
         ),
-        sleeper.clone(),
+        Arc::clone(&sleeper),
         ChunkDeliveryMode::AtLeastOnce,
     ));
 
@@ -5526,27 +5526,31 @@ impl FaultStateStore for FaultInjectingLookupStore {
         key: oxide_batch::RetryKey,
     ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
         if self.fail_on_lookup == Some(self.lookups.fetch_add(1, Ordering::SeqCst)) {
-            let e = self.error;
-            return Box::pin(std::future::ready(Err(e)));
+            let error = self.error;
+            return Box::pin(std::future::ready(Err(error)));
         }
         self.inner.reserved_ordinal(key)
     }
+
     fn reserve(
         &self,
-        r: RetryReservation,
+        reservation: RetryReservation,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         self.reserves.fetch_add(1, Ordering::SeqCst);
-        self.inner.reserve(r)
+        self.inner.reserve(reservation)
     }
+
     fn resolve(
         &self,
-        k: oxide_batch::RetryKey,
+        key: oxide_batch::RetryKey,
     ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
-        self.inner.resolve(k)
+        self.inner.resolve(key)
     }
+
     fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         self.inner.clear_resolved()
     }
+
     fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
         self.inner.unresolved()
     }
@@ -5555,76 +5559,154 @@ impl FaultStateStore for FaultInjectingLookupStore {
 struct LookupTraceListener {
     trace: Trace,
 }
+
 impl ReadListener<i32> for LookupTraceListener {
     fn on_read_error<'a>(
         &'a self,
-        f: FaultDescriptor,
+        fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
         self.trace
-            .record(format!("on_read_error:{}", f.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
-    }
-}
-impl ProcessListener<i32, i32> for LookupTraceListener {
-    fn on_process_error<'a>(
-        &'a self,
-        _: &'a i32,
-        f: FaultDescriptor,
-        _: ItemListenerContext<'a>,
-    ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("on_process_error:{}", f.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
-    }
-}
-impl WriteListener<i32> for LookupTraceListener {
-    fn on_write_error<'a>(
-        &'a self,
-        _: &'a [i32],
-        f: FaultDescriptor,
-        _: ItemListenerContext<'a>,
-    ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("on_write_error:{}", f.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
-    }
-}
-impl oxide_batch::RetryListener for LookupTraceListener {
-    fn before_retry<'a>(
-        &'a self,
-        f: FaultDescriptor,
-        _: ItemListenerContext<'a>,
-    ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("before_retry:{}", f.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn after_retry<'a>(
-        &'a self,
-        f: FaultDescriptor,
-        o: RetryOutcome,
-        _: ItemListenerContext<'a>,
-    ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("after_retry:{}:{o:?}", f.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn on_retry_exhausted<'a>(
-        &'a self,
-        f: FaultDescriptor,
-        _: ItemListenerContext<'a>,
-    ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("retry_exhausted:{}", f.retry_ordinal().get()));
+            .record(format!("on_read_error:{}", fault.retry_ordinal().get()));
         Box::pin(std::future::ready(Ok(())))
     }
 }
 
-#[test]
-fn retry_lookup_error_fails_closed_without_extra_attempt_or_forged_ordinal() {
-    for phase in [FaultPhase::Read, FaultPhase::Process, FaultPhase::Write] {
-        let trace = Trace::default();
+impl ProcessListener<i32, i32> for LookupTraceListener {
+    fn on_process_error<'a>(
+        &'a self,
+        _: &'a i32,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("on_process_error:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+impl WriteListener<i32> for LookupTraceListener {
+    fn on_write_error<'a>(
+        &'a self,
+        _: &'a [i32],
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("on_write_error:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+impl oxide_batch::RetryListener for LookupTraceListener {
+    fn before_retry<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("before_retry:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!(
+            "after_retry:{}:{outcome:?}",
+            fault.retry_ordinal().get()
+        ));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_retry_exhausted<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("retry_exhausted:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+struct LookupScenarioResult {
+    report: oxide_batch::ChunkExecutionReport,
+    trace: Trace,
+    sleeper: Arc<RecordingSleeper>,
+    store: Arc<FaultInjectingLookupStore>,
+}
+
+fn run_lookup_error_scenario(
+    phase: FaultPhase,
+    component_category: FailureCategory,
+    component_failures: u32,
+    retry_limit: u32,
+    fail_on_lookup: Option<usize>,
+    lookup_error: oxide_batch::FaultStateError,
+    attach_listeners: bool,
+) -> LookupScenarioResult {
+    let trace = Trace::default();
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let fault_policy = policy(
+        [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+        retry_limit,
+        0,
+        BackoffPolicy::none(),
+    );
+    let store = Arc::new(FaultInjectingLookupStore::new(
+        fault_policy.retry_state_limit(),
+        fail_on_lookup,
+        lookup_error,
+    ));
+    let reader = if phase == FaultPhase::Read {
+        Reader::new([1], trace.clone()).failing(
+            component_failures,
+            ReaderError::with_category(component_category),
+        )
+    } else {
+        Reader::new([1], trace.clone())
+    };
+    let processor = if phase == FaultPhase::Process {
+        Processor::new(trace.clone()).failing(
+            1,
+            component_failures,
+            ProcessorError::with_category(component_category),
+        )
+    } else {
+        Processor::new(trace.clone())
+    };
+    let (writer, _) = Writer::new(trace.clone());
+    let writer = if phase == FaultPhase::Write {
+        writer.failing(
+            component_failures,
+            WriterError::with_category(component_category),
+        )
+    } else {
+        writer
+    };
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        reader,
+        processor,
+        writer,
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_fault_runtime(
+        FaultRuntime::new(
+            fault_policy,
+            sleeper.clone(),
+            store.clone(),
+            ChunkDeliveryMode::AtLeastOnce,
+        )
+        .expect("valid"),
+    );
+    if attach_listeners {
         let listener = Arc::new(LookupTraceListener {
             trace: trace.clone(),
         });
@@ -5637,254 +5719,114 @@ fn retry_lookup_error_fails_closed_without_extra_attempt_or_forged_ordinal() {
             .expect("bounded")
             .with_retry_listener(listener)
             .expect("bounded");
-        let sleeper = Arc::new(RecordingSleeper::new());
-        let fp = policy(
-            [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+        step = step.with_item_listeners(listeners);
+    }
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+    LookupScenarioResult {
+        report,
+        trace,
+        sleeper,
+        store,
+    }
+}
+
+#[test]
+fn retry_lookup_error_fails_closed_without_extra_attempt_or_forged_ordinal() {
+    for phase in [FaultPhase::Read, FaultPhase::Process, FaultPhase::Write] {
+        let run = run_lookup_error_scenario(
+            phase,
+            FailureCategory::Timeout,
+            1,
             2,
-            0,
-            BackoffPolicy::none(),
-        );
-        let store = Arc::new(FaultInjectingLookupStore::new(
-            fp.retry_state_limit(),
             Some(0),
             oxide_batch::FaultStateError::Unavailable,
-        ));
-        let reader = if phase == FaultPhase::Read {
-            Reader::new([1], trace.clone())
-                .failing(1, ReaderError::with_category(FailureCategory::Timeout))
-        } else {
-            Reader::new([1], trace.clone())
-        };
-        let proc = if phase == FaultPhase::Process {
-            Processor::new(trace.clone()).failing(
-                1,
-                1,
-                ProcessorError::with_category(FailureCategory::Timeout),
-            )
-        } else {
-            Processor::new(trace.clone())
-        };
-        let (writer, _) = Writer::new(trace.clone());
-        let writer = if phase == FaultPhase::Write {
-            writer.failing(1, WriterError::with_category(FailureCategory::Timeout))
-        } else {
-            writer
-        };
-        let mut step = ChunkStep::new(
-            step_name(),
-            chunk_size(1),
-            reader,
-            proc,
-            writer,
-            Arc::new(Transactions::new(trace.clone())),
-            Arc::new(Completion),
-        )
-        .with_item_listeners(listeners)
-        .with_fault_runtime(
-            FaultRuntime::new(
-                fp,
-                sleeper.clone(),
-                store.clone(),
-                ChunkDeliveryMode::AtLeastOnce,
-            )
-            .expect("valid"),
+            true,
         );
-        let report = block_on(step.execute(&correlation(), &StopSource::new().1));
         assert_eq!(
-            report.outcome(),
+            run.report.outcome(),
             ChunkExecutionOutcome::Failed(ChunkFailure::FaultState),
             "phase {phase:?}"
         );
-        assert_eq!(report.rollback_count(), 1);
-        assert_eq!(store.reserves.load(Ordering::SeqCst), 0);
-        assert_eq!(sleeper.recorded(), [] as [std::time::Duration; 0]);
+        assert_eq!(run.report.rollback_count(), 1);
+        assert_eq!(run.store.reserves.load(Ordering::SeqCst), 0);
+        assert_eq!(run.sleeper.recorded(), [] as [std::time::Duration; 0]);
         assert_eq!(
-            trace.count("on_read_error:0")
-                + trace.count("on_process_error:0")
-                + trace.count("on_write_error:0"),
+            run.trace.count("on_read_error:0")
+                + run.trace.count("on_process_error:0")
+                + run.trace.count("on_write_error:0"),
             0
         );
-        assert_eq!(trace.count("rollback"), 1);
+        assert_eq!(run.trace.count("rollback"), 1);
     }
 
-    // Existing reservation (ordinal 1) then lookup Err on retry attempt.
-    let trace = Trace::default();
-    let listener = Arc::new(LookupTraceListener {
-        trace: trace.clone(),
-    });
-    let listeners = ItemListenerSet::<i32, i32>::new()
-        .with_write_listener(listener.clone())
-        .expect("bounded")
-        .with_retry_listener(listener)
-        .expect("bounded");
-    let sleeper = Arc::new(RecordingSleeper::new());
-    let fp = policy(
-        [rule(
-            FaultPhase::Write,
-            FailureCategory::Timeout,
-            FaultAction::retry(),
-        )],
+    let retry_run = run_lookup_error_scenario(
+        FaultPhase::Write,
+        FailureCategory::Timeout,
+        3,
         2,
-        0,
-        BackoffPolicy::none(),
-    );
-    let store = Arc::new(FaultInjectingLookupStore::new(
-        fp.retry_state_limit(),
         Some(1),
         oxide_batch::FaultStateError::Unavailable,
-    ));
-    let (writer, _) = Writer::new(trace.clone());
-    let mut step = ChunkStep::new(
-        step_name(),
-        chunk_size(1),
-        Reader::new([1], trace.clone()),
-        Processor::new(trace.clone()),
-        writer.failing(3, WriterError::with_category(FailureCategory::Timeout)),
-        Arc::new(Transactions::new(trace.clone())),
-        Arc::new(Completion),
-    )
-    .with_item_listeners(listeners)
-    .with_fault_runtime(
-        FaultRuntime::new(
-            fp,
-            sleeper.clone(),
-            store.clone(),
-            ChunkDeliveryMode::AtLeastOnce,
-        )
-        .expect("valid"),
+        true,
     );
-    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
     assert_eq!(
-        report.outcome(),
+        retry_run.report.outcome(),
         ChunkExecutionOutcome::Failed(ChunkFailure::FaultState)
     );
-    assert_eq!(trace.count("writer"), 2);
-    assert_eq!(store.reserves.load(Ordering::SeqCst), 1);
-    assert_eq!(report.retry_counts().write(), 1);
-    assert_eq!(report.rollback_count(), 2);
-    assert_eq!(trace.count("on_write_error:0"), 1);
-    assert_eq!(trace.count("before_retry:0"), 1);
-    assert_eq!(trace.count("after_retry:0:Failed"), 1);
+    assert_eq!(retry_run.trace.count("writer"), 2);
+    assert_eq!(retry_run.store.reserves.load(Ordering::SeqCst), 1);
+    assert_eq!(retry_run.report.retry_counts().write(), 1);
+    assert_eq!(retry_run.report.rollback_count(), 2);
+    assert_eq!(retry_run.trace.count("on_write_error:0"), 1);
+    assert_eq!(retry_run.trace.count("before_retry:0"), 1);
+    assert_eq!(retry_run.trace.count("after_retry:0:Failed"), 1);
     assert_eq!(
-        trace.count("retry_exhausted:0") + trace.count("retry_exhausted:1"),
+        retry_run.trace.count("retry_exhausted:0") + retry_run.trace.count("retry_exhausted:1"),
         0
     );
-    let ev = trace.entries();
+    let events = retry_run.trace.entries();
     assert!(
-        ev.iter().rposition(|e| e == "rollback").expect("rb")
-            < ev.iter()
-                .position(|e| e == "after_retry:0:Failed")
+        events
+            .iter()
+            .rposition(|entry| entry == "rollback")
+            .expect("rb")
+            < events
+                .iter()
+                .position(|entry| entry == "after_retry:0:Failed")
                 .expect("ar")
     );
 
-    // ReservationCommitUnknown from lookup fails closed as Unknown without rollback.
-    let trace = Trace::default();
-    let fp = policy(
-        [rule(
-            FaultPhase::Write,
-            FailureCategory::Timeout,
-            FaultAction::retry(),
-        )],
+    let unknown_run = run_lookup_error_scenario(
+        FaultPhase::Write,
+        FailureCategory::Timeout,
         1,
-        0,
-        BackoffPolicy::none(),
-    );
-    let store = Arc::new(FaultInjectingLookupStore::new(
-        fp.retry_state_limit(),
+        1,
         Some(0),
         oxide_batch::FaultStateError::ReservationCommitUnknown,
-    ));
-    let (writer, _) = Writer::new(trace.clone());
-    let mut step = ChunkStep::new(
-        step_name(),
-        chunk_size(1),
-        Reader::new([1], trace.clone()),
-        Processor::new(trace.clone()),
-        writer.failing(1, WriterError::with_category(FailureCategory::Timeout)),
-        Arc::new(Transactions::new(trace.clone())),
-        Arc::new(Completion),
-    )
-    .with_fault_runtime(
-        FaultRuntime::new(
-            fp,
-            Arc::new(RecordingSleeper::new()),
-            store.clone(),
-            ChunkDeliveryMode::AtLeastOnce,
-        )
-        .expect("valid"),
+        false,
     );
-    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
-    assert_eq!(report.outcome(), ChunkExecutionOutcome::Unknown);
-    assert_eq!(trace.count("writer"), 1);
-    assert_eq!(trace.count("rollback"), 0);
+    assert_eq!(unknown_run.report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(unknown_run.trace.count("writer"), 1);
+    assert_eq!(unknown_run.trace.count("rollback"), 0);
 }
 
 #[test]
 fn retry_lookup_error_never_downgrades_unknown_commit_outcome() {
     for phase in [FaultPhase::Read, FaultPhase::Process, FaultPhase::Write] {
-        let trace = Trace::default();
-        let fp = policy(
-            [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+        let run = run_lookup_error_scenario(
+            phase,
+            FailureCategory::UnknownCommit,
             1,
-            0,
-            BackoffPolicy::none(),
-        );
-        let store = Arc::new(FaultInjectingLookupStore::new(
-            fp.retry_state_limit(),
+            1,
             Some(0),
             oxide_batch::FaultStateError::Unavailable,
-        ));
-        let reader = if phase == FaultPhase::Read {
-            Reader::new([1], trace.clone()).failing(
-                1,
-                ReaderError::with_category(FailureCategory::UnknownCommit),
-            )
-        } else {
-            Reader::new([1], trace.clone())
-        };
-        let proc = if phase == FaultPhase::Process {
-            Processor::new(trace.clone()).failing(
-                1,
-                1,
-                ProcessorError::with_category(FailureCategory::UnknownCommit),
-            )
-        } else {
-            Processor::new(trace.clone())
-        };
-        let (writer, _) = Writer::new(trace.clone());
-        let writer = if phase == FaultPhase::Write {
-            writer.failing(
-                1,
-                WriterError::with_category(FailureCategory::UnknownCommit),
-            )
-        } else {
-            writer
-        };
-        let mut step = ChunkStep::new(
-            step_name(),
-            chunk_size(1),
-            reader,
-            proc,
-            writer,
-            Arc::new(Transactions::new(trace.clone())),
-            Arc::new(Completion),
-        )
-        .with_fault_runtime(
-            FaultRuntime::new(
-                fp,
-                Arc::new(RecordingSleeper::new()),
-                store.clone(),
-                ChunkDeliveryMode::AtLeastOnce,
-            )
-            .expect("valid"),
+            false,
         );
-        let report = block_on(step.execute(&correlation(), &StopSource::new().1));
         assert_eq!(
-            report.outcome(),
+            run.report.outcome(),
             ChunkExecutionOutcome::Unknown,
             "phase {phase:?}"
         );
-        assert_eq!(trace.count("rollback"), 0);
-        assert_eq!(store.reserves.load(Ordering::SeqCst), 0);
+        assert_eq!(run.trace.count("rollback"), 0);
+        assert_eq!(run.store.reserves.load(Ordering::SeqCst), 0);
     }
 }

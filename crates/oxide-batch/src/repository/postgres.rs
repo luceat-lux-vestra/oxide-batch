@@ -1,9 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -827,84 +826,6 @@ impl PostgresMigrator {
     }
 }
 
-type ActiveChunkKey = (u64, u64);
-
-struct ActiveChunkFaultSnapshot {
-    token: u64,
-    checkpoint_digest: [u8; 32],
-    envelope: FaultStateEnvelope,
-}
-
-#[derive(Default)]
-struct ActiveChunkFaultStates {
-    next_token: AtomicU64,
-    entries: Mutex<HashMap<ActiveChunkKey, Vec<ActiveChunkFaultSnapshot>>>,
-}
-
-impl ActiveChunkFaultStates {
-    const fn key(context: ChunkTransactionContext) -> ActiveChunkKey {
-        (
-            context.job_execution_id().get(),
-            context.step_execution_id().get(),
-        )
-    }
-
-    fn register(
-        &self,
-        context: ChunkTransactionContext,
-        checkpoint_digest: [u8; 32],
-        envelope: FaultStateEnvelope,
-    ) -> u64 {
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries
-            .entry(Self::key(context))
-            .or_default()
-            .push(ActiveChunkFaultSnapshot {
-                token,
-                checkpoint_digest,
-                envelope,
-            });
-        token
-    }
-
-    fn release(&self, context: ChunkTransactionContext, token: u64) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = Self::key(context);
-        if let Some(list) = entries.get_mut(&key) {
-            list.retain(|entry| entry.token != token);
-            if list.is_empty() {
-                entries.remove(&key);
-            }
-        }
-    }
-
-    fn invalidate(&self, context: ChunkTransactionContext) {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&Self::key(context));
-    }
-
-    fn unique_snapshot(
-        &self,
-        context: ChunkTransactionContext,
-    ) -> Option<([u8; 32], FaultStateEnvelope)> {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let list = entries.get(&Self::key(context))?;
-        (list.len() == 1).then(|| (list[0].checkpoint_digest, list[0].envelope.clone()))
-    }
-}
-
 /// Durable `PostgreSQL` implementation of [`JobRepository`].
 ///
 /// `PostgreSQL` identity columns issue instance and execution identifiers, so
@@ -914,7 +835,6 @@ pub struct PostgresJobRepository {
     pool: PgPool,
     clock: Arc<dyn Clock>,
     config: PostgresConfig,
-    active_chunk_fault_states: Arc<ActiveChunkFaultStates>,
 }
 
 impl PostgresJobRepository {
@@ -952,7 +872,6 @@ impl PostgresJobRepository {
             pool,
             clock,
             config,
-            active_chunk_fault_states: Arc::new(ActiveChunkFaultStates::default()),
         })
     }
 
@@ -1136,61 +1055,103 @@ impl PostgresFaultState {
         E: sqlx::Executor<'executor, Database = Postgres>,
     {
         let context = self.context()?;
-        let query = format!(
-            "SELECT execution.version, execution.status, \
-             execution.checkpoint_format, execution.checkpoint_schema, \
-             execution.checkpoint_schema_version, execution.checkpoint_payload, \
-             execution.fault_state_format, execution.fault_state_schema, \
-             execution.fault_state_schema_version, execution.fault_state_payload, \
-             execution.fault_state_checksum \
-             FROM oxide_batch.ob_step_execution execution \
-             WHERE execution.id = $1 AND execution.job_execution_id = $2{}",
-            if lock { " FOR UPDATE" } else { "" }
-        );
-        let row = sqlx::query(AssertSqlSafe(query))
-            .bind(
-                database_id(
-                    context.step_execution_id().get(),
-                    IdentifierKind::StepExecution,
-                )
-                .map_err(|_| FaultStateError::Unavailable)?,
-            )
-            .bind(
-                database_id(
-                    context.job_execution_id().get(),
-                    IdentifierKind::JobExecution,
-                )
-                .map_err(|_| FaultStateError::Unavailable)?,
-            )
-            .fetch_optional(executor)
+        let row = query_fault_state_row(executor, context, lock)
             .await
-            .map_err(|_| FaultStateError::Unavailable)?
-            .ok_or(FaultStateError::Unavailable)?;
-        let checkpoint: Checkpoint = decode_durable_state(
-            &row,
-            "checkpoint_format",
-            "checkpoint_schema",
-            "checkpoint_schema_version",
-            "checkpoint_payload",
-            "oxide-batch.checkpoint",
-            Checkpoint::from_json,
-        )
-        .map_err(|_| FaultStateError::Unavailable)?;
-        let checkpoint_digest = checkpoint.generation_digest();
-        let envelope = decode_fault_state(&row).map_err(FaultStateError::Corrupt)?;
-        envelope.validate_for(self.retry_limit, self.state_limit, &checkpoint_digest)?;
-        Ok(PostgresFaultRow {
-            version: ExecutionVersion::new(
-                read_u64(&row, "version").map_err(|_| FaultStateError::Unavailable)?,
-            ),
-            started: row
-                .try_get::<String, _>("status")
-                .map_err(|_| FaultStateError::Unavailable)?
-                == BatchStatus::Started.to_string(),
-            checkpoint_digest,
-            envelope,
-        })
+            .map_err(FaultRowQueryError::into_fault_state_error)?;
+        row.envelope
+            .validate_for(self.retry_limit, self.state_limit, &row.checkpoint_digest)?;
+        Ok(row)
     }
+}
+
+enum FaultRowQueryError {
+    Sql(sqlx::Error),
+    State(FaultStateError),
+}
+
+impl FaultRowQueryError {
+    fn is_in_failed_sql_transaction(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql(error)
+                if error
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .is_some_and(|code| code.as_ref() == "25P02")
+        )
+    }
+
+    fn into_fault_state_error(self) -> FaultStateError {
+        match self {
+            Self::Sql(_) => FaultStateError::Unavailable,
+            Self::State(error) => error,
+        }
+    }
+}
+
+async fn query_fault_state_row<'executor, E>(
+    executor: E,
+    context: ChunkTransactionContext,
+    lock: bool,
+) -> Result<PostgresFaultRow, FaultRowQueryError>
+where
+    E: sqlx::Executor<'executor, Database = Postgres>,
+{
+    let query = format!(
+        "SELECT execution.version, execution.status, \
+         execution.checkpoint_format, execution.checkpoint_schema, \
+         execution.checkpoint_schema_version, execution.checkpoint_payload, \
+         execution.fault_state_format, execution.fault_state_schema, \
+         execution.fault_state_schema_version, execution.fault_state_payload, \
+         execution.fault_state_checksum \
+         FROM oxide_batch.ob_step_execution execution \
+         WHERE execution.id = $1 AND execution.job_execution_id = $2{}",
+        if lock { " FOR UPDATE" } else { "" }
+    );
+    let row = sqlx::query(AssertSqlSafe(query))
+        .bind(
+            database_id(
+                context.step_execution_id().get(),
+                IdentifierKind::StepExecution,
+            )
+            .map_err(|_| FaultRowQueryError::State(FaultStateError::Unavailable))?,
+        )
+        .bind(
+            database_id(
+                context.job_execution_id().get(),
+                IdentifierKind::JobExecution,
+            )
+            .map_err(|_| FaultRowQueryError::State(FaultStateError::Unavailable))?,
+        )
+        .fetch_optional(executor)
+        .await
+        .map_err(FaultRowQueryError::Sql)?
+        .ok_or(FaultRowQueryError::State(FaultStateError::Unavailable))?;
+    let checkpoint: Checkpoint = decode_durable_state(
+        &row,
+        "checkpoint_format",
+        "checkpoint_schema",
+        "checkpoint_schema_version",
+        "checkpoint_payload",
+        "oxide-batch.checkpoint",
+        Checkpoint::from_json,
+    )
+    .map_err(|_| FaultRowQueryError::State(FaultStateError::Unavailable))?;
+    let checkpoint_digest = checkpoint.generation_digest();
+    let envelope = decode_fault_state(&row)
+        .map_err(|error| FaultRowQueryError::State(FaultStateError::Corrupt(error)))?;
+    Ok(PostgresFaultRow {
+        version: ExecutionVersion::new(
+            read_u64(&row, "version")
+                .map_err(|_| FaultRowQueryError::State(FaultStateError::Unavailable))?,
+        ),
+        started: row
+            .try_get::<String, _>("status")
+            .map_err(|_| FaultRowQueryError::State(FaultStateError::Unavailable))?
+            == BatchStatus::Started.to_string(),
+        checkpoint_digest,
+        envelope,
+    })
 }
 
 struct PostgresFaultRow {
@@ -1226,13 +1187,22 @@ impl FaultStateStore for PostgresFaultState {
         key: RetryKey,
     ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>> {
         Box::pin(async move {
+            let row = self.load(&self.repository.pool, false).await?;
+            Ok(row.envelope.reserved_ordinal(key))
+        })
+    }
+
+    fn reserved_ordinal_in_transaction<'a>(
+        &'a self,
+        key: RetryKey,
+        transaction: &'a mut dyn ChunkTransaction,
+    ) -> BoxFuture<'a, Result<Option<RetryOrdinal>, FaultStateError>> {
+        Box::pin(async move {
             let context = self.context()?;
-            if let Some((checkpoint_digest, envelope)) = self
-                .repository
-                .active_chunk_fault_states
-                .unique_snapshot(context)
+            if let Some(envelope) = transaction
+                .load_fault_state(context, self.retry_limit, self.state_limit)
+                .await?
             {
-                envelope.validate_for(self.retry_limit, self.state_limit, &checkpoint_digest)?;
                 return Ok(envelope.reserved_ordinal(key));
             }
             let row = self.load(&self.repository.pool, false).await?;
@@ -1243,9 +1213,6 @@ impl FaultStateStore for PostgresFaultState {
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>> {
         Box::pin(async move {
             let context = self.context()?;
-            self.repository
-                .active_chunk_fault_states
-                .invalidate(context);
             let mut connection = self
                 .repository
                 .begin_connection()
@@ -1546,11 +1513,6 @@ impl ChunkTransactionManager for PostgresChunkTransactionManager {
                 rollback_chunk_connection(&mut connection).await;
                 return Err(ChunkTransactionError::NotCommitted);
             }
-            let active_fault_token = Some(self.repository.active_chunk_fault_states.register(
-                context,
-                durable.checkpoint.generation_digest(),
-                durable.fault_state,
-            ));
             Ok(Box::new(PostgresChunkTransaction {
                 connection: Some(connection),
                 context,
@@ -1558,8 +1520,7 @@ impl ChunkTransactionManager for PostgresChunkTransactionManager {
                 committed_counts: durable.step_execution.metadata().counts(),
                 clock: Arc::clone(&self.repository.clock),
                 state_provider: Arc::clone(&self.state_provider),
-                active_chunk_fault_states: Arc::clone(&self.repository.active_chunk_fault_states),
-                active_fault_token,
+                aborted: false,
             }) as Box<dyn ChunkTransaction>)
         })
     }
@@ -7573,12 +7534,17 @@ struct PostgresChunkTransaction {
     committed_counts: ExecutionCounts,
     clock: Arc<dyn Clock>,
     state_provider: Arc<dyn PostgresChunkStateProvider>,
-    active_chunk_fault_states: Arc<ActiveChunkFaultStates>,
-    active_fault_token: Option<u64>,
+    /// True once an already-aborted server transaction (`25P02`) was rolled
+    /// back on this connection so a live in-transaction fault-state read could
+    /// proceed. While set, no further business statements or commits may run.
+    aborted: bool,
 }
 
 impl PostgresChunkTransaction {
     fn connection(&mut self) -> Result<&mut PoolConnection<Postgres>, ChunkTransactionError> {
+        if self.aborted {
+            return Err(ChunkTransactionError::NotCommitted);
+        }
         self.connection
             .as_mut()
             .ok_or(ChunkTransactionError::NotCommitted)
@@ -7587,12 +7553,6 @@ impl PostgresChunkTransaction {
     fn discard_connection(&mut self) {
         if let Some(connection) = &mut self.connection {
             connection.close_on_drop();
-        }
-    }
-
-    fn release_active_fault_snapshot(&mut self) {
-        if let Some(token) = self.active_fault_token.take() {
-            self.active_chunk_fault_states.release(self.context, token);
         }
     }
 }
@@ -7691,7 +7651,10 @@ impl ChunkTransaction for PostgresChunkTransaction {
         component_state: &'a [ComponentStateEnvelope],
     ) -> BoxFuture<'a, Result<ChunkCommitReceipt, ChunkTransactionError>> {
         Box::pin(async move {
-            self.release_active_fault_snapshot();
+            if self.aborted {
+                self.connection.take();
+                return Err(ChunkTransactionError::NotCommitted);
+            }
             let next_counts = add_chunk_counts(self.committed_counts, counts)?;
             let empty_state = FaultStateEnvelope::empty();
             let empty_payload = durable_fault_payload(&empty_state)?;
@@ -7882,21 +7845,72 @@ impl ChunkTransaction for PostgresChunkTransaction {
         })
     }
 
+    fn load_fault_state(
+        &mut self,
+        context: ChunkTransactionContext,
+        retry_limit: RetryLimit,
+        state_limit: RetryStateLimit,
+    ) -> BoxFuture<'_, Result<Option<FaultStateEnvelope>, FaultStateError>> {
+        Box::pin(async move {
+            if context != self.context {
+                return Ok(None);
+            }
+            let Some(connection) = self.connection.as_mut() else {
+                return Ok(None);
+            };
+            let row = match query_fault_state_row(&mut **connection, context, false).await {
+                Ok(row) => row,
+                Err(error) if error.is_in_failed_sql_transaction() => {
+                    // PostgreSQL already aborted the server transaction (25P02),
+                    // so it cannot commit. Fence further writes/commits, clear
+                    // the aborted state via ROLLBACK on this held connection,
+                    // and perform a live read without acquiring a second pool
+                    // connection.
+                    self.aborted = true;
+                    if sqlx::query("ROLLBACK")
+                        .execute(&mut **connection)
+                        .await
+                        .is_err()
+                    {
+                        connection.close_on_drop();
+                        return Err(FaultStateError::Unavailable);
+                    }
+                    match query_fault_state_row(&mut **connection, context, false).await {
+                        Ok(row) => row,
+                        Err(error) => {
+                            if matches!(error, FaultRowQueryError::Sql(_)) {
+                                connection.close_on_drop();
+                            }
+                            return Err(error.into_fault_state_error());
+                        }
+                    }
+                }
+                Err(error) => {
+                    if matches!(error, FaultRowQueryError::Sql(_)) {
+                        connection.close_on_drop();
+                    }
+                    return Err(error.into_fault_state_error());
+                }
+            };
+            row.envelope
+                .validate_for(retry_limit, state_limit, &row.checkpoint_digest)?;
+            Ok(Some(row.envelope))
+        })
+    }
+
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
         Box::pin(async move {
             let Some(mut connection) = self.connection.take() else {
-                self.release_active_fault_snapshot();
                 return Ok(());
             };
-            if sqlx::query("ROLLBACK")
-                .execute(&mut *connection)
-                .await
-                .is_err()
+            if !self.aborted
+                && sqlx::query("ROLLBACK")
+                    .execute(&mut *connection)
+                    .await
+                    .is_err()
             {
                 connection.close_on_drop();
             }
-            drop(connection);
-            self.release_active_fault_snapshot();
             Ok(())
         })
     }
@@ -7904,7 +7918,6 @@ impl ChunkTransaction for PostgresChunkTransaction {
 
 impl Drop for PostgresChunkTransaction {
     fn drop(&mut self) {
-        self.release_active_fault_snapshot();
         if let Some(connection) = &mut self.connection {
             connection.close_on_drop();
         }

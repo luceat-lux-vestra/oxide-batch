@@ -826,6 +826,22 @@ pub trait FaultStateStore: Send + Sync {
         key: RetryKey,
     ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, FaultStateError>>;
 
+    /// Returns the ordinal already reserved for `key` while `transaction` is
+    /// open for the current chunk attempt.
+    ///
+    /// The default delegates directly to [`reserved_ordinal`](Self::reserved_ordinal),
+    /// preserving all existing stores and test wrappers. Adapters that share a
+    /// bounded connection pool with the chunk transaction may override this to
+    /// execute a live lookup through `transaction` without acquiring a second
+    /// connection.
+    fn reserved_ordinal_in_transaction<'a>(
+        &'a self,
+        key: RetryKey,
+        _transaction: &'a mut dyn crate::ChunkTransaction,
+    ) -> BoxFuture<'a, Result<Option<RetryOrdinal>, FaultStateError>> {
+        self.reserved_ordinal(key)
+    }
+
     /// Commits one reservation, consuming its ordinal.
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>>;
 

@@ -2351,7 +2351,7 @@ where
             ));
         }
 
-        match read_phase(components, reader, scope, buffer, state, emit).await {
+        match read_phase(components, reader, scope, buffer, state, transaction, emit).await {
             Verdict::Commit => {}
             other => break 'body other,
         }
@@ -2360,7 +2360,17 @@ where
             break 'body Verdict::Terminal(ChunkExecutionOutcome::Completed);
         }
 
-        match process_phase(components, scope, buffer, state, &mut outputs, emit).await {
+        match process_phase(
+            components,
+            scope,
+            buffer,
+            state,
+            &mut outputs,
+            transaction,
+            emit,
+        )
+        .await
+        {
             Verdict::Commit => {}
             other => break 'body other,
         }
@@ -2441,12 +2451,17 @@ where
     clippy::too_many_lines,
     reason = "one phase keeps its listener, classification, and skip order visible"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "read phase needs components, reader, scope, buffer, state, transaction, and event sink"
+)]
 async fn read_phase<I, O, E, P, W, R>(
     components: &Components<'_, I, O, P, W>,
     reader: &mut R,
     scope: AttemptScope<'_>,
     buffer: &mut ChunkBuffer<I, O>,
     state: &mut ExecutionState,
+    transaction: &mut dyn ChunkTransaction,
     emit: &mut E,
 ) -> Verdict
 where
@@ -2591,7 +2606,7 @@ where
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
-                let fault = match with_reserved_ordinal(components, key, fault).await {
+                let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
                     Ok(fault) => fault,
                     Err(lookup_error) => {
                         if unknown {
@@ -2681,12 +2696,17 @@ where
     clippy::too_many_lines,
     reason = "one phase keeps its listener, classification, and skip order visible"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "process phase needs components, scope, buffer, state, outputs, transaction, and event sink"
+)]
 async fn process_phase<I, O, E, P, W>(
     components: &Components<'_, I, O, P, W>,
     scope: AttemptScope<'_>,
     buffer: &mut ChunkBuffer<I, O>,
     state: &mut ExecutionState,
     outputs: &mut AttemptOutputs<O>,
+    transaction: &mut dyn ChunkTransaction,
     emit: &mut E,
 ) -> Verdict
 where
@@ -2826,7 +2846,7 @@ where
                     }
                     return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
                 };
-                let fault = match with_reserved_ordinal(components, key, fault).await {
+                let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
                     Ok(fault) => fault,
                     Err(lookup_error) => {
                         if unknown {
@@ -3039,7 +3059,7 @@ where
                 }
                 return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
             };
-            let fault = match with_reserved_ordinal(components, key, fault).await {
+            let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
                 Ok(fault) => fault,
                 Err(lookup_error) => {
                     if unknown {
@@ -3646,6 +3666,7 @@ const fn fault_lookup_outcome(error: crate::FaultStateError) -> ChunkExecutionOu
 /// `RetryOrdinal::INITIAL`.
 async fn with_reserved_ordinal<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
+    transaction: &mut dyn ChunkTransaction,
     key: RetryKey,
     fault: FaultDescriptor,
 ) -> Result<FaultDescriptor, crate::FaultStateError>
@@ -3658,7 +3679,7 @@ where
     };
     let ordinal = fault_runtime
         .state()
-        .reserved_ordinal(key)
+        .reserved_ordinal_in_transaction(key, transaction)
         .await?
         .unwrap_or(RetryOrdinal::INITIAL);
     Ok(FaultDescriptor::new(
