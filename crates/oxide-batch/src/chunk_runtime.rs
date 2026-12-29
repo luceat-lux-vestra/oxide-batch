@@ -2591,29 +2591,17 @@ where
                 };
                 let advanced = !panicked && error.has_checkpoint_advanced();
                 let unknown = error.category() == FailureCategory::UnknownCommit;
-                if unknown {
-                    components.latch_direct_unknown();
-                }
-                let Some(fault) = descriptor(
+                let fault = match resolve_phase_fault(
                     components,
                     state,
                     &buffer.skips,
-                    FaultPhase::Read,
-                    error.category(),
-                ) else {
-                    if unknown {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
-                };
-                let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
+                    transaction,
+                    PhaseFault::new(key, FaultPhase::Read, error.category()),
+                )
+                .await
+                {
                     Ok(fault) => fault,
-                    Err(lookup_error) => {
-                        if unknown {
-                            return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                        }
-                        return Verdict::Terminal(fault_lookup_outcome(lookup_error));
-                    }
+                    Err(outcome) => return Verdict::Terminal(outcome),
                 };
 
                 let failures = components
@@ -2831,29 +2819,17 @@ where
                     ChunkFailure::Processor
                 };
                 let unknown = error.category() == FailureCategory::UnknownCommit;
-                if unknown {
-                    components.latch_direct_unknown();
-                }
-                let Some(fault) = descriptor(
+                let fault = match resolve_phase_fault(
                     components,
                     state,
                     &buffer.skips,
-                    FaultPhase::Process,
-                    error.category(),
-                ) else {
-                    if unknown {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
-                };
-                let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
+                    transaction,
+                    PhaseFault::new(key, FaultPhase::Process, error.category()),
+                )
+                .await
+                {
                     Ok(fault) => fault,
-                    Err(lookup_error) => {
-                        if unknown {
-                            return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                        }
-                        return Verdict::Terminal(fault_lookup_outcome(lookup_error));
-                    }
+                    Err(outcome) => return Verdict::Terminal(outcome),
                 };
 
                 let failures = components
@@ -3044,29 +3020,17 @@ where
                     .filter(|index| *index < outputs.values.len())
             };
             let unknown = error.category() == FailureCategory::UnknownCommit;
-            if unknown {
-                components.latch_direct_unknown();
-            }
-            let Some(fault) = descriptor(
+            let fault = match resolve_phase_fault(
                 components,
                 state,
                 &buffer.skips,
-                FaultPhase::Write,
-                error.category(),
-            ) else {
-                if unknown {
-                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                }
-                return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
-            };
-            let fault = match with_reserved_ordinal(components, transaction, key, fault).await {
+                transaction,
+                PhaseFault::new(key, FaultPhase::Write, error.category()),
+            )
+            .await
+            {
                 Ok(fault) => fault,
-                Err(lookup_error) => {
-                    if unknown {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    return Verdict::Terminal(fault_lookup_outcome(lookup_error));
-                }
+                Err(outcome) => return Verdict::Terminal(outcome),
             };
 
             let failures = components
@@ -3649,6 +3613,59 @@ where
         true,
         delivery_mode,
     ))
+}
+
+#[derive(Clone, Copy)]
+struct PhaseFault {
+    key: RetryKey,
+    phase: FaultPhase,
+    category: FailureCategory,
+    unknown: bool,
+}
+
+impl PhaseFault {
+    fn new(key: RetryKey, phase: FaultPhase, category: FailureCategory) -> Self {
+        Self {
+            key,
+            phase,
+            category,
+            unknown: category == FailureCategory::UnknownCommit,
+        }
+    }
+}
+
+/// Builds the phase fault descriptor with its durably reserved retry ordinal,
+/// preserving `UnknownCommit` precedence when counting or lookup fails.
+async fn resolve_phase_fault<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    state: &mut ExecutionState,
+    skips: &[PendingSkip<O>],
+    transaction: &mut dyn ChunkTransaction,
+    input: PhaseFault,
+) -> Result<FaultDescriptor, ChunkExecutionOutcome>
+where
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    if input.unknown {
+        components.latch_direct_unknown();
+    }
+    let Some(fault) = descriptor(components, state, skips, input.phase, input.category) else {
+        return Err(if input.unknown {
+            ChunkExecutionOutcome::Unknown
+        } else {
+            ChunkExecutionOutcome::Failed(ChunkFailure::Count)
+        });
+    };
+    with_reserved_ordinal(components, transaction, input.key, fault)
+        .await
+        .map_err(|lookup_error| {
+            if input.unknown {
+                ChunkExecutionOutcome::Unknown
+            } else {
+                fault_lookup_outcome(lookup_error)
+            }
+        })
 }
 
 /// Maps a retry-lookup storage error to its fail-closed terminal outcome.

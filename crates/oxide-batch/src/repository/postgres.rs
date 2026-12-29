@@ -7852,46 +7852,15 @@ impl ChunkTransaction for PostgresChunkTransaction {
         state_limit: RetryStateLimit,
     ) -> BoxFuture<'_, Result<Option<FaultStateEnvelope>, FaultStateError>> {
         Box::pin(async move {
-            if context != self.context {
-                return Ok(None);
-            }
             let Some(connection) = self.connection.as_mut() else {
                 return Ok(None);
             };
-            let row = match query_fault_state_row(&mut **connection, context, false).await {
-                Ok(row) => row,
-                Err(error) if error.is_in_failed_sql_transaction() => {
-                    // PostgreSQL already aborted the server transaction (25P02),
-                    // so it cannot commit. Fence further writes/commits, clear
-                    // the aborted state via ROLLBACK on this held connection,
-                    // and perform a live read without acquiring a second pool
-                    // connection.
-                    self.aborted = true;
-                    if sqlx::query("ROLLBACK")
-                        .execute(&mut **connection)
-                        .await
-                        .is_err()
-                    {
-                        connection.close_on_drop();
-                        return Err(FaultStateError::Unavailable);
-                    }
-                    match query_fault_state_row(&mut **connection, context, false).await {
-                        Ok(row) => row,
-                        Err(error) => {
-                            if matches!(error, FaultRowQueryError::Sql(_)) {
-                                connection.close_on_drop();
-                            }
-                            return Err(error.into_fault_state_error());
-                        }
-                    }
-                }
-                Err(error) => {
-                    if matches!(error, FaultRowQueryError::Sql(_)) {
-                        connection.close_on_drop();
-                    }
-                    return Err(error.into_fault_state_error());
-                }
-            };
+            if context != self.context {
+                // Open transaction for a different step scope: fail closed
+                // instead of falling back to a second pool connection.
+                return Err(FaultStateError::Unavailable);
+            }
+            let row = query_live_fault_row_in_tx(connection, context, &mut self.aborted).await?;
             row.envelope
                 .validate_for(retry_limit, state_limit, &row.checkpoint_digest)?;
             Ok(Some(row.envelope))
@@ -7922,6 +7891,39 @@ impl Drop for PostgresChunkTransaction {
             connection.close_on_drop();
         }
     }
+}
+
+async fn query_live_fault_row_in_tx(
+    connection: &mut PoolConnection<Postgres>,
+    context: ChunkTransactionContext,
+    aborted: &mut bool,
+) -> Result<PostgresFaultRow, FaultStateError> {
+    let result = match query_fault_state_row(&mut **connection, context, false).await {
+        Ok(row) => return Ok(row),
+        Err(error) if error.is_in_failed_sql_transaction() => {
+            // PostgreSQL already aborted the server transaction (25P02), so it
+            // cannot commit. Fence further writes/commits, clear the aborted
+            // state via ROLLBACK on this held connection, and perform a live
+            // read without acquiring a second pool connection.
+            *aborted = true;
+            if sqlx::query("ROLLBACK")
+                .execute(&mut **connection)
+                .await
+                .is_err()
+            {
+                connection.close_on_drop();
+                return Err(FaultStateError::Unavailable);
+            }
+            query_fault_state_row(&mut **connection, context, false).await
+        }
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        if matches!(error, FaultRowQueryError::Sql(_)) {
+            connection.close_on_drop();
+        }
+        error.into_fault_state_error()
+    })
 }
 
 fn classify_business_error(error: &sqlx::Error) -> BusinessTransactionError {

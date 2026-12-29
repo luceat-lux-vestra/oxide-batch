@@ -230,6 +230,14 @@ impl FaultStateStore for CrashReservationStore {
         self.inner.reserved_ordinal(key)
     }
 
+    fn reserved_ordinal_in_transaction<'a>(
+        &'a self,
+        key: oxide_batch::RetryKey,
+        transaction: &'a mut dyn oxide_batch::ChunkTransaction,
+    ) -> BoxFuture<'a, Result<Option<RetryOrdinal>, FaultStateError>> {
+        self.inner.reserved_ordinal_in_transaction(key, transaction)
+    }
+
     fn reserve(&self, reservation: RetryReservation) -> BoxFuture<'_, Result<(), FaultStateError>> {
         Box::pin(async move {
             if self.point == CrashPoint::BeforeReservationCommit {

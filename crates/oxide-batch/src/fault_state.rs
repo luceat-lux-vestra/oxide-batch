@@ -833,7 +833,9 @@ pub trait FaultStateStore: Send + Sync {
     /// preserving all existing stores and test wrappers. Adapters that share a
     /// bounded connection pool with the chunk transaction may override this to
     /// execute a live lookup through `transaction` without acquiring a second
-    /// connection.
+    /// connection. Wrapper stores delegating to an inner [`FaultStateStore`]
+    /// should forward this method so inner in-transaction overrides remain
+    /// active.
     fn reserved_ordinal_in_transaction<'a>(
         &'a self,
         key: RetryKey,

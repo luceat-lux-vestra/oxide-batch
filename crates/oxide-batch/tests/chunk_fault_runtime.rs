@@ -5540,24 +5540,36 @@ impl FaultStateStore for FaultInjectingLookupStore {
         self.inner.reserve(reservation)
     }
 
-    fn resolve(
-        &self,
-        key: oxide_batch::RetryKey,
-    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
-        self.inner.resolve(key)
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
     }
 
     fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
         self.inner.clear_resolved()
     }
 
-    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
-        self.inner.unresolved()
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
     }
 }
 
 struct LookupTraceListener {
     trace: Trace,
+}
+
+impl LookupTraceListener {
+    fn record_fault(
+        &self,
+        event: &str,
+        fault: FaultDescriptor,
+    ) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("{event}:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 impl ReadListener<i32> for LookupTraceListener {
@@ -5566,9 +5578,7 @@ impl ReadListener<i32> for LookupTraceListener {
         fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("on_read_error:{}", fault.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
+        self.record_fault("on_read_error", fault)
     }
 }
 
@@ -5579,9 +5589,7 @@ impl ProcessListener<i32, i32> for LookupTraceListener {
         fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("on_process_error:{}", fault.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
+        self.record_fault("on_process_error", fault)
     }
 }
 
@@ -5592,9 +5600,7 @@ impl WriteListener<i32> for LookupTraceListener {
         fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("on_write_error:{}", fault.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
+        self.record_fault("on_write_error", fault)
     }
 }
 
@@ -5604,9 +5610,7 @@ impl oxide_batch::RetryListener for LookupTraceListener {
         fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("before_retry:{}", fault.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
+        self.record_fault("before_retry", fault)
     }
 
     fn after_retry<'a>(
@@ -5627,9 +5631,7 @@ impl oxide_batch::RetryListener for LookupTraceListener {
         fault: FaultDescriptor,
         _: ItemListenerContext<'a>,
     ) -> BoxFuture<'a, Result<(), ListenerError>> {
-        self.trace
-            .record(format!("retry_exhausted:{}", fault.retry_ordinal().get()));
-        Box::pin(std::future::ready(Ok(())))
+        self.record_fault("retry_exhausted", fault)
     }
 }
 
@@ -5638,6 +5640,25 @@ struct LookupScenarioResult {
     trace: Trace,
     sleeper: Arc<RecordingSleeper>,
     store: Arc<FaultInjectingLookupStore>,
+}
+
+fn attach_lookup_listeners(
+    step: ChunkStep<i32, i32, Reader, Processor, Writer>,
+    trace: &Trace,
+) -> ChunkStep<i32, i32, Reader, Processor, Writer> {
+    let listener = Arc::new(LookupTraceListener {
+        trace: trace.clone(),
+    });
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_read_listener(listener.clone())
+        .expect("bounded")
+        .with_process_listener(listener.clone())
+        .expect("bounded")
+        .with_write_listener(listener.clone())
+        .expect("bounded")
+        .with_retry_listener(listener)
+        .expect("bounded");
+    step.with_item_listeners(listeners)
 }
 
 fn run_lookup_error_scenario(
@@ -5662,32 +5683,31 @@ fn run_lookup_error_scenario(
         fail_on_lookup,
         lookup_error,
     ));
-    let reader = if phase == FaultPhase::Read {
-        Reader::new([1], trace.clone()).failing(
-            component_failures,
-            ReaderError::with_category(component_category),
-        )
-    } else {
-        Reader::new([1], trace.clone())
-    };
-    let processor = if phase == FaultPhase::Process {
-        Processor::new(trace.clone()).failing(
-            1,
-            component_failures,
-            ProcessorError::with_category(component_category),
-        )
-    } else {
-        Processor::new(trace.clone())
-    };
-    let (writer, _) = Writer::new(trace.clone());
-    let writer = if phase == FaultPhase::Write {
-        writer.failing(
-            component_failures,
-            WriterError::with_category(component_category),
-        )
-    } else {
-        writer
-    };
+    let mut reader = Reader::new([1], trace.clone());
+    let mut processor = Processor::new(trace.clone());
+    let (mut writer, _) = Writer::new(trace.clone());
+    match phase {
+        FaultPhase::Read => {
+            reader = reader.failing(
+                component_failures,
+                ReaderError::with_category(component_category),
+            );
+        }
+        FaultPhase::Process => {
+            processor = processor.failing(
+                1,
+                component_failures,
+                ProcessorError::with_category(component_category),
+            );
+        }
+        FaultPhase::Write => {
+            writer = writer.failing(
+                component_failures,
+                WriterError::with_category(component_category),
+            );
+        }
+        _ => unreachable!("unexpected phase: {phase:?}"),
+    }
     let mut step = ChunkStep::new(
         step_name(),
         chunk_size(1),
@@ -5707,19 +5727,7 @@ fn run_lookup_error_scenario(
         .expect("valid"),
     );
     if attach_listeners {
-        let listener = Arc::new(LookupTraceListener {
-            trace: trace.clone(),
-        });
-        let listeners = ItemListenerSet::<i32, i32>::new()
-            .with_read_listener(listener.clone())
-            .expect("bounded")
-            .with_process_listener(listener.clone())
-            .expect("bounded")
-            .with_write_listener(listener.clone())
-            .expect("bounded")
-            .with_retry_listener(listener)
-            .expect("bounded");
-        step = step.with_item_listeners(listeners);
+        step = attach_lookup_listeners(step, &trace);
     }
     let report = block_on(step.execute(&correlation(), &StopSource::new().1));
     LookupScenarioResult {
