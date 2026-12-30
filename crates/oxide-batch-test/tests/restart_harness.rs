@@ -4,19 +4,29 @@
 #![allow(clippy::unwrap_used)]
 
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use oxide_batch::{
-    BatchStatus, Checkpoint, ChunkCommitReceipt, ChunkCount, ChunkDeliveryMode, ChunkJob,
-    ChunkSize, ChunkStep, ChunkTransactionManager, ComponentRevision, ComponentStreamIdentity,
-    DefinitionRevision, ExecutionContext, ExecutionCounts, ItemProcessor, ItemWriter, JobName,
-    JobParameters, PostgresChunkStateError, ProcessContext, ProcessOutcome, ProcessorError,
-    StateLimits, StepName, WriteContext, WriteOutcome, WriterError,
+    BackoffOutcome, BackoffPolicy, BackoffSleeper, BatchStatus, BoxFuture, Checkpoint,
+    ChunkCommitReceipt, ChunkCount, ChunkDeliveryMode, ChunkExecutionOutcome, ChunkJob, ChunkSize,
+    ChunkStep, ChunkTransactionManager, ClassifierRevision, ComponentRevision,
+    ComponentStreamIdentity, DefinitionRevision, ExecutionContext, ExecutionCounts,
+    FailureCategory, FaultAction, FaultClassifier, FaultPhase, FaultPolicy, FaultRule,
+    FaultRuntime, ItemProcessor, ItemWriter, JobName, JobParameters, OperationId,
+    PostgresChunkStateError, PostgresChunkTransactionManager, PostgresConfig, PostgresFaultState,
+    PostgresJobRepository, ProcessContext, ProcessOutcome, ProcessorError, RetryLimit,
+    RetryStateLimit, SkipLimit, StateLimits, StepName, StopToken, TlsMode, WriteContext,
+    WriteOutcome, WriterError,
 };
 use oxide_batch_test::inject::{InjectedTransactions, InjectionId, InjectionLog, PreCommitAction};
 use oxide_batch_test::postgres::PostgresFixture;
 use oxide_batch_test::restart::{ObservingTransactions, range_reader};
-use oxide_batch_test::{NoCompletion, TestJob, chunk_component_revisions_with_delivery_mode};
+use oxide_batch_test::{
+    DeterministicIds, ManualClock, NoCompletion, TestJob,
+    chunk_component_revisions_with_delivery_mode,
+};
 
 fn runtime_url() -> Option<String> {
     std::env::var("OXIDEBATCH_POSTGRES_TEST_URL")
@@ -284,5 +294,145 @@ async fn restart_harness_resumes_from_the_last_committed_checkpoint() -> Result<
         "the restart selects the same logical job instance",
     );
 
+    Ok(())
+}
+
+struct NoopSleeper;
+
+impl BackoffSleeper for NoopSleeper {
+    fn sleep<'a>(&'a self, _: Duration, _: &'a StopToken) -> BoxFuture<'a, BackoffOutcome> {
+        Box::pin(std::future::ready(BackoffOutcome::Elapsed))
+    }
+}
+
+struct FailOnceWriter {
+    calls: Arc<AtomicUsize>,
+    written: Arc<Mutex<Vec<u64>>>,
+}
+
+impl ItemWriter<u64> for FailOnceWriter {
+    async fn write(
+        &self,
+        items: &[u64],
+        _context: WriteContext<'_>,
+    ) -> Result<WriteOutcome, WriterError> {
+        std::future::ready(()).await;
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(WriterError::with_category(FailureCategory::Timeout));
+        }
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(items);
+        Ok(WriteOutcome::Written)
+    }
+}
+
+#[tokio::test]
+async fn injected_transactions_forwards_retry_lookup_on_single_connection_pool()
+-> Result<(), Box<dyn Error>> {
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+
+    PostgresFixture::migrate(url.clone()).await?;
+    let clock = ManualClock::new(SystemTime::UNIX_EPOCH + Duration::from_mins(20));
+    let config = PostgresConfig::new(url.clone())?
+        .with_tls_mode(TlsMode::Plaintext)
+        .with_pool_size(1)?
+        .with_acquire_timeout(Duration::from_millis(300))?;
+    let repository = PostgresJobRepository::connect(config, Arc::new(clock.clone())).await?;
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let job_name = JobName::new(format!("oxide_batch_test_injected_retry_1conn_{nonce}"))?;
+    let namespace = ComponentStreamIdentity::new("oxide-batch-test.injected-retry")?;
+    let revisions =
+        chunk_component_revisions_with_delivery_mode(ChunkDeliveryMode::AtomicSameResource)
+            .with_stream_revision(namespace.clone(), ComponentRevision::new("range-v1")?);
+
+    let policy = FaultPolicy::new(
+        FaultClassifier::new(
+            ClassifierRevision::new("injected_retry_v1")?,
+            [FaultRule::new(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )?],
+        )?,
+        RetryLimit::new(1)?,
+        RetryStateLimit::new(4)?,
+        SkipLimit::new(0),
+        BackoffPolicy::none(),
+    )?;
+
+    let (reader, stream, contract, _) = range_reader(namespace.clone(), 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let transactions = Arc::new(InjectedTransactions::new(
+        PostgresChunkTransactionManager::new(repository.clone(), state_provider()),
+        u64::MAX,
+        PreCommitAction::Fail,
+        InjectionId::new(756),
+        InjectionLog::new(),
+    ));
+    let step = ChunkStep::new(
+        StepName::new("retry_wrapped")?,
+        ChunkSize::new(1)?,
+        reader,
+        Identity,
+        FailOnceWriter {
+            calls: Arc::clone(&calls),
+            written: Arc::clone(&written),
+        },
+        transactions,
+        Arc::new(NoCompletion),
+    )
+    .with_item_stream(namespace, stream, contract)
+    .with_fault_runtime(FaultRuntime::new(
+        policy.clone(),
+        Arc::new(NoopSleeper),
+        Arc::new(PostgresFaultState::new(repository.clone(), &policy)),
+        ChunkDeliveryMode::AtomicSameResource,
+    )?);
+
+    let job = ChunkJob::new(
+        job_name.clone(),
+        step,
+        DefinitionRevision::new("injected-retry-1conn-v1")?,
+        &revisions,
+    )?;
+    let mut test_job = TestJob::new(
+        job,
+        repository.clone(),
+        clock.clone(),
+        DeterministicIds::new(std::num::NonZeroU64::MIN),
+    );
+    let report = test_job.launch(&JobParameters::new()).await?;
+
+    assert_eq!(
+        report.chunk().ok_or("missing chunk report")?.outcome(),
+        ChunkExecutionOutcome::Completed
+    );
+    assert_eq!(
+        report.launch().job_execution().metadata().status(),
+        BatchStatus::Completed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![0]
+    );
+
+    repository.close().await?;
+    let cleanup = PostgresFixture::connect_with_clock(url, clock.clone()).await?;
+    clock.advance(Duration::from_mins(61))?;
+    let _ = cleanup
+        .purge_job(job_name, OperationId::new("oxide-batch-test-injected-756")?)
+        .await?;
     Ok(())
 }

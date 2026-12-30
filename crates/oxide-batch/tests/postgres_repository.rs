@@ -5439,3 +5439,92 @@ fn postgres_chunk_retry_lookup_recovers_after_aborted_sql_transaction_on_single_
         verify_aborted_sql_fence_756(&url).await
     })
 }
+
+#[test]
+fn postgres_chunk_retry_lookup_25p02_recovery_restores_lock_timeout() -> Result<(), Box<dyn Error>>
+{
+    let Some(admin_url) = admin_url() else {
+        eprintln!(
+            "skipped: neither OXIDEBATCH_POSTGRES_ADMIN_TEST_URL nor \
+             OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL is set"
+        );
+        return Ok(());
+    };
+    block_on_postgres_756(|url| async move {
+        const JOB: &str = "pg_756_25p02_recovery_lock_timeout";
+        remove_job_rows(&url, JOB).await?;
+        let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_secs(700)));
+        let config = plaintext_config(url.clone())?
+            .with_pool_size(1)?
+            .with_acquire_timeout(Duration::from_millis(300))?
+            .with_lock_timeout(Duration::from_millis(100))?
+            .with_statement_timeout(Duration::from_millis(500))?;
+        let repository = PostgresJobRepository::connect(config, clock).await?;
+        let scope = create_started_chunk_scope(&repository, JOB).await?;
+        let policy = retry_lookup_policy_756()?;
+        let state = PostgresFaultState::new(repository.clone(), &policy);
+        state.bind(scope).await?;
+        let key = RetryKey::from_bytes([0x57; 32]);
+        let expected = RetryOrdinal::new(1)?;
+        state
+            .reserve(RetryReservation::new(
+                key,
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                expected,
+            ))
+            .await?;
+
+        let manager = postgres_chunk_transactions(&repository);
+        let mut tx = manager.begin_for(scope).await?;
+        // Aborting the transaction (25P02) releases its table locks immediately
+        // on PostgreSQL, allowing the admin connection to acquire ACCESS
+        // EXCLUSIVE before the recovery read runs.
+        assert!(
+            tx.business_transaction()
+                .ok_or("transaction not enlisted")?
+                .execute(BusinessStatement::new("SELECT 1 / 0", &[]))
+                .await
+                .is_err()
+        );
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await?;
+        let mut locker = admin_pool.acquire().await?;
+        sqlx::query("BEGIN").execute(&mut *locker).await?;
+        sqlx::query("LOCK TABLE oxide_batch.ob_step_execution IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await?;
+
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.reserved_ordinal_in_transaction(key, tx.as_mut()),
+        )
+        .await;
+        let _ = sqlx::query("ROLLBACK").execute(&mut *locker).await;
+        drop(locker);
+        admin_pool.close().await;
+
+        assert_eq!(lookup?, Err(FaultStateError::Unavailable));
+        assert_eq!(
+            tx.business_transaction()
+                .ok_or("transaction not enlisted")?
+                .execute(BusinessStatement::new("SELECT 1", &[]))
+                .await,
+            Err(oxide_batch::BusinessTransactionError::Infrastructure)
+        );
+        assert_eq!(
+            tx.commit(one_item_counts_756()?, ChunkFaultProgress::NONE)
+                .await,
+            Err(ChunkTransactionError::NotCommitted)
+        );
+        tx.rollback().await?;
+        assert_eq!(state.reserved_ordinal(key).await?, Some(expected));
+
+        repository.close().await?;
+        remove_job_rows(&url, JOB).await?;
+        Ok(())
+    })
+}

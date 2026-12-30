@@ -1520,6 +1520,7 @@ impl ChunkTransactionManager for PostgresChunkTransactionManager {
                 committed_counts: durable.step_execution.metadata().counts(),
                 clock: Arc::clone(&self.repository.clock),
                 state_provider: Arc::clone(&self.state_provider),
+                timeouts: self.repository.config.transaction_timeouts(),
                 aborted: false,
             }) as Box<dyn ChunkTransaction>)
         })
@@ -7527,6 +7528,23 @@ const COMPONENT_STATE_UPSERT: &str = "\
         version = oxide_batch.ob_component_state.version + 1, \
         updated_at = EXCLUDED.updated_at";
 
+#[derive(Clone, Copy)]
+struct TransactionTimeouts {
+    statement: Duration,
+    lock: Duration,
+    idle_transaction: Duration,
+}
+
+impl PostgresConfig {
+    const fn transaction_timeouts(&self) -> TransactionTimeouts {
+        TransactionTimeouts {
+            statement: self.statement_timeout,
+            lock: self.lock_timeout,
+            idle_transaction: self.idle_transaction_timeout,
+        }
+    }
+}
+
 struct PostgresChunkTransaction {
     connection: Option<PoolConnection<Postgres>>,
     context: ChunkTransactionContext,
@@ -7534,6 +7552,7 @@ struct PostgresChunkTransaction {
     committed_counts: ExecutionCounts,
     clock: Arc<dyn Clock>,
     state_provider: Arc<dyn PostgresChunkStateProvider>,
+    timeouts: TransactionTimeouts,
     /// True once an already-aborted server transaction (`25P02`) was rolled
     /// back on this connection so a live in-transaction fault-state read could
     /// proceed. While set, no further business statements or commits may run.
@@ -7908,6 +7927,7 @@ impl ChunkTransaction for PostgresChunkTransaction {
     ) -> BoxFuture<'a, Result<ChunkCommitReceipt, ChunkTransactionError>> {
         Box::pin(async move {
             if self.aborted {
+                self.discard_connection();
                 self.connection.take();
                 return Err(ChunkTransactionError::NotCommitted);
             }
@@ -7947,7 +7967,9 @@ impl ChunkTransaction for PostgresChunkTransaction {
                 // instead of falling back to a second pool connection.
                 return Err(FaultStateError::Unavailable);
             }
-            let row = query_live_fault_row_in_tx(connection, context, &mut self.aborted).await?;
+            let row =
+                query_live_fault_row_in_tx(connection, context, self.timeouts, &mut self.aborted)
+                    .await?;
             row.envelope
                 .validate_for(retry_limit, state_limit, &row.checkpoint_digest)?;
             Ok(Some(row.envelope))
@@ -7959,11 +7981,10 @@ impl ChunkTransaction for PostgresChunkTransaction {
             let Some(mut connection) = self.connection.take() else {
                 return Ok(());
             };
-            if !self.aborted
-                && sqlx::query("ROLLBACK")
-                    .execute(&mut *connection)
-                    .await
-                    .is_err()
+            if sqlx::query("ROLLBACK")
+                .execute(&mut *connection)
+                .await
+                .is_err()
             {
                 connection.close_on_drop();
             }
@@ -7980,37 +8001,82 @@ impl Drop for PostgresChunkTransaction {
     }
 }
 
-async fn query_live_fault_row_in_tx(
+async fn query_fault_row_in_bounded_read_tx(
     connection: &mut PoolConnection<Postgres>,
     context: ChunkTransactionContext,
-    aborted: &mut bool,
+    timeouts: TransactionTimeouts,
 ) -> Result<PostgresFaultRow, FaultStateError> {
-    let result = match query_fault_state_row(&mut **connection, context, false).await {
-        Ok(row) => return Ok(row),
-        Err(error) if error.is_in_failed_sql_transaction() => {
-            // PostgreSQL already aborted the server transaction (25P02), so it
-            // cannot commit. Fence further writes/commits, clear the aborted
-            // state via ROLLBACK on this held connection, and perform a live
-            // read without acquiring a second pool connection.
-            *aborted = true;
-            if sqlx::query("ROLLBACK")
-                .execute(&mut **connection)
-                .await
-                .is_err()
-            {
-                connection.close_on_drop();
-                return Err(FaultStateError::Unavailable);
-            }
-            query_fault_state_row(&mut **connection, context, false).await
+    if sqlx::query("ROLLBACK")
+        .execute(&mut **connection)
+        .await
+        .is_err()
+    {
+        connection.close_on_drop();
+        return Err(FaultStateError::Unavailable);
+    }
+    if sqlx::query("BEGIN READ ONLY")
+        .execute(&mut **connection)
+        .await
+        .is_err()
+    {
+        connection.close_on_drop();
+        return Err(FaultStateError::Unavailable);
+    }
+    if configure_transaction_timeouts(connection, timeouts)
+        .await
+        .is_err()
+    {
+        if sqlx::query("ROLLBACK")
+            .execute(&mut **connection)
+            .await
+            .is_err()
+        {
+            connection.close_on_drop();
         }
-        Err(error) => Err(error),
-    };
+        return Err(FaultStateError::Unavailable);
+    }
+    let result = query_fault_state_row(&mut **connection, context, false).await;
+    if sqlx::query("ROLLBACK")
+        .execute(&mut **connection)
+        .await
+        .is_err()
+    {
+        connection.close_on_drop();
+    }
     result.map_err(|error| {
         if matches!(error, FaultRowQueryError::Sql(_)) {
             connection.close_on_drop();
         }
         error.into_fault_state_error()
     })
+}
+
+async fn query_live_fault_row_in_tx(
+    connection: &mut PoolConnection<Postgres>,
+    context: ChunkTransactionContext,
+    timeouts: TransactionTimeouts,
+    aborted: &mut bool,
+) -> Result<PostgresFaultRow, FaultStateError> {
+    if *aborted {
+        return query_fault_row_in_bounded_read_tx(connection, context, timeouts).await;
+    }
+    match query_fault_state_row(&mut **connection, context, false).await {
+        Ok(row) => Ok(row),
+        Err(error) if error.is_in_failed_sql_transaction() => {
+            // PostgreSQL already aborted the server transaction (25P02), so it
+            // cannot commit. Fence further writes/commits, clear the aborted
+            // state via ROLLBACK, and perform a bounded read-only transaction
+            // with restored timeouts on this held connection.
+            *aborted = true;
+            query_fault_row_in_bounded_read_tx(connection, context, timeouts).await
+        }
+        Err(error) => {
+            if matches!(error, FaultRowQueryError::Sql(_)) {
+                connection.close_on_drop();
+            }
+            Err(error.into_fault_state_error())
+        }
+    }
 }
 
 fn classify_business_error(error: &sqlx::Error) -> BusinessTransactionError {
@@ -8138,15 +8204,19 @@ async fn configure_transaction(
     connection: &mut PoolConnection<Postgres>,
     config: &PostgresConfig,
 ) -> Result<(), RepositoryError> {
+    configure_transaction_timeouts(connection, config.transaction_timeouts()).await
+}
+
+async fn configure_transaction_timeouts(
+    connection: &mut PoolConnection<Postgres>,
+    timeouts: TransactionTimeouts,
+) -> Result<(), RepositoryError> {
     for (name, value) in [
-        (
-            "statement_timeout",
-            duration_millis(config.statement_timeout)?,
-        ),
-        ("lock_timeout", duration_millis(config.lock_timeout)?),
+        ("statement_timeout", duration_millis(timeouts.statement)?),
+        ("lock_timeout", duration_millis(timeouts.lock)?),
         (
             "idle_in_transaction_session_timeout",
-            duration_millis(config.idle_transaction_timeout)?,
+            duration_millis(timeouts.idle_transaction)?,
         ),
     ] {
         sqlx::query("SELECT set_config($1, $2, true)")
