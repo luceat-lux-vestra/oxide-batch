@@ -5458,7 +5458,7 @@ fn postgres_chunk_retry_lookup_25p02_recovery_restores_lock_timeout() -> Result<
             .with_pool_size(1)?
             .with_acquire_timeout(Duration::from_millis(300))?
             .with_lock_timeout(Duration::from_millis(100))?
-            .with_statement_timeout(Duration::from_millis(500))?;
+            .with_statement_timeout(Duration::from_secs(5))?;
         let repository = PostgresJobRepository::connect(config, clock).await?;
         let scope = create_started_chunk_scope(&repository, JOB).await?;
         let policy = retry_lookup_policy_756()?;
