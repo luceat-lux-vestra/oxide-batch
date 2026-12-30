@@ -771,6 +771,17 @@ impl ChunkTransaction for UnknownAfterCommitTransaction<'_> {
         })
     }
 
+    fn load_fault_state(
+        &mut self,
+        context: oxide_batch::ChunkTransactionContext,
+        retry_limit: oxide_batch::RetryLimit,
+        state_limit: oxide_batch::RetryStateLimit,
+    ) -> BoxFuture<'_, Result<Option<oxide_batch::FaultStateEnvelope>, oxide_batch::FaultStateError>>
+    {
+        self.inner
+            .load_fault_state(context, retry_limit, state_limit)
+    }
+
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
         self.inner.rollback()
     }

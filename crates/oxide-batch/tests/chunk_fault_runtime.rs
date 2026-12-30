@@ -5495,3 +5495,346 @@ async fn skip_listener_stop_honors_rollback_chunk_and_preserves_finish_chunk() {
         }
     }
 }
+
+struct FaultInjectingLookupStore {
+    inner: InMemoryFaultState,
+    fail_on_lookup: Option<usize>,
+    error: oxide_batch::FaultStateError,
+    lookups: AtomicUsize,
+    reserves: AtomicUsize,
+}
+
+impl FaultInjectingLookupStore {
+    fn new(
+        limit: RetryStateLimit,
+        fail_on_lookup: Option<usize>,
+        error: oxide_batch::FaultStateError,
+    ) -> Self {
+        Self {
+            inner: InMemoryFaultState::new(limit),
+            fail_on_lookup,
+            error,
+            lookups: AtomicUsize::new(0),
+            reserves: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl FaultStateStore for FaultInjectingLookupStore {
+    fn reserved_ordinal(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<Option<RetryOrdinal>, oxide_batch::FaultStateError>> {
+        if self.fail_on_lookup == Some(self.lookups.fetch_add(1, Ordering::SeqCst)) {
+            let error = self.error;
+            return Box::pin(std::future::ready(Err(error)));
+        }
+        self.inner.reserved_ordinal(key)
+    }
+
+    fn reserve(
+        &self,
+        reservation: RetryReservation,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        self.inner.reserve(reservation)
+    }
+
+    fn unresolved(&self) -> BoxFuture<'_, Result<u32, oxide_batch::FaultStateError>> {
+        self.inner.unresolved()
+    }
+
+    fn clear_resolved(&self) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.clear_resolved()
+    }
+
+    fn resolve(
+        &self,
+        key: oxide_batch::RetryKey,
+    ) -> BoxFuture<'_, Result<(), oxide_batch::FaultStateError>> {
+        self.inner.resolve(key)
+    }
+}
+
+struct LookupTraceListener {
+    trace: Trace,
+}
+
+impl LookupTraceListener {
+    fn record_fault(
+        &self,
+        event: &str,
+        fault: FaultDescriptor,
+    ) -> BoxFuture<'_, Result<(), ListenerError>> {
+        self.trace
+            .record(format!("{event}:{}", fault.retry_ordinal().get()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+impl ReadListener<i32> for LookupTraceListener {
+    fn on_read_error<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.record_fault("on_read_error", fault)
+    }
+}
+
+impl ProcessListener<i32, i32> for LookupTraceListener {
+    fn on_process_error<'a>(
+        &'a self,
+        _: &'a i32,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.record_fault("on_process_error", fault)
+    }
+}
+
+impl WriteListener<i32> for LookupTraceListener {
+    fn on_write_error<'a>(
+        &'a self,
+        _: &'a [i32],
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.record_fault("on_write_error", fault)
+    }
+}
+
+impl oxide_batch::RetryListener for LookupTraceListener {
+    fn before_retry<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.record_fault("before_retry", fault)
+    }
+
+    fn after_retry<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        outcome: RetryOutcome,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.trace.record(format!(
+            "after_retry:{}:{outcome:?}",
+            fault.retry_ordinal().get()
+        ));
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn on_retry_exhausted<'a>(
+        &'a self,
+        fault: FaultDescriptor,
+        _: ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), ListenerError>> {
+        self.record_fault("retry_exhausted", fault)
+    }
+}
+
+struct LookupScenarioResult {
+    report: oxide_batch::ChunkExecutionReport,
+    trace: Trace,
+    sleeper: Arc<RecordingSleeper>,
+    store: Arc<FaultInjectingLookupStore>,
+}
+
+fn attach_lookup_listeners(
+    step: ChunkStep<i32, i32, Reader, Processor, Writer>,
+    trace: &Trace,
+) -> ChunkStep<i32, i32, Reader, Processor, Writer> {
+    let listener = Arc::new(LookupTraceListener {
+        trace: trace.clone(),
+    });
+    let listeners = ItemListenerSet::<i32, i32>::new()
+        .with_read_listener(listener.clone())
+        .expect("bounded")
+        .with_process_listener(listener.clone())
+        .expect("bounded")
+        .with_write_listener(listener.clone())
+        .expect("bounded")
+        .with_retry_listener(listener)
+        .expect("bounded");
+    step.with_item_listeners(listeners)
+}
+
+fn run_lookup_error_scenario(
+    phase: FaultPhase,
+    component_category: FailureCategory,
+    component_failures: u32,
+    retry_limit: u32,
+    fail_on_lookup: Option<usize>,
+    lookup_error: oxide_batch::FaultStateError,
+    attach_listeners: bool,
+) -> LookupScenarioResult {
+    let trace = Trace::default();
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let fault_policy = policy(
+        [rule(phase, FailureCategory::Timeout, FaultAction::retry())],
+        retry_limit,
+        0,
+        BackoffPolicy::none(),
+    );
+    let store = Arc::new(FaultInjectingLookupStore::new(
+        fault_policy.retry_state_limit(),
+        fail_on_lookup,
+        lookup_error,
+    ));
+    let mut reader = Reader::new([1], trace.clone());
+    let mut processor = Processor::new(trace.clone());
+    let (mut writer, _) = Writer::new(trace.clone());
+    match phase {
+        FaultPhase::Read => {
+            reader = reader.failing(
+                component_failures,
+                ReaderError::with_category(component_category),
+            );
+        }
+        FaultPhase::Process => {
+            processor = processor.failing(
+                1,
+                component_failures,
+                ProcessorError::with_category(component_category),
+            );
+        }
+        FaultPhase::Write => {
+            writer = writer.failing(
+                component_failures,
+                WriterError::with_category(component_category),
+            );
+        }
+        _ => unreachable!("unexpected phase: {phase:?}"),
+    }
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(1),
+        reader,
+        processor,
+        writer,
+        Arc::new(Transactions::new(trace.clone())),
+        Arc::new(Completion),
+    )
+    .with_fault_runtime(
+        FaultRuntime::new(
+            fault_policy,
+            sleeper.clone(),
+            store.clone(),
+            ChunkDeliveryMode::AtLeastOnce,
+        )
+        .expect("valid"),
+    );
+    if attach_listeners {
+        step = attach_lookup_listeners(step, &trace);
+    }
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+    LookupScenarioResult {
+        report,
+        trace,
+        sleeper,
+        store,
+    }
+}
+
+#[test]
+fn retry_lookup_error_fails_closed_without_extra_attempt_or_forged_ordinal() {
+    for phase in [FaultPhase::Read, FaultPhase::Process, FaultPhase::Write] {
+        let run = run_lookup_error_scenario(
+            phase,
+            FailureCategory::Timeout,
+            1,
+            2,
+            Some(0),
+            oxide_batch::FaultStateError::Unavailable,
+            true,
+        );
+        assert_eq!(
+            run.report.outcome(),
+            ChunkExecutionOutcome::Failed(ChunkFailure::FaultState),
+            "phase {phase:?}"
+        );
+        assert_eq!(run.report.rollback_count(), 1);
+        assert_eq!(run.store.reserves.load(Ordering::SeqCst), 0);
+        assert_eq!(run.sleeper.recorded(), [] as [std::time::Duration; 0]);
+        assert_eq!(
+            run.trace.count("on_read_error:0")
+                + run.trace.count("on_process_error:0")
+                + run.trace.count("on_write_error:0"),
+            0
+        );
+        assert_eq!(run.trace.count("rollback"), 1);
+    }
+
+    let retry_run = run_lookup_error_scenario(
+        FaultPhase::Write,
+        FailureCategory::Timeout,
+        3,
+        2,
+        Some(1),
+        oxide_batch::FaultStateError::Unavailable,
+        true,
+    );
+    assert_eq!(
+        retry_run.report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::FaultState)
+    );
+    assert_eq!(retry_run.trace.count("writer"), 2);
+    assert_eq!(retry_run.store.reserves.load(Ordering::SeqCst), 1);
+    assert_eq!(retry_run.report.retry_counts().write(), 1);
+    assert_eq!(retry_run.report.rollback_count(), 2);
+    assert_eq!(retry_run.trace.count("on_write_error:0"), 1);
+    assert_eq!(retry_run.trace.count("before_retry:0"), 1);
+    assert_eq!(retry_run.trace.count("after_retry:0:Failed"), 1);
+    assert_eq!(
+        retry_run.trace.count("retry_exhausted:0") + retry_run.trace.count("retry_exhausted:1"),
+        0
+    );
+    let events = retry_run.trace.entries();
+    assert!(
+        events
+            .iter()
+            .rposition(|entry| entry == "rollback")
+            .expect("rb")
+            < events
+                .iter()
+                .position(|entry| entry == "after_retry:0:Failed")
+                .expect("ar")
+    );
+
+    let unknown_run = run_lookup_error_scenario(
+        FaultPhase::Write,
+        FailureCategory::Timeout,
+        1,
+        1,
+        Some(0),
+        oxide_batch::FaultStateError::ReservationCommitUnknown,
+        false,
+    );
+    assert_eq!(unknown_run.report.outcome(), ChunkExecutionOutcome::Unknown);
+    assert_eq!(unknown_run.trace.count("writer"), 1);
+    assert_eq!(unknown_run.trace.count("rollback"), 0);
+}
+
+#[test]
+fn retry_lookup_error_never_downgrades_unknown_commit_outcome() {
+    for phase in [FaultPhase::Read, FaultPhase::Process, FaultPhase::Write] {
+        let run = run_lookup_error_scenario(
+            phase,
+            FailureCategory::UnknownCommit,
+            1,
+            1,
+            Some(0),
+            oxide_batch::FaultStateError::Unavailable,
+            false,
+        );
+        assert_eq!(
+            run.report.outcome(),
+            ChunkExecutionOutcome::Unknown,
+            "phase {phase:?}"
+        );
+        assert_eq!(run.trace.count("rollback"), 0);
+        assert_eq!(run.store.reserves.load(Ordering::SeqCst), 0);
+    }
+}

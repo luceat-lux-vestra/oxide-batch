@@ -4958,3 +4958,573 @@ fn shared_service_contract_passes_on_postgres_retention_partition_copy_requires_
         Ok::<(), Box<dyn Error>>(())
     })
 }
+
+struct NoopSleeper756;
+
+impl oxide_batch::BackoffSleeper for NoopSleeper756 {
+    fn sleep<'a>(
+        &'a self,
+        _: Duration,
+        _: &'a oxide_batch::StopToken,
+    ) -> BoxFuture<'a, oxide_batch::BackoffOutcome> {
+        Box::pin(std::future::ready(oxide_batch::BackoffOutcome::Elapsed))
+    }
+}
+
+struct RetryTestWriter756 {
+    fail_attempts: usize,
+    abort_sql_first: bool,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ItemWriter<i64> for RetryTestWriter756 {
+    async fn write(
+        &self,
+        _: &[i64],
+        mut context: WriteContext<'_>,
+    ) -> Result<WriteOutcome, WriterError> {
+        let attempt = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt < self.fail_attempts {
+            if self.abort_sql_first
+                && let Some(business) = context.transaction()
+            {
+                let _ = business
+                    .execute(BusinessStatement::new("SELECT 1 / 0", &[]))
+                    .await;
+            }
+            return Err(WriterError::with_category(FailureCategory::Timeout));
+        }
+        Ok(WriteOutcome::Written)
+    }
+}
+
+struct OrdinalRecorder756 {
+    write_errors: Arc<std::sync::Mutex<Vec<u32>>>,
+    exhausted: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl oxide_batch::WriteListener<i64> for OrdinalRecorder756 {
+    fn on_write_error<'a>(
+        &'a self,
+        _: &'a [i64],
+        fault: oxide_batch::FaultDescriptor,
+        _: oxide_batch::ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ListenerError>> {
+        self.write_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fault.retry_ordinal().get());
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+impl oxide_batch::RetryListener for OrdinalRecorder756 {
+    fn on_retry_exhausted<'a>(
+        &'a self,
+        fault: oxide_batch::FaultDescriptor,
+        _: oxide_batch::ItemListenerContext<'a>,
+    ) -> BoxFuture<'a, Result<(), oxide_batch::ListenerError>> {
+        self.exhausted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fault.retry_ordinal().get());
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+fn block_on_postgres_756<F, Fut>(run: F) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), Box<dyn Error>>>,
+{
+    let Some(url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(url))
+}
+
+fn retry_lookup_policy_756() -> Result<FaultPolicy, Box<dyn Error>> {
+    let classifier = FaultClassifier::new(
+        ClassifierRevision::new("postgres_756_v1")?,
+        [FaultRule::new(
+            FaultPhase::Write,
+            FailureCategory::Timeout,
+            FaultAction::retry(),
+        )?],
+    )?;
+    Ok(FaultPolicy::new(
+        classifier,
+        RetryLimit::new(1)?,
+        RetryStateLimit::new(4)?,
+        SkipLimit::new(0),
+        BackoffPolicy::none(),
+    )?)
+}
+
+fn one_item_counts_756() -> Result<ChunkCounts, Box<dyn Error>> {
+    Ok(ChunkCounts::new(
+        ChunkCount::new(1),
+        ChunkCount::new(1),
+        ChunkCount::new(1),
+        ChunkCount::ZERO,
+    )?)
+}
+
+fn retry_job_revisions_756() -> Result<ChunkComponentRevisions, Box<dyn Error>> {
+    let v1 = StateSchemaVersion::new(1)?;
+    let contract = ChunkRestartContract::new(
+        StateSchemaId::new("postgres.chunk.position")?,
+        v1,
+        StateSchemaId::new("postgres.chunk.context")?,
+        v1,
+        ChunkDeliveryMode::AtomicSameResource,
+    );
+    Ok(ChunkComponentRevisions::new(
+        ComponentRevision::new("r756")?,
+        ComponentRevision::new("p756")?,
+        ComponentRevision::new("w756")?,
+        ComponentRevision::new("c756")?,
+        contract,
+    ))
+}
+
+type RetryTestJob756 = ChunkJob<i64, i64, ChunkReader, IdentityProcessor, RetryTestWriter756>;
+
+fn build_retry_job_756(
+    repository: &PostgresJobRepository,
+    job_name: &str,
+    fail_attempts: usize,
+    abort_sql_first: bool,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    recorder: Arc<OrdinalRecorder756>,
+) -> Result<RetryTestJob756, Box<dyn Error>> {
+    let policy = retry_lookup_policy_756()?;
+    let listeners = oxide_batch::ItemListenerSet::<i64, i64>::new()
+        .with_write_listener(recorder.clone())?
+        .with_retry_listener(recorder)?;
+    let step = ChunkStep::new(
+        StepName::new("import")?,
+        ChunkSize::new(1)?,
+        ChunkReader {
+            items: VecDeque::from([10_i64]),
+        },
+        IdentityProcessor,
+        RetryTestWriter756 {
+            fail_attempts,
+            abort_sql_first,
+            calls,
+        },
+        Arc::new(postgres_chunk_transactions(repository)),
+        Arc::new(TestCompletion { fail: false }),
+    )
+    .with_item_listeners(listeners)
+    .with_fault_runtime(oxide_batch::FaultRuntime::new(
+        policy.clone(),
+        Arc::new(NoopSleeper756),
+        Arc::new(PostgresFaultState::new(repository.clone(), &policy)),
+        ChunkDeliveryMode::AtomicSameResource,
+    )?);
+    let revisions = retry_job_revisions_756()?;
+    Ok(ChunkJob::new(
+        JobName::new(job_name)?,
+        step,
+        DefinitionRevision::new("pg-756-v1")?,
+        &revisions,
+    )?)
+}
+
+struct RetryLaunchOutcome756 {
+    outcome: ChunkExecutionOutcome,
+    calls: usize,
+    write_errors: Vec<u32>,
+    exhausted: Vec<u32>,
+    write_retries: i64,
+    rollbacks: i64,
+}
+
+async fn connect_pg_756(
+    url: &str,
+    pool_size: u32,
+    clock: Arc<FixedClock>,
+) -> Result<PostgresJobRepository, Box<dyn Error>> {
+    let config = plaintext_config(url.to_owned())?
+        .with_pool_size(pool_size)?
+        .with_acquire_timeout(Duration::from_millis(300))?;
+    Ok(PostgresJobRepository::connect(config, clock).await?)
+}
+
+async fn run_pg_retry_job_756(
+    url: &str,
+    repository: &PostgresJobRepository,
+    clock: &Arc<FixedClock>,
+    job_name: &str,
+    fail_attempts: usize,
+    abort_sql_first: bool,
+) -> Result<RetryLaunchOutcome756, Box<dyn Error>> {
+    let ids = SequentialIdGenerator::new(NonZeroU64::MIN);
+    let launcher = JobLauncher::new(repository, clock.as_ref(), &ids);
+    let (_source, token) = StopSource::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let write_errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let exhausted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = Arc::new(OrdinalRecorder756 {
+        write_errors: Arc::clone(&write_errors),
+        exhausted: Arc::clone(&exhausted),
+    });
+    let mut job = build_retry_job_756(
+        repository,
+        job_name,
+        fail_attempts,
+        abort_sql_first,
+        Arc::clone(&calls),
+        recorder,
+    )?;
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        launcher.launch_chunk(&mut job, &JobParameters::new(), &token),
+    )
+    .await??;
+    let outcome = report.chunk().ok_or("chunk report missing")?.outcome();
+    let (write_retries, rollbacks, ..) =
+        step_counters(url, report.launch().step_execution().id()).await?;
+    Ok(RetryLaunchOutcome756 {
+        outcome,
+        calls: calls.load(std::sync::atomic::Ordering::SeqCst),
+        write_errors: write_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        exhausted: exhausted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        write_retries,
+        rollbacks,
+    })
+}
+
+async fn setup_reserved_scope_756(
+    url: &str,
+    job_name: &str,
+    pool_size: u32,
+) -> Result<
+    (
+        PostgresJobRepository,
+        ChunkTransactionContext,
+        PostgresFaultState,
+        RetryKey,
+    ),
+    Box<dyn Error>,
+> {
+    remove_job_rows(url, job_name).await?;
+    let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_secs(700)));
+    let repository = connect_pg_756(url, pool_size, clock).await?;
+    let scope = create_started_chunk_scope(&repository, job_name).await?;
+    let policy = retry_lookup_policy_756()?;
+    let state = PostgresFaultState::new(repository.clone(), &policy);
+    state.bind(scope).await?;
+    let key = RetryKey::from_bytes([0x56; 32]);
+    let ordinal = RetryOrdinal::new(1)?;
+    let reservation =
+        RetryReservation::new(key, FaultPhase::Write, FailureCategory::Timeout, ordinal);
+    state.reserve(reservation).await?;
+    Ok((repository, scope, state, key))
+}
+
+async fn verify_pool_size_756(url: &str, pool_size: u32) -> Result<(), Box<dyn Error>> {
+    let exhaust_job = format!("pg_756_exhaust_pool_{pool_size}");
+    let recover_job = format!("pg_756_recover_pool_{pool_size}");
+    remove_job_rows(url, &exhaust_job).await?;
+    remove_job_rows(url, &recover_job).await?;
+    let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_mins(16)));
+    let repository = connect_pg_756(url, pool_size, Arc::clone(&clock)).await?;
+
+    let exhausted = run_pg_retry_job_756(url, &repository, &clock, &exhaust_job, 5, false).await?;
+    assert_eq!(
+        exhausted.outcome,
+        ChunkExecutionOutcome::Failed(oxide_batch::ChunkFailure::Writer),
+        "pool_size={pool_size}"
+    );
+    assert_eq!(exhausted.calls, 2);
+    assert_eq!(exhausted.write_errors, vec![0, 1]);
+    assert_eq!(exhausted.exhausted, vec![1]);
+    assert_eq!((exhausted.write_retries, exhausted.rollbacks), (1, 2));
+
+    let recovered = run_pg_retry_job_756(url, &repository, &clock, &recover_job, 1, false).await?;
+    assert_eq!(recovered.outcome, ChunkExecutionOutcome::Completed);
+    assert_eq!(recovered.calls, 2);
+    assert_eq!(recovered.write_errors, vec![0]);
+    assert_eq!((recovered.write_retries, recovered.rollbacks), (1, 1));
+
+    repository.close().await?;
+    remove_job_rows(url, &exhaust_job).await?;
+    remove_job_rows(url, &recover_job).await?;
+    Ok(())
+}
+
+#[test]
+fn postgres_chunk_retry_lookup_on_one_and_two_connection_pools_avoids_deadlock_and_extra_attempts()
+-> Result<(), Box<dyn Error>> {
+    block_on_postgres_756(|url| async move {
+        for pool_size in [1_u32, 2_u32] {
+            verify_pool_size_756(&url, pool_size).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn postgres_chunk_retry_lookup_observes_concurrent_commit_clearance() -> Result<(), Box<dyn Error>>
+{
+    block_on_postgres_756(|url| async move {
+        const JOB: &str = "pg_756_concurrent_commit_clearance";
+        let (repository, scope, state, key) = setup_reserved_scope_756(&url, JOB, 3).await?;
+        let manager = postgres_chunk_transactions(&repository);
+        let mut winner = manager.begin_for(scope).await?;
+        let mut loser = manager.begin_for(scope).await?;
+
+        let counts = one_item_counts_756()?;
+        winner.commit(counts, ChunkFaultProgress::NONE).await?;
+
+        assert_eq!(state.reserved_ordinal(key).await?, None);
+        assert_eq!(
+            state
+                .reserved_ordinal_in_transaction(key, loser.as_mut())
+                .await?,
+            None
+        );
+        assert_eq!(
+            loser.commit(counts, ChunkFaultProgress::NONE).await,
+            Err(ChunkTransactionError::NotCommitted)
+        );
+        loser.rollback().await?;
+
+        repository.close().await?;
+        remove_job_rows(&url, JOB).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn postgres_chunk_retry_lookup_fails_closed_after_backend_termination() -> Result<(), Box<dyn Error>>
+{
+    let Some(admin_url) = admin_url() else {
+        eprintln!(
+            "skipped: neither OXIDEBATCH_POSTGRES_ADMIN_TEST_URL nor \
+             OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL is set"
+        );
+        return Ok(());
+    };
+    block_on_postgres_756(|url| async move {
+        const JOB: &str = "pg_756_backend_termination";
+        let (repository, scope, state, key) = setup_reserved_scope_756(&url, JOB, 1).await?;
+        let manager = postgres_chunk_transactions(&repository);
+        let mut transaction = manager.begin_for(scope).await?;
+        let app_name = format!(
+            "oxide-batch-756-term-{}-{}",
+            std::process::id(),
+            scope.step_execution_id().get()
+        );
+        transaction
+            .business_transaction()
+            .ok_or("transaction not enlisted")?
+            .execute(BusinessStatement::new(
+                "SELECT set_config('application_name', $1, true)",
+                &[BusinessValue::text(&app_name)],
+            ))
+            .await?;
+
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await?;
+        let terminated: bool = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = $1 \
+             AND pid <> pg_backend_pid() \
+             AND state = 'idle in transaction'",
+        )
+        .bind(&app_name)
+        .fetch_one(&admin)
+        .await?;
+        assert!(terminated);
+
+        assert_eq!(
+            state
+                .reserved_ordinal_in_transaction(key, transaction.as_mut())
+                .await,
+            Err(FaultStateError::Unavailable)
+        );
+        transaction.rollback().await?;
+
+        admin.close().await;
+        repository.close().await?;
+        remove_job_rows(&url, JOB).await?;
+        Ok(())
+    })
+}
+
+async fn verify_aborted_sql_fence_756(url: &str) -> Result<(), Box<dyn Error>> {
+    const FENCE_JOB: &str = "pg_756_aborted_sql_fence";
+    const OTHER_JOB: &str = "pg_756_context_mismatch_other";
+    remove_job_rows(url, OTHER_JOB).await?;
+    let (repo, scope, state, key) = setup_reserved_scope_756(url, FENCE_JOB, 1).await?;
+    let other_scope = create_started_chunk_scope(&repo, OTHER_JOB).await?;
+    let other_policy = retry_lookup_policy_756()?;
+    let other_state = PostgresFaultState::new(repo.clone(), &other_policy);
+    other_state.bind(other_scope).await?;
+
+    let manager = postgres_chunk_transactions(&repo);
+    let mut tx = manager.begin_for(scope).await?;
+    assert_eq!(
+        other_state
+            .reserved_ordinal_in_transaction(key, tx.as_mut())
+            .await,
+        Err(FaultStateError::Unavailable)
+    );
+    assert!(
+        tx.business_transaction()
+            .ok_or("transaction not enlisted")?
+            .execute(BusinessStatement::new("SELECT 1 / 0", &[]))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state
+            .reserved_ordinal_in_transaction(key, tx.as_mut())
+            .await?,
+        Some(RetryOrdinal::new(1)?)
+    );
+    assert_eq!(
+        tx.business_transaction()
+            .ok_or("transaction not enlisted")?
+            .execute(BusinessStatement::new("SELECT 1", &[]))
+            .await,
+        Err(oxide_batch::BusinessTransactionError::Infrastructure)
+    );
+    assert_eq!(
+        tx.commit(one_item_counts_756()?, ChunkFaultProgress::NONE)
+            .await,
+        Err(ChunkTransactionError::NotCommitted)
+    );
+    tx.rollback().await?;
+
+    repo.close().await?;
+    remove_job_rows(url, FENCE_JOB).await?;
+    remove_job_rows(url, OTHER_JOB).await?;
+    Ok(())
+}
+
+#[test]
+fn postgres_chunk_retry_lookup_recovers_after_aborted_sql_transaction_on_single_connection_pool()
+-> Result<(), Box<dyn Error>> {
+    block_on_postgres_756(|url| async move {
+        const JOB: &str = "pg_756_aborted_sql_25p02";
+        remove_job_rows(&url, JOB).await?;
+        let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_mins(18)));
+        let repository = connect_pg_756(&url, 1, Arc::clone(&clock)).await?;
+
+        let outcome = run_pg_retry_job_756(&url, &repository, &clock, JOB, 1, true).await?;
+        assert_eq!(outcome.outcome, ChunkExecutionOutcome::Completed);
+        assert_eq!(outcome.calls, 2);
+        assert_eq!(outcome.write_errors, vec![0]);
+        assert_eq!((outcome.write_retries, outcome.rollbacks), (1, 1));
+        repository.close().await?;
+        remove_job_rows(&url, JOB).await?;
+
+        verify_aborted_sql_fence_756(&url).await
+    })
+}
+
+#[test]
+fn postgres_chunk_retry_lookup_25p02_recovery_restores_lock_timeout() -> Result<(), Box<dyn Error>>
+{
+    let Some(admin_url) = admin_url() else {
+        eprintln!(
+            "skipped: neither OXIDEBATCH_POSTGRES_ADMIN_TEST_URL nor \
+             OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL is set"
+        );
+        return Ok(());
+    };
+    block_on_postgres_756(|url| async move {
+        const JOB: &str = "pg_756_25p02_recovery_lock_timeout";
+        remove_job_rows(&url, JOB).await?;
+        let clock = Arc::new(FixedClock(UNIX_EPOCH + Duration::from_secs(700)));
+        let config = plaintext_config(url.clone())?
+            .with_pool_size(1)?
+            .with_acquire_timeout(Duration::from_millis(300))?
+            .with_lock_timeout(Duration::from_millis(100))?
+            .with_statement_timeout(Duration::from_secs(5))?;
+        let repository = PostgresJobRepository::connect(config, clock).await?;
+        let scope = create_started_chunk_scope(&repository, JOB).await?;
+        let policy = retry_lookup_policy_756()?;
+        let state = PostgresFaultState::new(repository.clone(), &policy);
+        state.bind(scope).await?;
+        let key = RetryKey::from_bytes([0x57; 32]);
+        let expected = RetryOrdinal::new(1)?;
+        state
+            .reserve(RetryReservation::new(
+                key,
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                expected,
+            ))
+            .await?;
+
+        let manager = postgres_chunk_transactions(&repository);
+        let mut tx = manager.begin_for(scope).await?;
+        // Aborting the transaction (25P02) releases its table locks immediately
+        // on PostgreSQL, allowing the admin connection to acquire ACCESS
+        // EXCLUSIVE before the recovery read runs.
+        assert!(
+            tx.business_transaction()
+                .ok_or("transaction not enlisted")?
+                .execute(BusinessStatement::new("SELECT 1 / 0", &[]))
+                .await
+                .is_err()
+        );
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await?;
+        let mut locker = admin_pool.acquire().await?;
+        sqlx::query("BEGIN").execute(&mut *locker).await?;
+        sqlx::query("LOCK TABLE oxide_batch.ob_step_execution IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await?;
+
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.reserved_ordinal_in_transaction(key, tx.as_mut()),
+        )
+        .await;
+        let _ = sqlx::query("ROLLBACK").execute(&mut *locker).await;
+        drop(locker);
+        admin_pool.close().await;
+
+        assert_eq!(lookup?, Err(FaultStateError::Unavailable));
+        assert_eq!(
+            tx.business_transaction()
+                .ok_or("transaction not enlisted")?
+                .execute(BusinessStatement::new("SELECT 1", &[]))
+                .await,
+            Err(oxide_batch::BusinessTransactionError::Infrastructure)
+        );
+        assert_eq!(
+            tx.commit(one_item_counts_756()?, ChunkFaultProgress::NONE)
+                .await,
+            Err(ChunkTransactionError::NotCommitted)
+        );
+        tx.rollback().await?;
+        assert_eq!(state.reserved_ordinal(key).await?, Some(expected));
+
+        repository.close().await?;
+        remove_job_rows(&url, JOB).await?;
+        Ok(())
+    })
+}

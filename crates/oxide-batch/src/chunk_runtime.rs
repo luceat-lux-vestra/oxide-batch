@@ -1057,7 +1057,7 @@ pub enum ChunkFailure {
     ItemListenerPanic,
     /// A retry ordinal could not be reserved durably.
     RetryReservation,
-    /// Durable fault state was unusable, so no component work began.
+    /// Durable fault state was unavailable or unusable.
     FaultState,
     /// The step already retains its maximum unresolved retry keys.
     RetryStateExhausted,
@@ -2351,16 +2351,27 @@ where
             ));
         }
 
-        match read_phase(components, reader, scope, buffer, state, emit).await {
+        let mut phase_ctx = PhaseCtx {
+            components,
+            scope,
+            buffer,
+            state,
+            transaction,
+            emit,
+        };
+        match read_phase(&mut phase_ctx, reader).await {
             Verdict::Commit => {}
             other => break 'body other,
         }
 
-        if buffer.slots.is_empty() && buffer.end_of_input && buffer.skips.is_empty() {
+        if phase_ctx.buffer.slots.is_empty()
+            && phase_ctx.buffer.end_of_input
+            && phase_ctx.buffer.skips.is_empty()
+        {
             break 'body Verdict::Terminal(ChunkExecutionOutcome::Completed);
         }
 
-        match process_phase(components, scope, buffer, state, &mut outputs, emit).await {
+        match process_phase(&mut phase_ctx, &mut outputs).await {
             Verdict::Commit => {}
             other => break 'body other,
         }
@@ -2436,18 +2447,309 @@ where
     (result, policy_attempt)
 }
 
-/// Reads until the chunk is full or the input ends.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one phase keeps its listener, classification, and skip order visible"
-)]
-async fn read_phase<I, O, E, P, W, R>(
-    components: &Components<'_, I, O, P, W>,
-    reader: &mut R,
-    scope: AttemptScope<'_>,
-    buffer: &mut ChunkBuffer<I, O>,
+/// Shared mutable phase state for one chunk attempt.
+struct PhaseCtx<'a, 'c, I, O, P, W, E> {
+    components: &'a Components<'c, I, O, P, W>,
+    scope: AttemptScope<'a>,
+    buffer: &'a mut ChunkBuffer<I, O>,
+    state: &'a mut ExecutionState,
+    transaction: &'a mut dyn ChunkTransaction,
+    emit: &'a mut E,
+}
+
+/// Fault classification payload for non-write chunk phases.
+struct PhaseDecisionInput {
+    key: RetryKey,
+    phase: FaultPhase,
+    fault: FaultDescriptor,
+    evidence: FaultEvidence,
+    terminal: ChunkFailure,
+    slot: Option<usize>,
+}
+
+fn should_stop_reading<I, O, E, P, W>(
+    ctx: &PhaseCtx<'_, '_, I, O, P, W, E>,
+) -> Result<bool, Verdict> {
+    if ctx.buffer.end_of_input || ctx.buffer.slots.len() >= ctx.components.size.get() as usize {
+        return Ok(true);
+    }
+    // Forward-progress invariant (`REPEAT-POLICY-001` livelock guard):
+    // consult the completion policy only once this attempt has actually
+    // accepted at least one item. A policy that reports
+    // `is_complete(0) == true` can therefore never stop this attempt
+    // before it has read (or exhausted) at least one input, so the step
+    // can never repeatedly commit an all-empty chunk purely on the
+    // policy's say-so -- see `CompletionPolicy::is_complete`.
+    if !ctx.buffer.slots.is_empty()
+        && let Some(policy) = ctx.components.completion_policy
+    {
+        match invoke_completion_policy_is_complete(
+            policy,
+            ChunkCount::new(ctx.buffer.slots.len() as u64),
+        ) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(()) => {
+                return Err(Verdict::Terminal(ChunkExecutionOutcome::Failed(
+                    ChunkFailure::CompletionPolicyPanic,
+                )));
+            }
+        }
+    }
+    if ctx.scope.stop.is_stop_requested() {
+        return Err(Verdict::Terminal(ChunkExecutionOutcome::Stopped));
+    }
+    Ok(false)
+}
+
+fn invoked_retry_outcome<T, E>(
+    invoked: &Invoked<T, E>,
+    is_stopped: impl FnOnce(&T) -> bool,
+) -> RetryOutcome {
+    match invoked {
+        Invoked::Completed(outcome) if is_stopped(outcome) => RetryOutcome::Cancelled,
+        Invoked::Completed(_) => RetryOutcome::Recovered,
+        _ => RetryOutcome::Failed,
+    }
+}
+
+async fn finish_recovered_item<I, O, E, P, W>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    key: RetryKey,
+    failures: Vec<ItemListenerFailure>,
+) -> Option<Verdict>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    if let Some(first) = failures.first().copied() {
+        ctx.state.item_listener_failures.extend(failures);
+        return Some(Verdict::Terminal(item_listener_outcome(first.kind())));
+    }
+    if let Some(outcome) = complete_retry(
+        ctx.components,
+        ctx.scope.listener_context(),
+        &mut ctx.buffer.retry,
+        ctx.state,
+        key,
+        RetryOutcome::Recovered,
+    )
+    .await
+    {
+        return Some(Verdict::Terminal(outcome));
+    }
+    resolve_key(ctx.components, key).await;
+    None
+}
+
+fn record_error_listener_outcome(
     state: &mut ExecutionState,
-    emit: &mut E,
+    failures: Vec<ItemListenerFailure>,
+    unknown: bool,
+) -> Option<Verdict> {
+    if unknown {
+        state.item_listener_failures.extend(failures);
+        return Some(Verdict::Terminal(ChunkExecutionOutcome::Unknown));
+    }
+    if let Some(first) = failures.first().copied() {
+        state.item_listener_failures.extend(failures);
+        return Some(Verdict::Terminal(item_listener_outcome(first.kind())));
+    }
+    None
+}
+
+async fn apply_phase_fault_decision<I, O, E, P, W>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    input: PhaseDecisionInput,
+) -> Option<Verdict>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+    E: FnMut(ChunkRuntimeEvent),
+{
+    let decision = match classify(
+        ctx.components,
+        ctx.scope.listener_context(),
+        &mut ctx.buffer.retry,
+        ctx.state,
+        input.key,
+        input.fault,
+        input.evidence,
+        ctx.scope.sequence,
+        ctx.emit,
+    )
+    .await
+    {
+        Ok(decision) => decision,
+        Err(outcome) => return Some(Verdict::Terminal(outcome)),
+    };
+    match decision {
+        FaultDecision::Retry { ordinal, delay } => Some(Verdict::Retry(RetryRequest {
+            key: input.key,
+            phase: input.phase,
+            fault: input.fault,
+            ordinal,
+            delay,
+        })),
+        FaultDecision::Skip { disposition } => {
+            resolve_key(ctx.components, input.key).await;
+            if let Some(index) = input.slot {
+                ctx.buffer.slots[index].skipped = true;
+            } else {
+                ctx.buffer.read_ordinal = ctx.buffer.read_ordinal.saturating_add(1);
+            }
+            ctx.buffer.skips.push(PendingSkip {
+                phase: input.phase,
+                fault: input.fault,
+                disposition,
+                slot: input.slot,
+                output: None,
+            });
+            (disposition == RollbackDisposition::Rollback).then_some(Verdict::Replay)
+        }
+        FaultDecision::Unknown => Some(Verdict::Terminal(ChunkExecutionOutcome::Unknown)),
+        FaultDecision::Stop => Some(Verdict::Terminal(ChunkExecutionOutcome::Stopped)),
+        // `FaultDecision::FailAndRollback`, and any decision this build does
+        // not know: `FaultDecision` is `#[non_exhaustive]`, and an
+        // unrecognized decision rolls back and fails rather than committing
+        // work or claiming an unknown commit.
+        _ => Some(Verdict::Terminal(ChunkExecutionOutcome::Failed(
+            input.terminal,
+        ))),
+    }
+}
+
+async fn handle_read_failure<I, O, E, P, W>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    key: RetryKey,
+    entered: usize,
+    invoked: Invoked<ReadOutcome<I>, ReaderError>,
+) -> Option<Verdict>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+    E: FnMut(ChunkRuntimeEvent),
+{
+    let (error, panicked) = match invoked {
+        Invoked::Failed(error) => (error, false),
+        _ => (ReaderError::new(), true),
+    };
+    let terminal = if panicked {
+        ChunkFailure::ReaderPanic
+    } else {
+        ChunkFailure::Reader
+    };
+    let advanced = !panicked && error.has_checkpoint_advanced();
+    let unknown = error.category() == FailureCategory::UnknownCommit;
+    let fault = match resolve_phase_fault(
+        ctx.components,
+        ctx.state,
+        &ctx.buffer.skips,
+        ctx.transaction,
+        PhaseFault::new(key, FaultPhase::Read, error.category()),
+    )
+    .await
+    {
+        Ok(fault) => fault,
+        Err(outcome) => return Some(Verdict::Terminal(outcome)),
+    };
+    let failures = ctx
+        .components
+        .item_listeners
+        .on_read_error(entered, fault, ctx.scope.listener_context())
+        .await;
+    if let Some(verdict) = record_error_listener_outcome(ctx.state, failures, unknown) {
+        return Some(verdict);
+    }
+    apply_phase_fault_decision(
+        ctx,
+        PhaseDecisionInput {
+            key,
+            phase: FaultPhase::Read,
+            fault,
+            evidence: FaultEvidence::new(advanced, true, advanced),
+            terminal,
+            slot: None,
+        },
+    )
+    .await
+}
+
+async fn handle_process_failure<I, O, E, P, W>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    index: usize,
+    key: RetryKey,
+    entered: usize,
+    invoked: Invoked<ProcessOutcome<O>, ProcessorError>,
+) -> Option<Verdict>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+    E: FnMut(ChunkRuntimeEvent),
+{
+    let (error, panicked) = match invoked {
+        Invoked::Failed(error) => (error, false),
+        _ => (ProcessorError::new(), true),
+    };
+    let terminal = if panicked {
+        ChunkFailure::ProcessorPanic
+    } else {
+        ChunkFailure::Processor
+    };
+    let unknown = error.category() == FailureCategory::UnknownCommit;
+    let fault = match resolve_phase_fault(
+        ctx.components,
+        ctx.state,
+        &ctx.buffer.skips,
+        ctx.transaction,
+        PhaseFault::new(key, FaultPhase::Process, error.category()),
+    )
+    .await
+    {
+        Ok(fault) => fault,
+        Err(outcome) => return Some(Verdict::Terminal(outcome)),
+    };
+    let failures = ctx
+        .components
+        .item_listeners
+        .on_process_error(
+            entered,
+            &ctx.buffer.slots[index].item,
+            fault,
+            ctx.scope.listener_context(),
+        )
+        .await;
+    if let Some(verdict) = record_error_listener_outcome(ctx.state, failures, unknown) {
+        return Some(verdict);
+    }
+    // The input is located and no writer effect has started, so the framework
+    // owns every piece of process-skip evidence.
+    apply_phase_fault_decision(
+        ctx,
+        PhaseDecisionInput {
+            key,
+            phase: FaultPhase::Process,
+            fault,
+            evidence: FaultEvidence::new(true, true, true),
+            terminal,
+            slot: Some(index),
+        },
+    )
+    .await
+}
+
+/// Reads until the chunk is full or the input ends.
+async fn read_phase<I, O, E, P, W, R>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    reader: &mut R,
 ) -> Verdict
 where
     I: Send + Sync,
@@ -2457,210 +2759,68 @@ where
     O: Send + Sync,
     E: FnMut(ChunkRuntimeEvent),
 {
-    let listener_context = scope.listener_context();
+    let listener_context = ctx.scope.listener_context();
     loop {
-        if buffer.end_of_input || buffer.slots.len() >= components.size.get() as usize {
-            break;
+        match should_stop_reading(ctx) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(verdict) => return verdict,
         }
-        // Forward-progress invariant (`REPEAT-POLICY-001` livelock guard):
-        // consult the completion policy only once this attempt has actually
-        // accepted at least one item. A policy that reports
-        // `is_complete(0) == true` can therefore never stop this attempt
-        // before it has read (or exhausted) at least one input, so the step
-        // can never repeatedly commit an all-empty chunk purely on the
-        // policy's say-so -- see `CompletionPolicy::is_complete`.
-        if !buffer.slots.is_empty()
-            && let Some(policy) = components.completion_policy
-        {
-            match invoke_completion_policy_is_complete(
-                policy,
-                ChunkCount::new(buffer.slots.len() as u64),
-            ) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(()) => {
-                    return Verdict::Terminal(ChunkExecutionOutcome::Failed(
-                        ChunkFailure::CompletionPolicyPanic,
-                    ));
-                }
-            }
-        }
-        if scope.stop.is_stop_requested() {
-            return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
-        }
-        let ordinal = buffer.read_ordinal;
+        let ordinal = ctx.buffer.read_ordinal;
         let key = retry_key(
-            components,
-            buffer.checkpoint_digest,
+            ctx.components,
+            ctx.buffer.checkpoint_digest,
             FaultPhase::Read,
             ordinal,
         );
 
-        let before = components
+        let before = ctx
+            .components
             .item_listeners
             .before_read(listener_context)
             .await;
         if let Some(failure) = before.failure() {
-            state.item_listener_failures.push(failure);
+            ctx.state.item_listener_failures.push(failure);
             return Verdict::Terminal(item_listener_outcome(failure.kind()));
         }
 
-        let invoked = invoke_reader(reader, ReadContext::new(scope.stop)).await;
+        let invoked = invoke_reader(reader, ReadContext::new(ctx.scope.stop)).await;
         record_retry_completion(
-            &mut buffer.retry,
+            &mut ctx.buffer.retry,
             key,
-            match &invoked {
-                Invoked::Completed(ReadOutcome::Stopped) => RetryOutcome::Cancelled,
-                Invoked::Completed(_) => RetryOutcome::Recovered,
-                _ => RetryOutcome::Failed,
-            },
+            invoked_retry_outcome(&invoked, |outcome| matches!(outcome, ReadOutcome::Stopped)),
         );
         match invoked {
             Invoked::Completed(ReadOutcome::Item(item)) => {
-                let failures = components
+                let failures = ctx
+                    .components
                     .item_listeners
                     .after_read(before.entered(), &item, listener_context)
                     .await;
-                if let Some(first) = failures.first().copied() {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(item_listener_outcome(first.kind()));
+                if let Some(verdict) = finish_recovered_item(ctx, key, failures).await {
+                    return verdict;
                 }
-                if let Some(outcome) = complete_retry(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    RetryOutcome::Recovered,
-                )
-                .await
-                {
-                    return Verdict::Terminal(outcome);
-                }
-                resolve_key(components, key).await;
-                buffer.slots.push(ItemSlot {
+                ctx.buffer.slots.push(ItemSlot {
                     item,
                     ordinal,
                     skipped: false,
                 });
-                buffer.read_ordinal = buffer.read_ordinal.saturating_add(1);
+                ctx.buffer.read_ordinal = ctx.buffer.read_ordinal.saturating_add(1);
             }
             Invoked::Completed(ReadOutcome::EndOfInput) => {
-                if let Some(outcome) = complete_retry(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    RetryOutcome::Recovered,
-                )
-                .await
-                {
-                    return Verdict::Terminal(outcome);
+                if let Some(verdict) = finish_recovered_item(ctx, key, Vec::new()).await {
+                    return verdict;
                 }
-                resolve_key(components, key).await;
-                buffer.end_of_input = true;
+                ctx.buffer.end_of_input = true;
             }
             Invoked::Completed(ReadOutcome::Stopped) => {
                 return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
             }
             invoked => {
-                let (error, panicked) = match invoked {
-                    Invoked::Failed(error) => (error, false),
-                    _ => (ReaderError::new(), true),
-                };
-                let terminal = if panicked {
-                    ChunkFailure::ReaderPanic
-                } else {
-                    ChunkFailure::Reader
-                };
-                let advanced = !panicked && error.has_checkpoint_advanced();
-                let unknown = error.category() == FailureCategory::UnknownCommit;
-                if unknown {
-                    components.latch_direct_unknown();
-                }
-                let Some(fault) = descriptor(
-                    components,
-                    state,
-                    &buffer.skips,
-                    FaultPhase::Read,
-                    error.category(),
-                ) else {
-                    if unknown {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
-                };
-                let fault = with_reserved_ordinal(components, key, fault).await;
-
-                let failures = components
-                    .item_listeners
-                    .on_read_error(before.entered(), fault, listener_context)
-                    .await;
-                if unknown {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                }
-                if let Some(first) = failures.first().copied() {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(item_listener_outcome(first.kind()));
-                }
-
-                let evidence = FaultEvidence::new(advanced, true, advanced);
-                let decision = match classify(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    fault,
-                    evidence,
-                    scope.sequence,
-                    emit,
-                )
-                .await
+                if let Some(verdict) =
+                    handle_read_failure(ctx, key, before.entered(), invoked).await
                 {
-                    Ok(decision) => decision,
-                    Err(outcome) => return Verdict::Terminal(outcome),
-                };
-                match decision {
-                    FaultDecision::Retry { ordinal, delay } => {
-                        return Verdict::Retry(RetryRequest {
-                            key,
-                            phase: FaultPhase::Read,
-                            fault,
-                            ordinal,
-                            delay,
-                        });
-                    }
-                    FaultDecision::Skip { disposition } => {
-                        resolve_key(components, key).await;
-                        buffer.read_ordinal = buffer.read_ordinal.saturating_add(1);
-                        buffer.skips.push(PendingSkip {
-                            phase: FaultPhase::Read,
-                            fault,
-                            disposition,
-                            slot: None,
-                            output: None,
-                        });
-                        if disposition == RollbackDisposition::Rollback {
-                            return Verdict::Replay;
-                        }
-                    }
-                    FaultDecision::Unknown => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    FaultDecision::Stop => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
-                    }
-                    // `FaultDecision::FailAndRollback`, and any decision this
-                    // build does not know: `FaultDecision` is
-                    // `#[non_exhaustive]`, and an unrecognized decision rolls
-                    // back and fails rather than committing work or claiming an
-                    // unknown commit.
-                    _ => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal));
-                    }
+                    return verdict;
                 }
             }
         }
@@ -2669,17 +2829,9 @@ where
 }
 
 /// Processes every buffered input that is not already skipped.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one phase keeps its listener, classification, and skip order visible"
-)]
 async fn process_phase<I, O, E, P, W>(
-    components: &Components<'_, I, O, P, W>,
-    scope: AttemptScope<'_>,
-    buffer: &mut ChunkBuffer<I, O>,
-    state: &mut ExecutionState,
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
     outputs: &mut AttemptOutputs<O>,
-    emit: &mut E,
 ) -> Verdict
 where
     I: Send + Sync,
@@ -2688,213 +2840,88 @@ where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
-    let listener_context = scope.listener_context();
+    let listener_context = ctx.scope.listener_context();
     outputs.reset();
-    for index in 0..buffer.slots.len() {
-        if buffer.slots[index].skipped {
+    for index in 0..ctx.buffer.slots.len() {
+        if ctx.buffer.slots[index].skipped {
             continue;
         }
-        if scope.stop.is_stop_requested() {
+        if ctx.scope.stop.is_stop_requested() {
             return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
         }
-        let ordinal = buffer.slots[index].ordinal;
+        let ordinal = ctx.buffer.slots[index].ordinal;
         let key = retry_key(
-            components,
-            buffer.checkpoint_digest,
+            ctx.components,
+            ctx.buffer.checkpoint_digest,
             FaultPhase::Process,
             ordinal,
         );
 
-        let before = components
+        let before = ctx
+            .components
             .item_listeners
-            .before_process(&buffer.slots[index].item, listener_context)
+            .before_process(&ctx.buffer.slots[index].item, listener_context)
             .await;
         if let Some(failure) = before.failure() {
-            state.item_listener_failures.push(failure);
+            ctx.state.item_listener_failures.push(failure);
             return Verdict::Terminal(item_listener_outcome(failure.kind()));
         }
 
         let invoked = invoke_processor(
-            components.processor,
-            &buffer.slots[index].item,
-            ProcessContext::new(scope.stop),
+            ctx.components.processor,
+            &ctx.buffer.slots[index].item,
+            ProcessContext::new(ctx.scope.stop),
         )
         .await;
         record_retry_completion(
-            &mut buffer.retry,
+            &mut ctx.buffer.retry,
             key,
-            match &invoked {
-                Invoked::Completed(ProcessOutcome::Stopped) => RetryOutcome::Cancelled,
-                Invoked::Completed(_) => RetryOutcome::Recovered,
-                _ => RetryOutcome::Failed,
-            },
+            invoked_retry_outcome(&invoked, |outcome| {
+                matches!(outcome, ProcessOutcome::Stopped)
+            }),
         );
         match invoked {
             Invoked::Completed(ProcessOutcome::Item(output)) => {
-                let failures = components
+                let failures = ctx
+                    .components
                     .item_listeners
                     .after_process(
                         before.entered(),
-                        &buffer.slots[index].item,
+                        &ctx.buffer.slots[index].item,
                         Some(&output),
                         listener_context,
                     )
                     .await;
-                if let Some(first) = failures.first().copied() {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(item_listener_outcome(first.kind()));
+                if let Some(verdict) = finish_recovered_item(ctx, key, failures).await {
+                    return verdict;
                 }
-                if let Some(outcome) = complete_retry(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    RetryOutcome::Recovered,
-                )
-                .await
-                {
-                    return Verdict::Terminal(outcome);
-                }
-                resolve_key(components, key).await;
                 outputs.values.push(output);
                 outputs.slots.push(index);
             }
             Invoked::Completed(ProcessOutcome::Filtered) => {
-                let failures = components
+                let failures = ctx
+                    .components
                     .item_listeners
                     .after_process(
                         before.entered(),
-                        &buffer.slots[index].item,
+                        &ctx.buffer.slots[index].item,
                         None,
                         listener_context,
                     )
                     .await;
-                if let Some(first) = failures.first().copied() {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(item_listener_outcome(first.kind()));
+                if let Some(verdict) = finish_recovered_item(ctx, key, failures).await {
+                    return verdict;
                 }
-                if let Some(outcome) = complete_retry(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    RetryOutcome::Recovered,
-                )
-                .await
-                {
-                    return Verdict::Terminal(outcome);
-                }
-                resolve_key(components, key).await;
                 outputs.filtered = outputs.filtered.saturating_add(1);
             }
             Invoked::Completed(ProcessOutcome::Stopped) => {
                 return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
             }
             invoked => {
-                let (error, panicked) = match invoked {
-                    Invoked::Failed(error) => (error, false),
-                    _ => (ProcessorError::new(), true),
-                };
-                let terminal = if panicked {
-                    ChunkFailure::ProcessorPanic
-                } else {
-                    ChunkFailure::Processor
-                };
-                let unknown = error.category() == FailureCategory::UnknownCommit;
-                if unknown {
-                    components.latch_direct_unknown();
-                }
-                let Some(fault) = descriptor(
-                    components,
-                    state,
-                    &buffer.skips,
-                    FaultPhase::Process,
-                    error.category(),
-                ) else {
-                    if unknown {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
-                };
-                let fault = with_reserved_ordinal(components, key, fault).await;
-
-                let failures = components
-                    .item_listeners
-                    .on_process_error(
-                        before.entered(),
-                        &buffer.slots[index].item,
-                        fault,
-                        listener_context,
-                    )
-                    .await;
-                if unknown {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                }
-                if let Some(first) = failures.first().copied() {
-                    state.item_listener_failures.extend(failures);
-                    return Verdict::Terminal(item_listener_outcome(first.kind()));
-                }
-
-                // The input is located and no writer effect has started, so the
-                // framework owns every piece of process-skip evidence.
-                let evidence = FaultEvidence::new(true, true, true);
-                let decision = match classify(
-                    components,
-                    listener_context,
-                    &mut buffer.retry,
-                    state,
-                    key,
-                    fault,
-                    evidence,
-                    scope.sequence,
-                    emit,
-                )
-                .await
+                if let Some(verdict) =
+                    handle_process_failure(ctx, index, key, before.entered(), invoked).await
                 {
-                    Ok(decision) => decision,
-                    Err(outcome) => return Verdict::Terminal(outcome),
-                };
-                match decision {
-                    FaultDecision::Retry { ordinal, delay } => {
-                        return Verdict::Retry(RetryRequest {
-                            key,
-                            phase: FaultPhase::Process,
-                            fault,
-                            ordinal,
-                            delay,
-                        });
-                    }
-                    FaultDecision::Skip { disposition } => {
-                        resolve_key(components, key).await;
-                        buffer.slots[index].skipped = true;
-                        buffer.skips.push(PendingSkip {
-                            phase: FaultPhase::Process,
-                            fault,
-                            disposition,
-                            slot: Some(index),
-                            output: None,
-                        });
-                        if disposition == RollbackDisposition::Rollback {
-                            return Verdict::Replay;
-                        }
-                    }
-                    FaultDecision::Unknown => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                    }
-                    FaultDecision::Stop => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
-                    }
-                    // `FaultDecision::FailAndRollback`, and any decision this
-                    // build does not know: `FaultDecision` is
-                    // `#[non_exhaustive]`, and an unrecognized decision rolls
-                    // back and fails rather than committing work or claiming an
-                    // unknown commit.
-                    _ => {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal));
-                    }
+                    return verdict;
                 }
             }
         }
@@ -3008,22 +3035,18 @@ where
                     .filter(|index| *index < outputs.values.len())
             };
             let unknown = error.category() == FailureCategory::UnknownCommit;
-            if unknown {
-                components.latch_direct_unknown();
-            }
-            let Some(fault) = descriptor(
+            let fault = match resolve_phase_fault(
                 components,
                 state,
                 &buffer.skips,
-                FaultPhase::Write,
-                error.category(),
-            ) else {
-                if unknown {
-                    return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-                }
-                return Verdict::Terminal(ChunkExecutionOutcome::Failed(ChunkFailure::Count));
+                transaction,
+                PhaseFault::new(key, FaultPhase::Write, error.category()),
+            )
+            .await
+            {
+                Ok(fault) => fault,
+                Err(outcome) => return Verdict::Terminal(outcome),
             };
-            let fault = with_reserved_ordinal(components, key, fault).await;
 
             let failures = components
                 .item_listeners
@@ -3607,34 +3630,98 @@ where
     ))
 }
 
+#[derive(Clone, Copy)]
+struct PhaseFault {
+    key: RetryKey,
+    phase: FaultPhase,
+    category: FailureCategory,
+    unknown: bool,
+}
+
+impl PhaseFault {
+    fn new(key: RetryKey, phase: FaultPhase, category: FailureCategory) -> Self {
+        Self {
+            key,
+            phase,
+            category,
+            unknown: category == FailureCategory::UnknownCommit,
+        }
+    }
+}
+
+/// Builds the phase fault descriptor with its durably reserved retry ordinal,
+/// preserving `UnknownCommit` precedence when counting or lookup fails.
+async fn resolve_phase_fault<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    state: &mut ExecutionState,
+    skips: &[PendingSkip<O>],
+    transaction: &mut dyn ChunkTransaction,
+    input: PhaseFault,
+) -> Result<FaultDescriptor, ChunkExecutionOutcome>
+where
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    if input.unknown {
+        components.latch_direct_unknown();
+    }
+    let Some(fault) = descriptor(components, state, skips, input.phase, input.category) else {
+        return Err(if input.unknown {
+            ChunkExecutionOutcome::Unknown
+        } else {
+            ChunkExecutionOutcome::Failed(ChunkFailure::Count)
+        });
+    };
+    with_reserved_ordinal(components, transaction, input.key, fault)
+        .await
+        .map_err(|lookup_error| {
+            if input.unknown {
+                ChunkExecutionOutcome::Unknown
+            } else {
+                fault_lookup_outcome(lookup_error)
+            }
+        })
+}
+
+/// Maps a retry-lookup storage error to its fail-closed terminal outcome.
+const fn fault_lookup_outcome(error: crate::FaultStateError) -> ChunkExecutionOutcome {
+    match error {
+        crate::FaultStateError::ReservationCommitUnknown => ChunkExecutionOutcome::Unknown,
+        _ => ChunkExecutionOutcome::Failed(ChunkFailure::FaultState),
+    }
+}
+
 /// Replaces the descriptor ordinal with the durably reserved one.
+///
+/// Storage and integrity errors propagate explicitly instead of collapsing to
+/// [`RetryOrdinal::INITIAL`]. Only an absent reservation (`Ok(None)`) maps to
+/// `RetryOrdinal::INITIAL`.
 async fn with_reserved_ordinal<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
+    transaction: &mut dyn ChunkTransaction,
     key: RetryKey,
     fault: FaultDescriptor,
-) -> FaultDescriptor
+) -> Result<FaultDescriptor, crate::FaultStateError>
 where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
     let Some(fault_runtime) = components.fault else {
-        return fault;
+        return Ok(fault);
     };
     let ordinal = fault_runtime
         .state()
-        .reserved_ordinal(key)
-        .await
-        .ok()
-        .flatten()
+        .reserved_ordinal_in_transaction(key, transaction)
+        .await?
         .unwrap_or(RetryOrdinal::INITIAL);
-    FaultDescriptor::new(
+    Ok(FaultDescriptor::new(
         fault.phase(),
         fault.summary(),
         ordinal,
         fault.committed_skips(),
         fault.is_transaction_open(),
         fault.delivery_mode(),
-    )
+    ))
 }
 
 /// Marks one retry key resolved because its unit of work finished.

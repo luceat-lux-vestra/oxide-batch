@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use oxide_batch::{
     BoxFuture, BusinessTransaction, ChunkCommitReceipt, ChunkCounts, ChunkFaultProgress,
     ChunkTransaction, ChunkTransactionContext, ChunkTransactionError, ChunkTransactionManager,
-    ComponentStateEnvelope, FailureCategory, InheritedStepProgress, ItemProcessor, ItemReader,
-    ItemStream, ItemWriter, ProcessContext, ProcessOutcome, ProcessorError, ReadContext,
-    ReadOutcome, ReaderError, StopSource, StreamCloseContext, StreamCloseError, StreamCloseOutcome,
+    ComponentStateEnvelope, FailureCategory, FaultStateEnvelope, FaultStateError,
+    InheritedStepProgress, ItemProcessor, ItemReader, ItemStream, ItemWriter, ProcessContext,
+    ProcessOutcome, ProcessorError, ReadContext, ReadOutcome, ReaderError, RetryLimit,
+    RetryStateLimit, StopSource, StreamCloseContext, StreamCloseError, StreamCloseOutcome,
     StreamOpenContext, StreamOpenError, StreamOpenOutcome, StreamUpdateContext, StreamUpdateError,
     WriteContext, WriteOutcome, WriterError,
 };
@@ -692,6 +693,16 @@ impl ChunkTransaction for InjectedTransaction<'_> {
         }
         self.inner
             .commit_with_component_state(counts, fault, component_state)
+    }
+
+    fn load_fault_state(
+        &mut self,
+        context: ChunkTransactionContext,
+        retry_limit: RetryLimit,
+        state_limit: RetryStateLimit,
+    ) -> BoxFuture<'_, Result<Option<FaultStateEnvelope>, FaultStateError>> {
+        self.inner
+            .load_fault_state(context, retry_limit, state_limit)
     }
 
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {

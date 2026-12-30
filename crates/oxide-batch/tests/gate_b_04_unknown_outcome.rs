@@ -33,8 +33,12 @@ use gate_b::{
     transaction_manager_unknown_after_commit,
 };
 use oxide_batch::{
-    ChunkExecutionOutcome, JobLauncher, JobParameters, PostgresJobRepository,
-    SequentialIdGenerator, StopSource, TaskletExecutionOutcome,
+    BackoffPolicy, BatchStatus, ChunkExecutionOutcome, ChunkTransactionContext,
+    ChunkTransactionManager, ClassifierRevision, FailureCategory, FaultAction, FaultClassifier,
+    FaultPhase, FaultPolicy, FaultRule, FaultStateStore, JobInstanceKey, JobLauncher, JobName,
+    JobParameters, JobRepository, LifecycleTransition, PostgresFaultState, PostgresJobRepository,
+    RetryKey, RetryLimit, RetryOrdinal, RetryReservation, RetryStateLimit, SequentialIdGenerator,
+    SkipLimit, StepName, StopSource, TaskletExecutionOutcome,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -424,4 +428,97 @@ fn unknown_outcome_worker_process() -> Result<(), Box<dyn Error>> {
             }
             Ok::<(), Box<dyn Error>>(())
         })
+}
+
+#[tokio::test]
+async fn unknown_after_commit_wrapper_forwards_retry_lookup_on_single_connection_pool()
+-> Result<(), Box<dyn Error>> {
+    const WRAPPER_JOB: &str = "gate_b_04_wrapper_retry_lookup_1conn";
+    let Some(runtime_url) = runtime_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_TEST_URL is not set");
+        return Ok(());
+    };
+    let Some(migrator_url) = migrator_url() else {
+        eprintln!("skipped: OXIDEBATCH_POSTGRES_MIGRATOR_TEST_URL is not set");
+        return Ok(());
+    };
+
+    prepare_fixture(&migrator_url, WRAPPER_JOB).await?;
+
+    let now = gate_b::epoch(1_100);
+    let clock = gate_b::FixedClock(now);
+    let pool_config = config(runtime_url)?
+        .with_pool_size(1)?
+        .with_acquire_timeout(std::time::Duration::from_millis(300))?;
+    let repository = PostgresJobRepository::connect(pool_config, Arc::new(clock)).await?;
+
+    let instance_key = JobInstanceKey::new(JobName::new(WRAPPER_JOB)?, &JobParameters::new());
+    let mut create = repository.begin().await?;
+    let instance = create
+        .select_or_create_job_instance(&instance_key)
+        .await?
+        .instance()
+        .clone();
+    let job = create.create_job_execution(instance.id()).await?;
+    let step = create
+        .create_step_execution(job.id(), &StepName::new("probe")?)
+        .await?;
+    create.commit().await?;
+
+    let mut start = repository.begin().await?;
+    start
+        .transition_job_execution(
+            job.id(),
+            job.version(),
+            LifecycleTransition::new(BatchStatus::Started, now),
+        )
+        .await?;
+    start
+        .transition_step_execution(
+            step.id(),
+            step.version(),
+            LifecycleTransition::new(BatchStatus::Started, now),
+        )
+        .await?;
+    start.commit().await?;
+
+    let scope = ChunkTransactionContext::new(job.id(), step.id());
+    let policy = FaultPolicy::new(
+        FaultClassifier::new(
+            ClassifierRevision::new("gate_b_04_wrapper_v1")?,
+            [FaultRule::new(
+                FaultPhase::Write,
+                FailureCategory::Timeout,
+                FaultAction::retry(),
+            )?],
+        )?,
+        RetryLimit::new(1)?,
+        RetryStateLimit::new(4)?,
+        SkipLimit::new(0),
+        BackoffPolicy::none(),
+    )?;
+    let state = PostgresFaultState::new(repository.clone(), &policy);
+    state.bind(scope).await?;
+    let key = RetryKey::from_bytes([0xB4; 32]);
+    let expected = RetryOrdinal::new(1)?;
+    state
+        .reserve(RetryReservation::new(
+            key,
+            FaultPhase::Write,
+            FailureCategory::Timeout,
+            expected,
+        ))
+        .await?;
+
+    let manager = transaction_manager_unknown_after_commit(&repository);
+    let mut tx = manager.begin_for(scope).await?;
+    let observed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.reserved_ordinal_in_transaction(key, tx.as_mut()),
+    )
+    .await??;
+    assert_eq!(observed, Some(expected));
+    tx.rollback().await?;
+    repository.close().await?;
+    Ok(())
 }
