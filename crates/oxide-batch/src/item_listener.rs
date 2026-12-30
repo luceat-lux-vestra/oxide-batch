@@ -106,9 +106,16 @@ pub trait ReadListener<I>: Send + Sync {
         ready_ok()
     }
 
-    /// Runs in reverse registration order for every failed reader call.
+    /// Runs in reverse registration order for every failed reader call whose
+    /// retry state can be resolved.
     ///
-    /// This includes a call that a later retry completes successfully.
+    /// This includes a call that a later retry completes successfully. If
+    /// retry-state lookup fails, this callback is skipped rather than invoked
+    /// with a fabricated initial ordinal, and the chunk terminates with
+    /// [`crate::ChunkExecutionOutcome::Failed`]`(`[`crate::ChunkFailure::FaultState`]`)`
+    /// or [`crate::ChunkExecutionOutcome::Unknown`] (when the reader failed
+    /// with [`crate::FailureCategory::UnknownCommit`] or the lookup returned
+    /// [`crate::FaultStateError::ReservationCommitUnknown`]).
     fn on_read_error<'a>(
         &'a self,
         fault: FaultDescriptor,
@@ -144,7 +151,15 @@ pub trait ProcessListener<I, O>: Send + Sync {
         ready_ok()
     }
 
-    /// Runs in reverse registration order for every failed processor call.
+    /// Runs in reverse registration order for every failed processor call whose
+    /// retry state can be resolved.
+    ///
+    /// If retry-state lookup fails, this callback is skipped rather than
+    /// invoked with a fabricated initial ordinal, and the chunk terminates with
+    /// [`crate::ChunkExecutionOutcome::Failed`]`(`[`crate::ChunkFailure::FaultState`]`)`
+    /// or [`crate::ChunkExecutionOutcome::Unknown`] (when the processor failed
+    /// with [`crate::FailureCategory::UnknownCommit`] or the lookup returned
+    /// [`crate::FaultStateError::ReservationCommitUnknown`]).
     fn on_process_error<'a>(
         &'a self,
         input: &'a I,
@@ -178,7 +193,15 @@ pub trait WriteListener<O>: Send + Sync {
         ready_ok()
     }
 
-    /// Runs in reverse registration order for every failed writer call.
+    /// Runs in reverse registration order for every failed writer call whose
+    /// retry state can be resolved.
+    ///
+    /// If retry-state lookup fails, this callback is skipped rather than
+    /// invoked with a fabricated initial ordinal, and the chunk terminates with
+    /// [`crate::ChunkExecutionOutcome::Failed`]`(`[`crate::ChunkFailure::FaultState`]`)`
+    /// or [`crate::ChunkExecutionOutcome::Unknown`] (when the writer failed
+    /// with [`crate::FailureCategory::UnknownCommit`] or the lookup returned
+    /// [`crate::FaultStateError::ReservationCommitUnknown`]).
     fn on_write_error<'a>(
         &'a self,
         outputs: &'a [O],

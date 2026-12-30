@@ -290,12 +290,18 @@ registration order before backoff; retry completion/exhaustion callbacks run
 in reverse order. Skip callbacks run in registration order immediately before
 commit. The enclosing order remains job, step, chunk, item/retry/skip.
 
-An item error callback runs for every failed component invocation, including
-one later retried successfully. A skip callback runs at most once in one chunk
-attempt, immediately before the accepting commit. Known rollback or crash may
-cause another invocation on replay; only work enlisted in the accepting
-transaction has exactly one committed effect. A non-enlisted skip-listener
-effect follows its declared at-least-once or idempotent delivery mode.
+An item error callback runs for every failed component invocation whose retry
+ordinal can be resolved, including one later retried successfully. If durable
+retry-state lookup fails, the runtime does not fabricate an initial ordinal; it
+suppresses the item error callback and fails closed with
+`ChunkFailure::FaultState` (or `ChunkExecutionOutcome::Unknown` when the
+component failure is `FailureCategory::UnknownCommit` or the lookup reports
+`FaultStateError::ReservationCommitUnknown`). A skip callback runs at most once
+in one chunk attempt, immediately before the accepting commit. Known rollback or
+crash may cause another invocation on replay; only work enlisted in the
+accepting transaction has exactly one committed effect. A non-enlisted
+skip-listener effect follows its declared at-least-once or idempotent delivery
+mode.
 
 These listeners are authoritative interceptors:
 
