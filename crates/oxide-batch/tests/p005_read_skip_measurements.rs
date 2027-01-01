@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chunk_fixture::{NoopCompletion, Sink, correlation, receipt};
+use chunk_fixture::{NoopCompletion, Sink};
 use oxide_batch::item_components::basic::IdentityProcessor;
 use oxide_batch::{
     BackoffOutcome, BackoffPolicy, BackoffSleeper, BoxFuture, BusinessStatement,
@@ -37,11 +37,11 @@ use oxide_batch::{
     ReadOutcome, ReaderError, RetryLimit, RetryStateLimit, RollbackDisposition, SkipCounts,
     SkipLimit, StepName, StopSource, StopToken,
 };
-use serde_json::{Value, json};
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
+use serde_json::json;
+use stats_alloc::{Region, Stats, StatsAlloc};
 
 #[global_allocator]
-static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static ALLOCATOR: &StatsAlloc<System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 const OUTPUT_ENV: &str = "OXIDEBATCH_P005_MEASUREMENT_OUT";
 const DEFAULT_OUTPUT: &str = "target/p005-measurements/p-005-read-skip.json";
@@ -210,20 +210,33 @@ fn execute_once(
     )
     .with_fault_runtime(fault_runtime);
 
-    let corr = correlation();
+    let corr = chunk_fixture::correlation();
     let (_stop_source, stop_token) = StopSource::new();
     let started = Instant::now();
     let report = futures_executor::block_on(step.execute(&corr, &stop_token));
     let elapsed = started.elapsed();
-    let exact = report.outcome() == ChunkExecutionOutcome::Completed
-        && report.skip_counts() == SkipCounts::new(spec.skips, 0, 0)
-        && report.committed_counts().read().get() == 1
-        && report.committed_counts().written().get() == 1
-        && *written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == [TRAILING_ITEM];
+    let guard = written
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let exact = is_exact_run(&report, spec.skips, &guard);
     Ok((elapsed, report, exact))
+}
+
+fn is_exact_run(report: &ChunkExecutionReport, expected_skips: u64, written: &[i64]) -> bool {
+    let counts = report.committed_counts();
+    let expected = (
+        ChunkExecutionOutcome::Completed,
+        SkipCounts::new(expected_skips, 0, 0),
+        1_u64,
+        1_u64,
+    );
+    let actual = (
+        report.outcome(),
+        report.skip_counts(),
+        counts.read().get(),
+        counts.written().get(),
+    );
+    actual == expected && written == [TRAILING_ITEM]
 }
 
 struct ScalePointResult {
@@ -231,7 +244,7 @@ struct ScalePointResult {
     committed_chunks: u64,
     peak_live_heap_bytes: i64,
     median_micros: u128,
-    point_json: Value,
+    point_json: serde_json::Value,
     exact_counts_ok: bool,
     bounded_chunks_ok: bool,
 }
@@ -299,7 +312,7 @@ fn measure_scale_point(
     })
 }
 
-fn summarize_latencies(samples: &[Duration], skips: u64) -> (Value, u128) {
+fn summarize_latencies(samples: &[Duration], skips: u64) -> (serde_json::Value, u128) {
     let mut micros: Vec<u128> = samples.iter().map(Duration::as_micros).collect();
     micros.sort_unstable();
     let n = micros.len();
@@ -340,7 +353,7 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-fn stats_json(stats: Stats) -> Value {
+fn stats_json(stats: Stats) -> serde_json::Value {
     let total = stats.allocations + stats.deallocations + stats.reallocations;
     json!({
         "allocations": stats.allocations, "deallocations": stats.deallocations,
@@ -352,7 +365,7 @@ fn stats_json(stats: Stats) -> Value {
     })
 }
 
-fn ratio_json(small: &ScalePointResult, large: &ScalePointResult) -> Value {
+fn ratio_json(small: &ScalePointResult, large: &ScalePointResult) -> serde_json::Value {
     let latency_ratio = (small.median_micros > 0)
         .then(|| round2((large.median_micros as f64) / (small.median_micros as f64)));
     let peak_ratio = (small.peak_live_heap_bytes > 0)
@@ -377,22 +390,24 @@ fn capture_stdout(program: &str, args: &[&str]) -> Option<String> {
 /// Reads process resident memory in KiB independently of host page size:
 /// `/proc/self/status` `VmRSS: <n> kB` on Linux, falling back to `ps -o rss=`.
 fn process_rss_kib() -> Option<u64> {
-    if cfg!(target_os = "linux")
-        && let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(kib) = status.lines().find_map(|line| {
-            let mut fields = line.strip_prefix("VmRSS:")?.split_whitespace();
-            let value: u64 = fields.next()?.parse().ok()?;
-            (fields.next() == Some("kB")).then_some(value)
-        })
-    {
-        return Some(kib);
-    }
-    capture_stdout("ps", &["-o", "rss=", "-p", &std::process::id().to_string()])?
-        .parse()
-        .ok()
+    let linux_rss = cfg!(target_os = "linux")
+        .then(|| fs::read_to_string("/proc/self/status").ok())
+        .flatten()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let mut fields = line.strip_prefix("VmRSS:")?.split_whitespace();
+                let value: u64 = fields.next()?.parse().ok()?;
+                (fields.next() == Some("kB")).then_some(value)
+            })
+        });
+    linux_rss.or_else(|| {
+        capture_stdout("ps", &["-o", "rss=", "-p", &std::process::id().to_string()])?
+            .parse()
+            .ok()
+    })
 }
 
-fn environment_json() -> Value {
+fn environment_json() -> serde_json::Value {
     let llvm = capture_stdout("rustc", &["--version", "--verbose"]).and_then(|t| {
         t.lines()
             .find_map(|l| l.strip_prefix("LLVM version:").map(|s| s.trim().to_owned()))
@@ -432,7 +447,7 @@ fn evaluate_verdict(results: &[ScalePointResult]) -> [bool; 4] {
     ]
 }
 
-fn build_report(results: &[ScalePointResult], verdict: [bool; 4]) -> Value {
+fn build_report(results: &[ScalePointResult], verdict: [bool; 4]) -> serde_json::Value {
     let [exact, bounded, css_heap, rb_heap] = verdict;
     json!({
         "report": "P-005-read-skip",
@@ -467,7 +482,7 @@ fn build_report(results: &[ScalePointResult], verdict: [bool; 4]) -> Value {
     })
 }
 
-fn write_report(report: &Value) -> Result<(), Box<dyn Error>> {
+fn write_report(report: &serde_json::Value) -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let raw = PathBuf::from(env::var(OUTPUT_ENV).unwrap_or_else(|_| DEFAULT_OUTPUT.to_owned()));
     let path = if raw.is_absolute() {
@@ -487,7 +502,7 @@ fn write_report(report: &Value) -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn p005_consecutive_read_skip_scaling_measurement() -> Result<(), Box<dyn Error>> {
-    let commit_receipt = receipt();
+    let commit_receipt = chunk_fixture::receipt();
     let specs = [
         (256, RollbackDisposition::CommitSafeSkip, 2, 10),
         (512, RollbackDisposition::CommitSafeSkip, 2, 10),

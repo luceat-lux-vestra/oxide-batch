@@ -3252,6 +3252,74 @@ where
     None
 }
 
+enum PreCommitAbort {
+    RetryCleanup(ChunkExecutionOutcome),
+    Outcome(ChunkExecutionOutcome),
+}
+
+async fn run_pre_commit_callbacks<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    scope: AttemptScope<'_>,
+    buffer: &mut ChunkBuffer<I, O>,
+    state: &mut ExecutionState,
+) -> Option<PreCommitAbort>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    let retry_context =
+        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
+    // Close any pending retry that replay did not re-invoke before running
+    // skip callbacks or committing, so an `after_retry` failure prevents the
+    // uncommitted chunk from committing.
+    if let Some(outcome) =
+        close_pending_retry(components, retry_context, &mut buffer.retry, state).await
+    {
+        return Some(PreCommitAbort::RetryCleanup(outcome));
+    }
+    // Under `RollbackChunk`, a successful `after_retry` callback (or concurrent
+    // stop) can request stop before commit; `FinishChunk` masks `scope.stop` so
+    // open chunks still commit.
+    if scope.stop.is_stop_requested() {
+        return Some(PreCommitAbort::Outcome(ChunkExecutionOutcome::Stopped));
+    }
+    if let Some(outcome) =
+        run_skip_callbacks(components, scope.listener_context(), buffer, state).await
+    {
+        return Some(PreCommitAbort::Outcome(outcome));
+    }
+    // Under `RollbackChunk`, a successful skip callback (or concurrent stop)
+    // can request stop before commit; `FinishChunk` masks `scope.stop` so open
+    // chunks still commit.
+    scope
+        .stop
+        .is_stop_requested()
+        .then_some(PreCommitAbort::Outcome(ChunkExecutionOutcome::Stopped))
+}
+
+fn build_commit_plan<I, O>(
+    buffer: &ChunkBuffer<I, O>,
+    state: &ExecutionState,
+    outputs: &AttemptOutputs<O>,
+) -> Option<(ChunkCounts, ChunkFaultProgress, SkipCounts)> {
+    let read = ChunkCount::new(buffer.slots.len() as u64);
+    let processed = ChunkCount::new(outputs.values.len() as u64);
+    let counts = ChunkCounts::new(
+        read,
+        processed,
+        processed,
+        ChunkCount::new(outputs.filtered),
+    )
+    .ok()?;
+    let accepted = buffer.accepted_fault_progress();
+    // Validate the local counter before the irreversible commit. An overflow
+    // must not fabricate a rollback after a successful commit.
+    let next_skips = state.skip_counts.checked_add(accepted.skips()).ok()?;
+    Some((counts, accepted, next_skips))
+}
+
 /// Runs skip callbacks, clears resolved keys, and commits the chunk.
 async fn commit_attempt<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
@@ -3268,58 +3336,21 @@ where
     P: ItemProcessor<I, O>,
     W: ItemWriter<O>,
 {
-    let listener_context = scope.listener_context();
-    let retry_context =
-        ItemListenerContext::new(scope.correlation, scope.sequence, scope.retry_stop);
-    // Close any pending retry that replay did not re-invoke before running
-    // skip callbacks or committing, so an `after_retry` failure prevents the
-    // uncommitted chunk from committing.
-    if let Some(outcome) =
-        close_pending_retry(components, retry_context, &mut buffer.retry, state).await
-    {
+    if let Some(abort) = run_pre_commit_callbacks(components, scope, buffer, state).await {
+        let (outcome, from_retry_cleanup) = match abort {
+            PreCommitAbort::RetryCleanup(outcome) => (outcome, true),
+            PreCommitAbort::Outcome(outcome) => (outcome, false),
+        };
         return match rollback_attempt_with(transaction, outcome).await {
-            AttemptResult::RolledBack(outcome) if scope.retry_stop.is_stop_requested() => {
+            AttemptResult::RolledBack(outcome)
+                if from_retry_cleanup && scope.retry_stop.is_stop_requested() =>
+            {
                 AttemptResult::RolledBackStopped(outcome)
             }
             other => other,
         };
     }
-    // Under `RollbackChunk`, a successful `after_retry` callback (or concurrent
-    // stop) can request stop before commit; `FinishChunk` masks `scope.stop` so
-    // open chunks still commit.
-    if scope.stop.is_stop_requested() {
-        return rollback_attempt_with(transaction, ChunkExecutionOutcome::Stopped).await;
-    }
-    if let Some(outcome) = run_skip_callbacks(components, listener_context, buffer, state).await {
-        return rollback_attempt_with(transaction, outcome).await;
-    }
-    // Under `RollbackChunk`, a successful skip callback (or concurrent stop)
-    // can request stop before commit; `FinishChunk` masks `scope.stop` so open
-    // chunks still commit.
-    if scope.stop.is_stop_requested() {
-        return rollback_attempt_with(transaction, ChunkExecutionOutcome::Stopped).await;
-    }
-
-    let read = ChunkCount::new(buffer.slots.len() as u64);
-    let processed = ChunkCount::new(outputs.values.len() as u64);
-    let Ok(counts) = ChunkCounts::new(
-        read,
-        processed,
-        processed,
-        ChunkCount::new(outputs.filtered),
-    ) else {
-        return rollback_attempt_with(
-            transaction,
-            ChunkExecutionOutcome::Failed(ChunkFailure::Count),
-        )
-        .await;
-    };
-
-    let accepted = buffer.accepted_fault_progress();
-
-    // Validate the local counter before the irreversible commit. An overflow
-    // must not fabricate a rollback after a successful commit.
-    let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
+    let Some((counts, accepted, next_skips)) = build_commit_plan(buffer, state, outputs) else {
         return rollback_attempt_with(
             transaction,
             ChunkExecutionOutcome::Failed(ChunkFailure::Count),
