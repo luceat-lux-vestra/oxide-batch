@@ -2,19 +2,13 @@
 //!
 //! Measures wall-clock latency distribution, variance, cumulative allocator
 //! activity, and peak live heap retention across fixed-`ChunkSize` consecutive
-//! forward-progress read-skip runs (`S` vs `2S` and up to `16x` scale) under
-//! both `RollbackDisposition::CommitSafeSkip` and `RollbackDisposition::Rollback`,
-//! isolating framework chunk/fault overhead from external databases, brokers,
-//! and storage per `docs/engineering/performance-plan.md`.
+//! forward-progress read-skip runs under `CommitSafeSkip` and `Rollback`,
+//! isolating framework overhead from external databases and storage per
+//! `docs/engineering/performance-plan.md`.
 //!
-//! Allocator totals are process-global (mirroring `chunk_allocation.rs` and
-//! `gate_h_allocation.rs`), so this file carries exactly one `#[test]`.
-//!
-//! When `OXIDEBATCH_P005_MEASUREMENT_OUT` is set, the raw JSON report is
-//! written to that path (resolved relative to the workspace root when
-//! relative). Otherwise it writes to
-//! `target/p005-measurements/p-005-read-skip.json` so ordinary `cargo test`
-//! runs never mutate tracked files.
+//! Allocator totals are process-global, so this file carries one `#[test]`.
+//! When `OXIDEBATCH_P005_MEASUREMENT_OUT` is set, raw JSON is written there;
+//! otherwise it writes to `target/p005-measurements/p-005-read-skip.json`.
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -27,30 +21,30 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chunk_fixture::{NoopCompletion, correlation, receipt};
+use chunk_fixture::{NoopCompletion, Sink, correlation, receipt};
+use oxide_batch::item_components::basic::IdentityProcessor;
 use oxide_batch::{
     BackoffOutcome, BackoffPolicy, BackoffSleeper, BoxFuture, BusinessStatement,
     BusinessTransaction, BusinessTransactionError, BusinessWriteResult, ChunkCommitReceipt,
-    ChunkCounts, ChunkDeliveryMode, ChunkExecutionOutcome, ChunkFaultProgress, ChunkSize,
-    ChunkStep, ChunkTransaction, ChunkTransactionError, ChunkTransactionManager,
-    ClassifierRevision, FailureCategory, FaultAction, FaultClassifier, FaultPhase, FaultPolicy,
-    FaultRule, FaultRuntime, InMemoryFaultState, ItemProcessor, ItemReader, ItemWriter,
-    ProcessContext, ProcessOutcome, ProcessorError, ReadContext, ReadOutcome, ReaderError,
-    RetryLimit, RetryStateLimit, RollbackDisposition, SkipCounts, SkipLimit, StepName, StopSource,
-    StopToken, WriteContext, WriteOutcome, WriterError,
+    ChunkCounts, ChunkDeliveryMode, ChunkExecutionOutcome, ChunkExecutionReport,
+    ChunkFaultProgress, ChunkSize, ChunkStep, ChunkTransaction, ChunkTransactionError,
+    ChunkTransactionManager, ClassifierRevision, FailureCategory, FaultAction, FaultClassifier,
+    FaultPhase, FaultPolicy, FaultRule, FaultRuntime, InMemoryFaultState, ItemReader, ReadContext,
+    ReadOutcome, ReaderError, RetryLimit, RetryStateLimit, RollbackDisposition, SkipCounts,
+    SkipLimit, StepName, StopSource, StopToken,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
 
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
+const OUTPUT_ENV: &str = "OXIDEBATCH_P005_MEASUREMENT_OUT";
 const DEFAULT_OUTPUT: &str = "target/p005-measurements/p-005-read-skip.json";
-const OUTPUT_ENV_VAR: &str = "OXIDEBATCH_P005_MEASUREMENT_OUT";
 const CHUNK_SIZE_U32: u32 = 4;
 const TRAILING_ITEM: i64 = 42;
 const PEAK_LIVE_HEAP_TOLERANCE_BYTES: i64 = 4096;
@@ -60,7 +54,7 @@ struct NoopBusiness;
 impl BusinessTransaction for NoopBusiness {
     fn execute<'a>(
         &'a mut self,
-        _statement: BusinessStatement<'a>,
+        _: BusinessStatement<'a>,
     ) -> BoxFuture<'a, Result<BusinessWriteResult, BusinessTransactionError>> {
         Box::pin(async { Ok(BusinessWriteResult::new(1)) })
     }
@@ -75,16 +69,16 @@ impl ChunkTransaction for MeasuringTransaction {
     fn business_transaction(&mut self) -> Option<&mut dyn BusinessTransaction> {
         self.business
             .as_mut()
-            .map(|biz| biz as &mut dyn BusinessTransaction)
+            .map(|b| b as &mut dyn BusinessTransaction)
     }
 
     fn commit(
         &mut self,
-        _counts: ChunkCounts,
-        _fault: ChunkFaultProgress,
+        _: ChunkCounts,
+        _: ChunkFaultProgress,
     ) -> BoxFuture<'_, Result<ChunkCommitReceipt, ChunkTransactionError>> {
-        let receipt = self.commit_receipt.clone();
-        Box::pin(async move { Ok(receipt) })
+        let out = self.commit_receipt.clone();
+        Box::pin(async move { Ok(out) })
     }
 
     fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
@@ -112,46 +106,8 @@ impl ChunkTransactionManager for MeasuringTransactions {
 struct InstantSleeper;
 
 impl BackoffSleeper for InstantSleeper {
-    fn sleep<'a>(
-        &'a self,
-        _delay: Duration,
-        _stop: &'a StopToken,
-    ) -> BoxFuture<'a, BackoffOutcome> {
+    fn sleep<'a>(&'a self, _: Duration, _: &'a StopToken) -> BoxFuture<'a, BackoffOutcome> {
         Box::pin(async { BackoffOutcome::Elapsed })
-    }
-}
-
-struct PassThroughProcessor;
-
-impl ItemProcessor<i64, i64> for PassThroughProcessor {
-    async fn process(
-        &self,
-        item: &i64,
-        _context: ProcessContext<'_>,
-    ) -> Result<ProcessOutcome<i64>, ProcessorError> {
-        std::future::ready(()).await;
-        Ok(ProcessOutcome::Item(*item))
-    }
-}
-
-struct CountingWriter {
-    written_items: Arc<AtomicU64>,
-    last_item: Arc<AtomicI64>,
-}
-
-impl ItemWriter<i64> for CountingWriter {
-    async fn write(
-        &self,
-        items: &[i64],
-        _context: WriteContext<'_>,
-    ) -> Result<WriteOutcome, WriterError> {
-        std::future::ready(()).await;
-        let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
-        self.written_items.fetch_add(count, Ordering::Relaxed);
-        if let Some(&last) = items.last() {
-            self.last_item.store(last, Ordering::Relaxed);
-        }
-        Ok(WriteOutcome::Written)
     }
 }
 
@@ -162,19 +118,16 @@ struct ConsecutiveReadSkipReader<'a> {
     peak_live_bytes: &'a AtomicI64,
 }
 
-impl ConsecutiveReadSkipReader<'_> {
-    fn sample_live_heap(&self) {
-        if let Some(region) = self.region {
-            let live = net_retained_bytes(region);
-            self.peak_live_bytes.fetch_max(live, Ordering::Relaxed);
-        }
-    }
-}
-
 impl ItemReader<i64> for ConsecutiveReadSkipReader<'_> {
-    async fn read(&mut self, _context: ReadContext<'_>) -> Result<ReadOutcome<i64>, ReaderError> {
+    async fn read(&mut self, _: ReadContext<'_>) -> Result<ReadOutcome<i64>, ReaderError> {
         std::future::ready(()).await;
-        self.sample_live_heap();
+        if let Some(region) = self.region {
+            let change = region.change();
+            let live = i128::try_from(change.bytes_allocated).unwrap_or(i128::MAX)
+                - i128::try_from(change.bytes_deallocated).unwrap_or(i128::MAX);
+            self.peak_live_bytes
+                .fetch_max(i64::try_from(live).unwrap_or(i64::MAX), Ordering::Relaxed);
+        }
         if self.skips_remaining > 0 {
             self.skips_remaining -= 1;
             return Err(ReaderError::with_category(FailureCategory::UserComponent)
@@ -188,37 +141,15 @@ impl ItemReader<i64> for ConsecutiveReadSkipReader<'_> {
     }
 }
 
-/// `bytes_allocated`/`bytes_deallocated` already incorporate every `realloc`
-/// growth/shrink delta in `stats_alloc`, so net live heap bytes since region
-/// start is their signed difference.
-fn net_retained_bytes(region: &Region<'_, System>) -> i64 {
-    let change = region.change();
-    let allocated = i128::try_from(change.bytes_allocated).unwrap_or(i128::MAX);
-    let deallocated = i128::try_from(change.bytes_deallocated).unwrap_or(i128::MAX);
-    i64::try_from(allocated - deallocated).unwrap_or(i64::MAX)
-}
-
 #[derive(Clone, Copy)]
 struct ScalePointSpec {
     skips: u64,
-    chunk_size: u32,
     disposition: RollbackDisposition,
     warmup: usize,
     repetitions: usize,
 }
 
-struct SingleRunObservation {
-    elapsed: Duration,
-    committed_chunks: u64,
-    committed_read_items: u64,
-    committed_written_items: u64,
-    skip_counts: SkipCounts,
-    written_items_observed: u64,
-    last_written_item: i64,
-    outcome: ChunkExecutionOutcome,
-}
-
-fn disposition_label(disposition: RollbackDisposition) -> &'static str {
+const fn disposition_label(disposition: RollbackDisposition) -> &'static str {
     match disposition {
         RollbackDisposition::CommitSafeSkip => "CommitSafeSkip",
         RollbackDisposition::Rollback => "Rollback",
@@ -231,7 +162,7 @@ fn execute_once(
     region: Option<&Region<'_, System>>,
     peak_live_bytes: &AtomicI64,
     commit_receipt: &ChunkCommitReceipt,
-) -> Result<SingleRunObservation, Box<dyn Error>> {
+) -> Result<(Duration, ChunkExecutionReport, bool), Box<dyn Error>> {
     let delivery = match spec.disposition {
         RollbackDisposition::CommitSafeSkip => ChunkDeliveryMode::AtomicSameResource,
         RollbackDisposition::Rollback => ChunkDeliveryMode::AtLeastOnce,
@@ -259,22 +190,18 @@ fn execute_once(
         delivery,
     )?;
 
-    let written_items = Arc::new(AtomicU64::new(0));
-    let last_item = Arc::new(AtomicI64::new(0));
+    let written = Arc::new(Mutex::new(Vec::new()));
     let mut step = ChunkStep::new(
         StepName::new("p005_read_skip")?,
-        ChunkSize::new(spec.chunk_size)?,
+        ChunkSize::new(CHUNK_SIZE_U32)?,
         ConsecutiveReadSkipReader {
             skips_remaining: spec.skips,
             trailing_emitted: false,
             region,
             peak_live_bytes,
         },
-        PassThroughProcessor,
-        CountingWriter {
-            written_items: Arc::clone(&written_items),
-            last_item: Arc::clone(&last_item),
-        },
+        IdentityProcessor,
+        Sink(Arc::clone(&written)),
         Arc::new(MeasuringTransactions {
             enlisted: spec.disposition == RollbackDisposition::CommitSafeSkip,
             commit_receipt: commit_receipt.clone(),
@@ -288,17 +215,15 @@ fn execute_once(
     let started = Instant::now();
     let report = futures_executor::block_on(step.execute(&corr, &stop_token));
     let elapsed = started.elapsed();
-
-    Ok(SingleRunObservation {
-        elapsed,
-        committed_chunks: report.committed_chunks().get(),
-        committed_read_items: report.committed_counts().read().get(),
-        committed_written_items: report.committed_counts().written().get(),
-        skip_counts: report.skip_counts(),
-        written_items_observed: written_items.load(Ordering::Relaxed),
-        last_written_item: last_item.load(Ordering::Relaxed),
-        outcome: report.outcome(),
-    })
+    let exact = report.outcome() == ChunkExecutionOutcome::Completed
+        && report.skip_counts() == SkipCounts::new(spec.skips, 0, 0)
+        && report.committed_counts().read().get() == 1
+        && report.committed_counts().written().get() == 1
+        && *written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == [TRAILING_ITEM];
+    Ok((elapsed, report, exact))
 }
 
 struct ScalePointResult {
@@ -317,64 +242,52 @@ fn measure_scale_point(
 ) -> Result<ScalePointResult, Box<dyn Error>> {
     let dummy_peak = AtomicI64::new(0);
     for _ in 0..spec.warmup {
-        let obs = execute_once(spec, None, &dummy_peak, commit_receipt)?;
-        if obs.outcome != ChunkExecutionOutcome::Completed {
-            return Err(format!("warmup failed with outcome {:?}", obs.outcome).into());
+        let (_, report, _) = execute_once(spec, None, &dummy_peak, commit_receipt)?;
+        if report.outcome() != ChunkExecutionOutcome::Completed {
+            return Err("warmup run did not complete".into());
         }
     }
 
+    let expected_chunks = spec.skips.div_ceil(u64::from(CHUNK_SIZE_U32)) + 1;
     let mut durations = Vec::with_capacity(spec.repetitions);
     let mut exact_counts_ok = true;
     let mut bounded_chunks_ok = true;
-    let expected_chunks = spec.skips.div_ceil(u64::from(spec.chunk_size)) + 1;
     let mut observed_chunks = 0_u64;
 
     for _ in 0..spec.repetitions {
-        let obs = execute_once(spec, None, &dummy_peak, commit_receipt)?;
-        durations.push(obs.elapsed);
-        observed_chunks = obs.committed_chunks;
-        let run_exact = obs.outcome == ChunkExecutionOutcome::Completed
-            && obs.skip_counts == SkipCounts::new(spec.skips, 0, 0)
-            && obs.committed_read_items == 1
-            && obs.committed_written_items == 1
-            && obs.written_items_observed == 1
-            && obs.last_written_item == TRAILING_ITEM;
-        exact_counts_ok &= run_exact;
-        bounded_chunks_ok &= obs.committed_chunks == expected_chunks;
+        let (elapsed, report, exact) = execute_once(spec, None, &dummy_peak, commit_receipt)?;
+        durations.push(elapsed);
+        observed_chunks = report.committed_chunks().get();
+        exact_counts_ok &= exact;
+        bounded_chunks_ok &= observed_chunks == expected_chunks;
     }
 
-    // Dedicated allocation & peak-live-heap pass, separate from timing samples.
     let peak_live = AtomicI64::new(0);
     let region = Region::new(ALLOCATOR);
-    let alloc_obs = execute_once(spec, Some(&region), &peak_live, commit_receipt)?;
+    let (_, alloc_report, alloc_exact) =
+        execute_once(spec, Some(&region), &peak_live, commit_receipt)?;
     let alloc_stats = region.change();
     let peak_live_bytes = peak_live.load(Ordering::Relaxed);
-    exact_counts_ok &= alloc_obs.outcome == ChunkExecutionOutcome::Completed
-        && alloc_obs.skip_counts == SkipCounts::new(spec.skips, 0, 0)
-        && alloc_obs.committed_read_items == 1
-        && alloc_obs.committed_written_items == 1
-        && alloc_obs.written_items_observed == 1
-        && alloc_obs.last_written_item == TRAILING_ITEM;
-    bounded_chunks_ok &= alloc_obs.committed_chunks == expected_chunks;
+    exact_counts_ok &= alloc_exact;
+    bounded_chunks_ok &= alloc_report.committed_chunks().get() == expected_chunks;
 
     let (latency_json, median_micros) = summarize_latencies(&durations, spec.skips);
     let point_json = json!({
         "disposition": disposition_label(spec.disposition),
-        "chunk_size": spec.chunk_size,
+        "chunk_size": CHUNK_SIZE_U32,
         "skips": spec.skips,
         "trailing_items": 1,
         "warmup": spec.warmup,
         "repetitions": spec.repetitions,
         "committed_chunks": observed_chunks,
         "expected_bounded_chunks": expected_chunks,
-        "committed_read_skips": alloc_obs.skip_counts.read(),
-        "committed_items_read": alloc_obs.committed_read_items,
-        "committed_items_written": alloc_obs.committed_written_items,
+        "committed_read_skips": alloc_report.skip_counts().read(),
+        "committed_items_read": alloc_report.committed_counts().read().get(),
+        "committed_items_written": alloc_report.committed_counts().written().get(),
         "peak_live_heap_bytes": peak_live_bytes,
         "allocator": stats_json(alloc_stats),
         "latency": latency_json,
     });
-
     Ok(ScalePointResult {
         spec,
         committed_chunks: observed_chunks,
@@ -390,49 +303,36 @@ fn summarize_latencies(samples: &[Duration], skips: u64) -> (Value, u128) {
     let mut micros: Vec<u128> = samples.iter().map(Duration::as_micros).collect();
     micros.sort_unstable();
     let n = micros.len();
-    let min_micros = micros.first().copied().unwrap_or(0);
-    let median_micros = micros.get(n / 2).copied().unwrap_or(0);
-    let p95_index = if n == 0 { 0 } else { ((n - 1) * 95) / 100 };
-    let p95_micros = micros.get(p95_index).copied().unwrap_or(0);
-    let max_micros = micros.last().copied().unwrap_or(0);
-    let total_micros: u128 = micros.iter().copied().sum();
-    let mean_micros = if n == 0 {
+    let median = micros.get(n / 2).copied().unwrap_or(0);
+    let p95 = micros
+        .get((n.saturating_sub(1) * 95) / 100)
+        .copied()
+        .unwrap_or(0);
+    let total: u128 = micros.iter().copied().sum();
+    let mean = if n == 0 {
         0.0
     } else {
-        (total_micros as f64) / (n as f64)
+        (total as f64) / (n as f64)
     };
     let variance = if n == 0 {
         0.0
     } else {
         micros
             .iter()
-            .map(|&v| {
-                let delta = (v as f64) - mean_micros;
-                delta * delta
-            })
+            .map(|&v| ((v as f64) - mean).powi(2))
             .sum::<f64>()
             / (n as f64)
     };
-    let stddev_micros = variance.sqrt();
-    let skips_per_sec_median = if median_micros == 0 {
-        None
-    } else {
-        Some(((skips as f64) * 1_000_000.0) / (median_micros as f64))
-    };
-
+    let throughput = (median > 0).then(|| round2(((skips as f64) * 1_000_000.0) / (median as f64)));
     (
         json!({
-            "samples": n,
-            "min_micros": min_micros,
-            "median_micros": median_micros,
-            "p95_micros": p95_micros,
-            "max_micros": max_micros,
-            "mean_micros": round2(mean_micros),
-            "stddev_micros": round2(stddev_micros),
-            "total_micros": total_micros,
-            "skips_per_sec_median": skips_per_sec_median.map(round2),
+            "samples": n, "min_micros": micros.first().copied().unwrap_or(0),
+            "median_micros": median, "p95_micros": p95,
+            "max_micros": micros.last().copied().unwrap_or(0),
+            "mean_micros": round2(mean), "stddev_micros": round2(variance.sqrt()),
+            "total_micros": total, "skips_per_sec_median": throughput,
         }),
-        median_micros,
+        median,
     )
 }
 
@@ -443,8 +343,7 @@ fn round2(value: f64) -> f64 {
 fn stats_json(stats: Stats) -> Value {
     let total = stats.allocations + stats.deallocations + stats.reallocations;
     json!({
-        "allocations": stats.allocations,
-        "deallocations": stats.deallocations,
+        "allocations": stats.allocations, "deallocations": stats.deallocations,
         "reallocations": stats.reallocations,
         "allocator_calls": u64::try_from(total).unwrap_or(u64::MAX),
         "bytes_allocated": stats.bytes_allocated,
@@ -454,213 +353,88 @@ fn stats_json(stats: Stats) -> Value {
 }
 
 fn ratio_json(small: &ScalePointResult, large: &ScalePointResult) -> Value {
-    let latency_ratio = if small.median_micros == 0 {
-        None
-    } else {
-        Some(round2(
-            (large.median_micros as f64) / (small.median_micros as f64),
-        ))
-    };
-    let peak_heap_ratio = if small.peak_live_heap_bytes <= 0 {
-        None
-    } else {
-        Some(round2(
-            (large.peak_live_heap_bytes as f64) / (small.peak_live_heap_bytes as f64),
-        ))
-    };
+    let latency_ratio = (small.median_micros > 0)
+        .then(|| round2((large.median_micros as f64) / (small.median_micros as f64)));
+    let peak_ratio = (small.peak_live_heap_bytes > 0)
+        .then(|| round2((large.peak_live_heap_bytes as f64) / (small.peak_live_heap_bytes as f64)));
     json!({
         "disposition": disposition_label(small.spec.disposition),
-        "chunk_size": small.spec.chunk_size,
-        "from_skips": small.spec.skips,
-        "to_skips": large.spec.skips,
+        "chunk_size": CHUNK_SIZE_U32, "from_skips": small.spec.skips, "to_skips": large.spec.skips,
         "skip_scale_factor": round2((large.spec.skips as f64) / (small.spec.skips as f64)),
         "median_latency_ratio": latency_ratio,
         "peak_live_heap_delta_bytes": large.peak_live_heap_bytes - small.peak_live_heap_bytes,
-        "peak_live_heap_ratio": peak_heap_ratio,
+        "peak_live_heap_ratio": peak_ratio,
     })
 }
 
-fn command(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+fn capture_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn llvm_version() -> Option<String> {
-    let verbose = command("rustc", &["--version", "--verbose"])?;
-    verbose
-        .lines()
-        .find_map(|line| line.strip_prefix("LLVM version:"))
-        .map(|s| s.trim().to_owned())
-}
-
-fn resident_kib() -> Option<u64> {
+/// Reads process resident memory in KiB independently of host page size:
+/// `/proc/self/status` `VmRSS: <n> kB` on Linux, falling back to `ps -o rss=`.
+fn process_rss_kib() -> Option<u64> {
     if cfg!(target_os = "linux")
         && let Ok(status) = fs::read_to_string("/proc/self/status")
         && let Some(kib) = status.lines().find_map(|line| {
             let mut fields = line.strip_prefix("VmRSS:")?.split_whitespace();
             let value: u64 = fields.next()?.parse().ok()?;
-            match fields.next() {
-                Some("kB") => Some(value),
-                _ => None,
-            }
+            (fields.next() == Some("kB")).then_some(value)
         })
     {
         return Some(kib);
     }
-    let pid = std::process::id().to_string();
-    let output = command("ps", &["-o", "rss=", "-p", &pid])?;
-    output.trim().parse().ok()
-}
-
-fn compiled_features() -> Vec<&'static str> {
-    let mut features = Vec::new();
-    if cfg!(feature = "postgres") {
-        features.push("postgres");
-    }
-    if cfg!(feature = "sqlite") {
-        features.push("sqlite");
-    }
-    if cfg!(feature = "mysql") {
-        features.push("mysql");
-    }
-    if cfg!(feature = "sqlserver") {
-        features.push("sqlserver");
-    }
-    if cfg!(feature = "mongodb") {
-        features.push("mongodb");
-    }
-    features
+    capture_stdout("ps", &["-o", "rss=", "-p", &std::process::id().to_string()])?
+        .parse()
+        .ok()
 }
 
 fn environment_json() -> Value {
-    let mut map = Map::new();
-    map.insert(
-        "source_commit".into(),
-        json!(command("git", &["rev-parse", "HEAD"])),
-    );
-    map.insert(
-        "source_tree_clean".into(),
-        json!(command("git", &["status", "--porcelain"]).map(|s| s.is_empty())),
-    );
-    map.insert(
-        "tracked_tree_clean".into(),
-        json!(
-            command("git", &["status", "--porcelain", "--untracked-files=no"])
-                .map(|s| s.is_empty())
-        ),
-    );
-    map.insert("rustc".into(), json!(command("rustc", &["--version"])));
-    map.insert("llvm".into(), json!(llvm_version()));
-    map.insert(
-        "profile".into(),
-        json!(if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        }),
-    );
-    map.insert("os".into(), json!(env::consts::OS));
-    map.insert("kernel".into(), json!(command("uname", &["-sr"])));
-    map.insert("arch".into(), json!(env::consts::ARCH));
-    map.insert(
-        "available_parallelism".into(),
-        json!(
-            std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .ok()
-        ),
-    );
-    map.insert("features".into(), json!(compiled_features()));
-    map.insert(
-        "durability_settings".into(),
-        json!("in-memory ChunkTransactionManager and InMemoryFaultState; no external database, broker, or storage"),
-    );
-    map.insert("resident_kib".into(), json!(resident_kib()));
-    Value::Object(map)
+    let llvm = capture_stdout("rustc", &["--version", "--verbose"]).and_then(|t| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("LLVM version:").map(|s| s.trim().to_owned()))
+    });
+    let features: Vec<&str> = [
+        cfg!(feature = "postgres").then_some("postgres"),
+        cfg!(feature = "sqlite").then_some("sqlite"),
+        cfg!(feature = "mysql").then_some("mysql"),
+        cfg!(feature = "sqlserver").then_some("sqlserver"),
+        cfg!(feature = "mongodb").then_some("mongodb"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    json!({
+        "source_commit": capture_stdout("git", &["rev-parse", "HEAD"]),
+        "source_tree_clean": capture_stdout("git", &["status", "--porcelain"]).map(|s| s.is_empty()),
+        "tracked_tree_clean": capture_stdout("git", &["status", "--porcelain", "--untracked-files=no"]).map(|s| s.is_empty()),
+        "rustc": capture_stdout("rustc", &["--version"]), "llvm": llvm,
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "os": env::consts::OS, "kernel": capture_stdout("uname", &["-sr"]), "arch": env::consts::ARCH,
+        "available_parallelism": std::thread::available_parallelism().map(std::num::NonZeroUsize::get).ok(),
+        "features": features,
+        "durability_settings": "in-memory ChunkTransactionManager and InMemoryFaultState; no external database, broker, or storage",
+        "resident_kib": process_rss_kib(),
+    })
 }
 
-fn output_path() -> PathBuf {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let configured = env::var(OUTPUT_ENV_VAR).unwrap_or_else(|_| DEFAULT_OUTPUT.to_owned());
-    let path = PathBuf::from(configured);
-    if path.is_absolute() {
-        path
-    } else {
-        workspace_root.join(path)
-    }
+fn evaluate_verdict(results: &[ScalePointResult]) -> [bool; 4] {
+    [
+        results.iter().all(|r| r.exact_counts_ok),
+        results.iter().all(|r| r.bounded_chunks_ok),
+        results[3].peak_live_heap_bytes
+            <= results[0].peak_live_heap_bytes + PEAK_LIVE_HEAP_TOLERANCE_BYTES,
+        results[5].peak_live_heap_bytes
+            <= results[4].peak_live_heap_bytes + PEAK_LIVE_HEAP_TOLERANCE_BYTES,
+    ]
 }
 
-#[test]
-fn p005_consecutive_read_skip_scaling_measurement() -> Result<(), Box<dyn Error>> {
-    let commit_receipt = receipt();
-    let specs = [
-        ScalePointSpec {
-            skips: 256,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::CommitSafeSkip,
-            warmup: 2,
-            repetitions: 10,
-        },
-        ScalePointSpec {
-            skips: 512,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::CommitSafeSkip,
-            warmup: 2,
-            repetitions: 10,
-        },
-        ScalePointSpec {
-            skips: 2048,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::CommitSafeSkip,
-            warmup: 2,
-            repetitions: 10,
-        },
-        ScalePointSpec {
-            skips: 4096,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::CommitSafeSkip,
-            warmup: 2,
-            repetitions: 10,
-        },
-        ScalePointSpec {
-            skips: 256,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::Rollback,
-            warmup: 1,
-            repetitions: 5,
-        },
-        ScalePointSpec {
-            skips: 512,
-            chunk_size: CHUNK_SIZE_U32,
-            disposition: RollbackDisposition::Rollback,
-            warmup: 1,
-            repetitions: 5,
-        },
-    ];
-
-    let mut results = Vec::with_capacity(specs.len());
-    for spec in specs {
-        results.push(measure_scale_point(spec, &commit_receipt)?);
-    }
-
-    let css_256 = &results[0];
-    let css_512 = &results[1];
-    let css_2048 = &results[2];
-    let css_4096 = &results[3];
-    let rb_256 = &results[4];
-    let rb_512 = &results[5];
-
-    let all_exact_counts = results.iter().all(|r| r.exact_counts_ok);
-    let all_bounded_chunks = results.iter().all(|r| r.bounded_chunks_ok);
-    let css_peak_bounded = css_4096.peak_live_heap_bytes
-        <= css_256.peak_live_heap_bytes + PEAK_LIVE_HEAP_TOLERANCE_BYTES;
-    let rb_peak_bounded =
-        rb_512.peak_live_heap_bytes <= rb_256.peak_live_heap_bytes + PEAK_LIVE_HEAP_TOLERANCE_BYTES;
-
-    let report = json!({
+fn build_report(results: &[ScalePointResult], verdict: [bool; 4]) -> Value {
+    let [exact, bounded, css_heap, rb_heap] = verdict;
+    json!({
         "report": "P-005-read-skip",
         "workload": "retry/skip-heavy processing (consecutive forward-progress read skips)",
         "issue": "#757",
@@ -674,64 +448,91 @@ fn p005_consecutive_read_skip_scaling_measurement() -> Result<(), Box<dyn Error>
         },
         "points": results.iter().map(|r| r.point_json.clone()).collect::<Vec<_>>(),
         "scaling_comparisons": [
-            ratio_json(css_256, css_512),
-            ratio_json(css_2048, css_4096),
-            ratio_json(css_256, css_4096),
-            ratio_json(rb_256, rb_512),
+            ratio_json(&results[0], &results[1]),
+            ratio_json(&results[2], &results[3]),
+            ratio_json(&results[0], &results[3]),
+            ratio_json(&results[4], &results[5]),
         ],
         "correctness": [
-            {
-                "assertion": "every run completed with exact read skip count S and wrote the trailing item once",
-                "holds": all_exact_counts,
-            },
-            {
-                "assertion": "every run committed bounded ChunkSize(4) skip chunks plus one trailing item chunk",
-                "holds": all_bounded_chunks,
-            },
-            {
-                "assertion": "CommitSafeSkip peak live heap bytes stays bounded from S=256 to S=4096 (16x skip growth)",
-                "holds": css_peak_bounded,
-            },
-            {
-                "assertion": "Rollback peak live heap bytes stays bounded from S=256 to S=512 (2x skip growth)",
-                "holds": rb_peak_bounded,
-            },
+            { "assertion": "every run completed with exact read skip count S and wrote the trailing item once", "holds": exact },
+            { "assertion": "every run committed bounded ChunkSize(4) skip chunks plus one trailing item chunk", "holds": bounded },
+            { "assertion": "CommitSafeSkip peak live heap bytes stays bounded from S=256 to S=4096 (16x skip growth)", "holds": css_heap },
+            { "assertion": "Rollback peak live heap bytes stays bounded from S=256 to S=512 (2x skip growth)", "holds": rb_heap },
         ],
         "notes": [
             "Peak live heap bytes are sampled inside ItemReader::read via stats_alloc::Region while ChunkBuffer::skips is live on the stack/heap.",
             "Timing samples use an in-memory no-op ChunkTransactionManager and InMemoryFaultState to separate framework chunk/fault overhead from external database I/O.",
             "The test asserts structural counts and bounded live heap growth rather than wall-clock duration thresholds so CI stays deterministic on loaded hosts.",
         ],
-    });
+    })
+}
 
-    let path = output_path();
+fn write_report(report: &Value) -> Result<(), Box<dyn Error>> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let raw = PathBuf::from(env::var(OUTPUT_ENV).unwrap_or_else(|_| DEFAULT_OUTPUT.to_owned()));
+    let path = if raw.is_absolute() {
+        raw
+    } else {
+        root.join(raw)
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(
         &path,
-        format!("{}\n", serde_json::to_string_pretty(&report)?),
+        format!("{}\n", serde_json::to_string_pretty(report)?),
     )?;
+    Ok(())
+}
 
-    assert!(
-        all_exact_counts,
-        "every run must complete with exact read skip count S and write the trailing item once"
-    );
-    assert!(
-        all_bounded_chunks,
-        "every run must commit bounded ChunkSize(4) skip chunks (observed CommitSafeSkip(256)={} chunks, Rollback(256)={} chunks)",
-        css_256.committed_chunks, rb_256.committed_chunks,
-    );
-    assert!(
-        css_peak_bounded,
-        "CommitSafeSkip peak live heap bytes must stay bounded across 16x skip growth: S=256 peak={}B, S=4096 peak={}B",
-        css_256.peak_live_heap_bytes, css_4096.peak_live_heap_bytes,
-    );
-    assert!(
-        rb_peak_bounded,
-        "Rollback peak live heap bytes must stay bounded across 2x skip growth: S=256 peak={}B, S=512 peak={}B",
-        rb_256.peak_live_heap_bytes, rb_512.peak_live_heap_bytes,
-    );
+#[test]
+fn p005_consecutive_read_skip_scaling_measurement() -> Result<(), Box<dyn Error>> {
+    let commit_receipt = receipt();
+    let specs = [
+        (256, RollbackDisposition::CommitSafeSkip, 2, 10),
+        (512, RollbackDisposition::CommitSafeSkip, 2, 10),
+        (2048, RollbackDisposition::CommitSafeSkip, 2, 10),
+        (4096, RollbackDisposition::CommitSafeSkip, 2, 10),
+        (256, RollbackDisposition::Rollback, 1, 5),
+        (512, RollbackDisposition::Rollback, 1, 5),
+    ];
+    let results: Vec<_> = specs
+        .into_iter()
+        .map(|(skips, disposition, warmup, repetitions)| {
+            measure_scale_point(
+                ScalePointSpec {
+                    skips,
+                    disposition,
+                    warmup,
+                    repetitions,
+                },
+                &commit_receipt,
+            )
+        })
+        .collect::<Result<_, _>>()?;
 
+    let verdict = evaluate_verdict(&results);
+    write_report(&build_report(&results, verdict))?;
+
+    let [exact, bounded, css_heap, rb_heap] = verdict;
+    assert!(
+        exact,
+        "every run must complete with exact read skip count S and write trailing item once"
+    );
+    assert!(
+        bounded,
+        "every run must commit bounded ChunkSize(4) skip chunks (CommitSafeSkip(256)={}, Rollback(256)={})",
+        results[0].committed_chunks, results[4].committed_chunks,
+    );
+    assert!(
+        css_heap,
+        "CommitSafeSkip peak live heap must stay bounded: S=256 {}B, S=4096 {}B",
+        results[0].peak_live_heap_bytes, results[3].peak_live_heap_bytes,
+    );
+    assert!(
+        rb_heap,
+        "Rollback peak live heap must stay bounded: S=256 {}B, S=512 {}B",
+        results[4].peak_live_heap_bytes, results[5].peak_live_heap_bytes,
+    );
     Ok(())
 }

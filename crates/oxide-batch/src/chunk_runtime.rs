@@ -164,7 +164,7 @@ where
     pub fn with_completion_policy(mut self, policy: Arc<dyn CompletionPolicy>) -> Self {
         if self.completion_policy.is_some() {
             self.streams
-                .retain(|(_, _, _, owner)| *owner != StreamOwner::Policy);
+                .retain(|(.., owner)| *owner != StreamOwner::Policy);
         }
         for (identity, stream, contract) in policy.stream_registrations() {
             self.streams
@@ -340,7 +340,7 @@ fn validate_stream_registrations<I, O, R, P, W>(
         if !step
             .streams
             .iter()
-            .any(|(identity, _, _, _)| identity == declared)
+            .any(|(identity, ..)| identity == declared)
         {
             return Err(DefinitionError::DeclaredStreamMissingRuntime {
                 namespace: declared.clone(),
@@ -2964,11 +2964,117 @@ where
     Verdict::Commit
 }
 
+/// Classifies a failed or panicked write batch and records any accepted write skip.
+async fn handle_write_failure<I, O, E, P, W>(
+    ctx: &mut PhaseCtx<'_, '_, I, O, P, W, E>,
+    outputs: &mut AttemptOutputs<O>,
+    key: RetryKey,
+    entered: usize,
+    invoked: Invoked<WriteOutcome, WriterError>,
+) -> Verdict
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    E: FnMut(ChunkRuntimeEvent),
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    let (error, panicked) = match invoked {
+        Invoked::Failed(error) => (error, false),
+        _ => (WriterError::new(), true),
+    };
+    let terminal = if panicked {
+        ChunkFailure::WriterPanic
+    } else {
+        ChunkFailure::Writer
+    };
+    let located = (!panicked)
+        .then(|| {
+            error
+                .rolled_back_output()
+                .filter(|index| *index < outputs.values.len())
+        })
+        .flatten();
+    let unknown = error.category() == FailureCategory::UnknownCommit;
+    let fault = match resolve_phase_fault(
+        ctx.components,
+        ctx.state,
+        ctx.buffer.pending_skips,
+        ctx.transaction,
+        PhaseFault::new(key, FaultPhase::Write, error.category()),
+    )
+    .await
+    {
+        Ok(fault) => fault,
+        Err(outcome) => return Verdict::Terminal(outcome),
+    };
+
+    let listener_context = ctx.scope.listener_context();
+    let failures = ctx
+        .components
+        .item_listeners
+        .on_write_error(entered, &outputs.values, fault, listener_context)
+        .await;
+    if let Some(verdict) = record_error_listener_outcome(ctx.state, failures, unknown) {
+        return verdict;
+    }
+
+    let evidence = FaultEvidence::new(located.is_some(), located.is_some(), false);
+    let decision = match classify(
+        ctx.components,
+        listener_context,
+        &mut ctx.buffer.retry,
+        ctx.state,
+        key,
+        fault,
+        evidence,
+        ctx.scope.sequence,
+        ctx.emit,
+    )
+    .await
+    {
+        Ok(decision) => decision,
+        Err(outcome) => return Verdict::Terminal(outcome),
+    };
+    match decision {
+        FaultDecision::Retry { ordinal, delay } => Verdict::Retry(RetryRequest {
+            key,
+            phase: FaultPhase::Write,
+            fault,
+            ordinal,
+            delay,
+        }),
+        FaultDecision::Skip { disposition } => {
+            let Some(index) = located else {
+                return Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal));
+            };
+            let slot = outputs.slots[index];
+            let output = outputs.values.remove(index);
+            if let Err(failure) = ctx.buffer.record_pending_skip(PendingSkip {
+                phase: FaultPhase::Write,
+                fault,
+                disposition,
+                slot: Some(slot),
+                output: Some(output),
+            }) {
+                return Verdict::Terminal(ChunkExecutionOutcome::Failed(failure));
+            }
+            resolve_key(ctx.components, key).await;
+            ctx.buffer.slots[slot].skipped = true;
+            outputs.slots.remove(index);
+            Verdict::Replay
+        }
+        FaultDecision::Unknown => Verdict::Terminal(ChunkExecutionOutcome::Unknown),
+        FaultDecision::Stop => Verdict::Terminal(ChunkExecutionOutcome::Stopped),
+        // `FaultDecision::FailAndRollback`, and any decision this build
+        // does not know: `FaultDecision` is `#[non_exhaustive]`, and an
+        // unrecognized decision rolls back and fails rather than
+        // committing work or claiming an unknown commit.
+        _ => Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal)),
+    }
+}
+
 /// Writes the provisional output batch inside the open transaction.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one phase keeps its listener, classification, and skip order visible"
-)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the write boundary needs components, scope, buffer, state, outputs, and the transaction"
@@ -3002,61 +3108,54 @@ where
     if scope.stop.is_stop_requested() {
         return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
     }
-    let listener_context = scope.listener_context();
-    let key = retry_key(
+    let mut ctx = PhaseCtx {
         components,
-        buffer.checkpoint_digest,
+        scope,
+        buffer,
+        state,
+        transaction,
+        emit,
+    };
+    let listener_context = ctx.scope.listener_context();
+    let key = retry_key(
+        ctx.components,
+        ctx.buffer.checkpoint_digest,
         FaultPhase::Write,
-        buffer.base_ordinal,
+        ctx.buffer.base_ordinal,
     );
 
-    let before = components
+    let before = ctx
+        .components
         .item_listeners
         .before_write(&outputs.values, listener_context)
         .await;
     if let Some(failure) = before.failure() {
-        state.item_listener_failures.push(failure);
+        ctx.state.item_listener_failures.push(failure);
         return Verdict::Terminal(item_listener_outcome(failure.kind()));
     }
 
-    let write_context = WriteContext::with_resources(scope.stop, transaction.writer_resources());
-    let invoked = invoke_writer(components.writer, &outputs.values, write_context).await;
+    let write_context =
+        WriteContext::with_resources(ctx.scope.stop, ctx.transaction.writer_resources());
+    let invoked = invoke_writer(ctx.components.writer, &outputs.values, write_context).await;
     record_retry_completion(
-        &mut buffer.retry,
+        &mut ctx.buffer.retry,
         key,
-        match &invoked {
-            Invoked::Completed(WriteOutcome::Stopped) => RetryOutcome::Cancelled,
-            Invoked::Completed(_) => RetryOutcome::Recovered,
-            _ => RetryOutcome::Failed,
-        },
+        invoked_retry_outcome(&invoked, |outcome| matches!(outcome, WriteOutcome::Stopped)),
     );
     match invoked {
         Invoked::Completed(WriteOutcome::Written) => {
-            let failures = components
+            let failures = ctx
+                .components
                 .item_listeners
                 .after_write(before.entered(), &outputs.values, listener_context)
                 .await;
-            if let Some(first) = failures.first().copied() {
-                state.item_listener_failures.extend(failures);
-                return Verdict::Terminal(item_listener_outcome(first.kind()));
+            if let Some(verdict) = finish_recovered_item(&mut ctx, key, failures).await {
+                return verdict;
             }
-            if let Some(outcome) = complete_retry(
-                components,
-                listener_context,
-                &mut buffer.retry,
-                state,
-                key,
-                RetryOutcome::Recovered,
-            )
-            .await
-            {
-                return Verdict::Terminal(outcome);
-            }
-            resolve_key(components, key).await;
             update_streams(
-                components,
-                scope,
-                ChunkCount::new(buffer.slots.len() as u64),
+                ctx.components,
+                ctx.scope,
+                ChunkCount::new(ctx.buffer.slots.len() as u64),
                 component_state,
             )
             .await
@@ -3064,104 +3163,7 @@ where
         Invoked::Completed(WriteOutcome::Stopped) => {
             Verdict::Terminal(ChunkExecutionOutcome::Stopped)
         }
-        invoked => {
-            let (error, panicked) = match invoked {
-                Invoked::Failed(error) => (error, false),
-                _ => (WriterError::new(), true),
-            };
-            let terminal = if panicked {
-                ChunkFailure::WriterPanic
-            } else {
-                ChunkFailure::Writer
-            };
-            let located = if panicked {
-                None
-            } else {
-                error
-                    .rolled_back_output()
-                    .filter(|index| *index < outputs.values.len())
-            };
-            let unknown = error.category() == FailureCategory::UnknownCommit;
-            let fault = match resolve_phase_fault(
-                components,
-                state,
-                buffer.pending_skips,
-                transaction,
-                PhaseFault::new(key, FaultPhase::Write, error.category()),
-            )
-            .await
-            {
-                Ok(fault) => fault,
-                Err(outcome) => return Verdict::Terminal(outcome),
-            };
-
-            let failures = components
-                .item_listeners
-                .on_write_error(before.entered(), &outputs.values, fault, listener_context)
-                .await;
-            if unknown {
-                state.item_listener_failures.extend(failures);
-                return Verdict::Terminal(ChunkExecutionOutcome::Unknown);
-            }
-            if let Some(first) = failures.first().copied() {
-                state.item_listener_failures.extend(failures);
-                return Verdict::Terminal(item_listener_outcome(first.kind()));
-            }
-
-            let evidence = FaultEvidence::new(located.is_some(), located.is_some(), false);
-            let decision = match classify(
-                components,
-                listener_context,
-                &mut buffer.retry,
-                state,
-                key,
-                fault,
-                evidence,
-                scope.sequence,
-                emit,
-            )
-            .await
-            {
-                Ok(decision) => decision,
-                Err(outcome) => return Verdict::Terminal(outcome),
-            };
-            match decision {
-                FaultDecision::Retry { ordinal, delay } => Verdict::Retry(RetryRequest {
-                    key,
-                    phase: FaultPhase::Write,
-                    fault,
-                    ordinal,
-                    delay,
-                }),
-                FaultDecision::Skip { disposition } => {
-                    let Some(index) = located else {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal));
-                    };
-                    let slot = outputs.slots[index];
-                    let output = outputs.values.remove(index);
-                    if let Err(failure) = buffer.record_pending_skip(PendingSkip {
-                        phase: FaultPhase::Write,
-                        fault,
-                        disposition,
-                        slot: Some(slot),
-                        output: Some(output),
-                    }) {
-                        return Verdict::Terminal(ChunkExecutionOutcome::Failed(failure));
-                    }
-                    resolve_key(components, key).await;
-                    buffer.slots[slot].skipped = true;
-                    outputs.slots.remove(index);
-                    Verdict::Replay
-                }
-                FaultDecision::Unknown => Verdict::Terminal(ChunkExecutionOutcome::Unknown),
-                FaultDecision::Stop => Verdict::Terminal(ChunkExecutionOutcome::Stopped),
-                // `FaultDecision::FailAndRollback`, and any decision this build
-                // does not know: `FaultDecision` is `#[non_exhaustive]`, and an
-                // unrecognized decision rolls back and fails rather than
-                // committing work or claiming an unknown commit.
-                _ => Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal)),
-            }
-        }
+        invoked => handle_write_failure(&mut ctx, outputs, key, before.entered(), invoked).await,
     }
 }
 
@@ -3198,6 +3200,58 @@ async fn update_streams<I, O, P, W>(
     Verdict::Commit
 }
 
+async fn rollback_attempt_with(
+    transaction: &mut dyn ChunkTransaction,
+    outcome: ChunkExecutionOutcome,
+) -> AttemptResult {
+    match transaction.rollback().await {
+        Ok(()) => AttemptResult::RolledBack(outcome),
+        Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
+        Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+    }
+}
+
+async fn run_skip_callbacks<I, O, P, W>(
+    components: &Components<'_, I, O, P, W>,
+    listener_context: ItemListenerContext<'_>,
+    buffer: &ChunkBuffer<I, O>,
+    state: &mut ExecutionState,
+) -> Option<ChunkExecutionOutcome>
+where
+    I: Send + Sync,
+    O: Send + Sync,
+    P: ItemProcessor<I, O>,
+    W: ItemWriter<O>,
+{
+    for skip in &buffer.skips {
+        let failures = match (skip.phase, skip.slot, skip.output.as_ref()) {
+            (FaultPhase::Process, Some(index), _) => {
+                components
+                    .item_listeners
+                    .on_skip_in_process(&buffer.slots[index].item, skip.fault, listener_context)
+                    .await
+            }
+            (FaultPhase::Write, _, Some(output)) => {
+                components
+                    .item_listeners
+                    .on_skip_in_write(output, skip.fault, listener_context)
+                    .await
+            }
+            _ => {
+                components
+                    .item_listeners
+                    .on_skip_in_read(skip.fault, listener_context)
+                    .await
+            }
+        };
+        if let Some(first) = failures.first().copied() {
+            state.item_listener_failures.extend(failures);
+            return Some(item_listener_outcome(first.kind()));
+        }
+    }
+    None
+}
+
 /// Runs skip callbacks, clears resolved keys, and commits the chunk.
 async fn commit_attempt<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
@@ -3223,71 +3277,27 @@ where
     if let Some(outcome) =
         close_pending_retry(components, retry_context, &mut buffer.retry, state).await
     {
-        return match transaction.rollback().await {
-            Ok(()) => {
-                if scope.retry_stop.is_stop_requested() {
-                    AttemptResult::RolledBackStopped(outcome)
-                } else {
-                    AttemptResult::RolledBack(outcome)
-                }
+        return match rollback_attempt_with(transaction, outcome).await {
+            AttemptResult::RolledBack(outcome) if scope.retry_stop.is_stop_requested() => {
+                AttemptResult::RolledBackStopped(outcome)
             }
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
-            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
+            other => other,
         };
     }
     // Under `RollbackChunk`, a successful `after_retry` callback (or concurrent
     // stop) can request stop before commit; `FinishChunk` masks `scope.stop` so
     // open chunks still commit.
     if scope.stop.is_stop_requested() {
-        return match transaction.rollback().await {
-            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
-            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
-        };
+        return rollback_attempt_with(transaction, ChunkExecutionOutcome::Stopped).await;
     }
-    for skip in &buffer.skips {
-        let failures = match (skip.phase, skip.slot, skip.output.as_ref()) {
-            (FaultPhase::Process, Some(index), _) => {
-                components
-                    .item_listeners
-                    .on_skip_in_process(&buffer.slots[index].item, skip.fault, listener_context)
-                    .await
-            }
-            (FaultPhase::Write, _, Some(output)) => {
-                components
-                    .item_listeners
-                    .on_skip_in_write(output, skip.fault, listener_context)
-                    .await
-            }
-            _ => {
-                components
-                    .item_listeners
-                    .on_skip_in_read(skip.fault, listener_context)
-                    .await
-            }
-        };
-        if let Some(first) = failures.first().copied() {
-            state.item_listener_failures.extend(failures);
-            let outcome = item_listener_outcome(first.kind());
-            match transaction.rollback().await {
-                Ok(()) => {}
-                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
-                    return AttemptResult::Unknown;
-                }
-                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
-            }
-            return AttemptResult::RolledBack(outcome);
-        }
+    if let Some(outcome) = run_skip_callbacks(components, listener_context, buffer, state).await {
+        return rollback_attempt_with(transaction, outcome).await;
     }
     // Under `RollbackChunk`, a successful skip callback (or concurrent stop)
     // can request stop before commit; `FinishChunk` masks `scope.stop` so open
     // chunks still commit.
     if scope.stop.is_stop_requested() {
-        return match transaction.rollback().await {
-            Ok(()) => AttemptResult::RolledBack(ChunkExecutionOutcome::Stopped),
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
-            Err(_) => AttemptResult::RollbackFailed(Some(ChunkExecutionOutcome::Stopped)),
-        };
+        return rollback_attempt_with(transaction, ChunkExecutionOutcome::Stopped).await;
     }
 
     let read = ChunkCount::new(buffer.slots.len() as u64);
@@ -3298,15 +3308,11 @@ where
         processed,
         ChunkCount::new(outputs.filtered),
     ) else {
-        let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        match transaction.rollback().await {
-            Ok(()) => {}
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
-                return AttemptResult::Unknown;
-            }
-            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
-        }
-        return AttemptResult::RolledBack(outcome);
+        return rollback_attempt_with(
+            transaction,
+            ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+        )
+        .await;
     };
 
     let accepted = buffer.accepted_fault_progress();
@@ -3314,12 +3320,11 @@ where
     // Validate the local counter before the irreversible commit. An overflow
     // must not fabricate a rollback after a successful commit.
     let Ok(next_skips) = state.skip_counts.checked_add(accepted.skips()) else {
-        let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        return match transaction.rollback().await {
-            Ok(()) => AttemptResult::RolledBack(outcome),
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
-            Err(_) => AttemptResult::RollbackFailed(Some(outcome)),
-        };
+        return rollback_attempt_with(
+            transaction,
+            ChunkExecutionOutcome::Failed(ChunkFailure::Count),
+        )
+        .await;
     };
     match transaction
         .commit_with_component_state(counts, accepted, component_state)
@@ -3335,15 +3340,11 @@ where
         Err(
             ChunkTransactionError::NotCommitted | ChunkTransactionError::ComponentStateUnsupported,
         ) => {
-            let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::TransactionCommit);
-            match transaction.rollback().await {
-                Ok(()) => {}
-                Err(ChunkTransactionError::CommitOutcomeUnknown) => {
-                    return AttemptResult::Unknown;
-                }
-                Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
-            }
-            AttemptResult::RolledBack(outcome)
+            rollback_attempt_with(
+                transaction,
+                ChunkExecutionOutcome::Failed(ChunkFailure::TransactionCommit),
+            )
+            .await
         }
         Err(ChunkTransactionError::CommitOutcomeUnknown) => AttemptResult::Unknown,
     }
@@ -4146,7 +4147,6 @@ impl Drop for CompletionPolicyAttempt<'_> {
 mod tests {
     use std::cell::Cell;
     use std::num::NonZeroU64;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::{
@@ -4180,31 +4180,38 @@ mod tests {
     }
 
     #[allow(clippy::unwrap_used, reason = "test fixtures are static valid values")]
-    fn sample_descriptor(phase: FaultPhase, id: u64) -> FaultDescriptor {
-        FaultDescriptor::new(
+    fn sample_skip(
+        phase: FaultPhase,
+        id: u64,
+        disposition: RollbackDisposition,
+        slot: Option<usize>,
+    ) -> PendingSkip<i32> {
+        let fault = FaultDescriptor::new(
             phase,
             FailureSummary::new(FailureCategory::UserComponent, FailureId::new(id).unwrap()),
             RetryOrdinal::INITIAL,
             SkipCounts::ZERO,
             true,
             ChunkDeliveryMode::AtomicSameResource,
-        )
+        );
+        PendingSkip {
+            phase,
+            fault,
+            disposition,
+            slot,
+            output: None,
+        }
     }
 
     #[test]
     fn chunk_buffer_running_totals_and_read_progress_are_checked() {
         let mut buffer: ChunkBuffer<i32, i32> = ChunkBuffer::new(0, [0; 32]);
+        let css = RollbackDisposition::CommitSafeSkip;
         assert_eq!(buffer.read_progress(), 0);
         assert_eq!(buffer.accepted_fault_progress(), ChunkFaultProgress::NONE);
 
         assert_eq!(
-            buffer.record_pending_skip(PendingSkip {
-                phase: FaultPhase::Read,
-                fault: sample_descriptor(FaultPhase::Read, 1),
-                disposition: RollbackDisposition::CommitSafeSkip,
-                slot: None,
-                output: None,
-            }),
+            buffer.record_pending_skip(sample_skip(FaultPhase::Read, 1, css, None)),
             Ok(())
         );
         assert_eq!(buffer.read_progress(), 1);
@@ -4222,13 +4229,12 @@ mod tests {
             skipped: false,
         });
         assert_eq!(
-            buffer.record_pending_skip(PendingSkip {
-                phase: FaultPhase::Process,
-                fault: sample_descriptor(FaultPhase::Process, 2),
-                disposition: RollbackDisposition::Rollback,
-                slot: Some(0),
-                output: None,
-            }),
+            buffer.record_pending_skip(sample_skip(
+                FaultPhase::Process,
+                2,
+                RollbackDisposition::Rollback,
+                Some(0),
+            )),
             Ok(())
         );
         assert_eq!(buffer.read_progress(), 2);
@@ -4241,13 +4247,7 @@ mod tests {
         buffer.pending_skips = SkipCounts::new(u64::MAX, 0, 0);
         let len_before = buffer.skips.len();
         assert_eq!(
-            buffer.record_pending_skip(PendingSkip {
-                phase: FaultPhase::Read,
-                fault: sample_descriptor(FaultPhase::Read, 3),
-                disposition: RollbackDisposition::CommitSafeSkip,
-                slot: None,
-                output: None,
-            }),
+            buffer.record_pending_skip(sample_skip(FaultPhase::Read, 3, css, None)),
             Err(ChunkFailure::Count)
         );
         assert_eq!(buffer.skips.len(), len_before);
@@ -4260,13 +4260,7 @@ mod tests {
         buffer.pending_skips = SkipCounts::ZERO;
         buffer.pending_no_rollbacks = u64::MAX;
         assert_eq!(
-            buffer.record_pending_skip(PendingSkip {
-                phase: FaultPhase::Read,
-                fault: sample_descriptor(FaultPhase::Read, 4),
-                disposition: RollbackDisposition::CommitSafeSkip,
-                slot: None,
-                output: None,
-            }),
+            buffer.record_pending_skip(sample_skip(FaultPhase::Read, 4, css, None)),
             Err(ChunkFailure::Count)
         );
         assert_eq!(buffer.skips.len(), len_before);
@@ -4300,28 +4294,26 @@ mod tests {
         }
     }
 
-    struct IdentityProcessor;
-
-    impl ItemProcessor<i32, i32> for IdentityProcessor {
-        fn process(
-            &self,
-            item: &i32,
-            _ctx: ProcessContext<'_>,
-        ) -> impl std::future::Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send
-        {
-            std::future::ready(Ok(ProcessOutcome::Item(*item)))
-        }
+    struct VecWriter {
+        batches: Arc<Mutex<Vec<Vec<i32>>>>,
+        fail_item: Option<i32>,
     }
-
-    struct VecWriter(Arc<Mutex<Vec<Vec<i32>>>>);
 
     impl ItemWriter<i32> for VecWriter {
         fn write(
             &self,
             items: &[i32],
-            _ctx: WriteContext<'_>,
+            _: WriteContext<'_>,
         ) -> impl std::future::Future<Output = Result<WriteOutcome, WriterError>> + Send {
-            self.0
+            if let Some(bad) = self.fail_item
+                && let Some(pos) = items.iter().position(|v| *v == bad)
+            {
+                return std::future::ready(Err(WriterError::with_category(
+                    FailureCategory::UserComponent,
+                )
+                .with_rolled_back_output(pos)));
+            }
+            self.batches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(items.to_vec());
@@ -4334,19 +4326,18 @@ mod tests {
     impl BusinessTransaction for NoopBiz {
         fn execute<'a>(
             &'a mut self,
-            _statement: BusinessStatement<'a>,
+            _: BusinessStatement<'a>,
         ) -> BoxFuture<'a, Result<BusinessWriteResult, BusinessTransactionError>> {
             Box::pin(async { Ok(BusinessWriteResult::new(1)) })
         }
     }
 
-    struct CountingTx {
+    struct TestTx {
         enlisted: bool,
         biz: NoopBiz,
-        commits: Arc<AtomicUsize>,
     }
 
-    impl ChunkTransaction for CountingTx {
+    impl ChunkTransaction for TestTx {
         fn business_transaction(&mut self) -> Option<&mut dyn BusinessTransaction> {
             self.enlisted
                 .then_some(&mut self.biz as &mut dyn BusinessTransaction)
@@ -4355,24 +4346,20 @@ mod tests {
         #[allow(clippy::unwrap_used, reason = "test fixtures are static valid json")]
         fn commit(
             &mut self,
-            _counts: ChunkCounts,
-            _fault: ChunkFaultProgress,
+            _: ChunkCounts,
+            _: ChunkFaultProgress,
         ) -> BoxFuture<'_, Result<ChunkCommitReceipt, ChunkTransactionError>> {
-            let n = self.commits.fetch_add(1, Ordering::SeqCst) + 1;
-            let checkpoint = Checkpoint::from_json(
-                format!(
-                    r#"{{"format":"oxide-batch.checkpoint","format_version":1,"schema":"test.pos","schema_version":1,"payload":{{"n":{n}}}}}"#
-                )
-                .as_bytes(),
+            let cp = Checkpoint::from_json(
+                br#"{"format":"oxide-batch.checkpoint","format_version":1,"schema":"test.pos","schema_version":1,"payload":{"n":1}}"#,
                 StateLimits::default(),
             )
             .unwrap();
-            let context = ExecutionContext::from_json(
+            let ctx = ExecutionContext::from_json(
                 br#"{"format":"oxide-batch.execution-context","format_version":1,"schema":"test.ctx","schema_version":1,"payload":{}}"#,
                 StateLimits::default(),
             )
             .unwrap();
-            Box::pin(async move { Ok(ChunkCommitReceipt::new(checkpoint, context)) })
+            Box::pin(async move { Ok(ChunkCommitReceipt::new(cp, ctx)) })
         }
 
         fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
@@ -4380,19 +4367,15 @@ mod tests {
         }
     }
 
-    struct CountingTxManager {
-        enlisted: bool,
-        commits: Arc<AtomicUsize>,
-    }
+    struct TestTxManager(bool);
 
-    impl ChunkTransactionManager for CountingTxManager {
+    impl ChunkTransactionManager for TestTxManager {
         fn begin(
             &self,
         ) -> BoxFuture<'_, Result<Box<dyn ChunkTransaction + '_>, ChunkTransactionError>> {
-            let tx = CountingTx {
-                enlisted: self.enlisted,
+            let tx = TestTx {
+                enlisted: self.0,
                 biz: NoopBiz,
-                commits: Arc::clone(&self.commits),
             };
             Box::pin(async move { Ok(Box::new(tx) as Box<dyn ChunkTransaction>) })
         }
@@ -4403,7 +4386,7 @@ mod tests {
     impl ChunkCompletion for AckCompletion {
         fn after_commit<'a>(
             &'a self,
-            _ctx: ChunkCompletionContext<'a>,
+            _: ChunkCompletionContext<'a>,
         ) -> BoxFuture<'a, Result<ChunkCompletionOutcome, ChunkCompletionError>> {
             Box::pin(async { Ok(ChunkCompletionOutcome::Acknowledged) })
         }
@@ -4412,13 +4395,63 @@ mod tests {
     struct InstantSleeper;
 
     impl BackoffSleeper for InstantSleeper {
-        fn sleep<'a>(
-            &'a self,
-            _duration: Duration,
-            _stop: &'a StopToken,
-        ) -> BoxFuture<'a, BackoffOutcome> {
+        fn sleep<'a>(&'a self, _: Duration, _: &'a StopToken) -> BoxFuture<'a, BackoffOutcome> {
             Box::pin(async { BackoffOutcome::Elapsed })
         }
+    }
+
+    #[allow(clippy::unwrap_used, reason = "test constructs static valid fixtures")]
+    fn skip_runtime_for(
+        phases: &[FaultPhase],
+        disposition: RollbackDisposition,
+        skip_limit: u64,
+    ) -> FaultRuntime {
+        let delivery = if disposition == RollbackDisposition::CommitSafeSkip {
+            ChunkDeliveryMode::AtomicSameResource
+        } else {
+            ChunkDeliveryMode::AtLeastOnce
+        };
+        let rules: Vec<_> = phases
+            .iter()
+            .map(|&phase| {
+                FaultRule::new(
+                    phase,
+                    FailureCategory::UserComponent,
+                    FaultAction::skip(disposition),
+                )
+                .unwrap()
+            })
+            .collect();
+        let classifier =
+            FaultClassifier::new(ClassifierRevision::new("bound_757_v1").unwrap(), rules).unwrap();
+        let policy = FaultPolicy::new(
+            classifier,
+            RetryLimit::NONE,
+            RetryStateLimit::new(16).unwrap(),
+            SkipLimit::new(skip_limit),
+            BackoffPolicy::none(),
+        )
+        .unwrap();
+        FaultRuntime::new(
+            policy,
+            Arc::new(InstantSleeper),
+            Arc::new(InMemoryFaultState::new(RetryStateLimit::new(16).unwrap())),
+            delivery,
+        )
+        .unwrap()
+    }
+
+    #[allow(clippy::unwrap_used, reason = "test constructs static valid fixtures")]
+    fn test_correlation(job: &str, step: &str) -> ExecutionCorrelation {
+        ExecutionCorrelation::new(
+            JobName::new(job).unwrap(),
+            JobInstanceId::new(1).unwrap(),
+            JobExecutionId::new(1).unwrap(),
+            ExecutionAttempt::new(NonZeroU64::MIN),
+            StepName::new(step).unwrap(),
+            StepExecutionId::new(1).unwrap(),
+            ExecutionAttempt::new(NonZeroU64::MIN),
+        )
     }
 
     #[test]
@@ -4433,37 +4466,6 @@ mod tests {
                 for skips in [256_usize, 512_usize] {
                     reset_pending_skip_peaks();
                     let batches = Arc::new(Mutex::new(Vec::new()));
-                    let commits = Arc::new(AtomicUsize::new(0));
-                    let delivery = if disposition == RollbackDisposition::CommitSafeSkip {
-                        ChunkDeliveryMode::AtomicSameResource
-                    } else {
-                        ChunkDeliveryMode::AtLeastOnce
-                    };
-                    let classifier = FaultClassifier::new(
-                        ClassifierRevision::new("bound_757_v1").unwrap(),
-                        [FaultRule::new(
-                            FaultPhase::Read,
-                            FailureCategory::UserComponent,
-                            FaultAction::skip(disposition),
-                        )
-                        .unwrap()],
-                    )
-                    .unwrap();
-                    let policy = FaultPolicy::new(
-                        classifier,
-                        RetryLimit::NONE,
-                        RetryStateLimit::new(16).unwrap(),
-                        SkipLimit::new((skips * 2) as u64),
-                        BackoffPolicy::none(),
-                    )
-                    .unwrap();
-                    let runtime = FaultRuntime::new(
-                        policy,
-                        Arc::new(InstantSleeper),
-                        Arc::new(InMemoryFaultState::new(RetryStateLimit::new(16).unwrap())),
-                        delivery,
-                    )
-                    .unwrap();
                     let mut step = ChunkStep::new(
                         StepName::new("bounded_read_skips").unwrap(),
                         ChunkSize::new(chunk_size_val).unwrap(),
@@ -4472,27 +4474,24 @@ mod tests {
                             items: vec![42],
                             next: 0,
                         },
-                        IdentityProcessor,
-                        VecWriter(Arc::clone(&batches)),
-                        Arc::new(CountingTxManager {
-                            enlisted: disposition == RollbackDisposition::CommitSafeSkip,
-                            commits: Arc::clone(&commits),
-                        }),
+                        crate::item_components::basic::IdentityProcessor,
+                        VecWriter {
+                            batches: Arc::clone(&batches),
+                            fail_item: None,
+                        },
+                        Arc::new(TestTxManager(
+                            disposition == RollbackDisposition::CommitSafeSkip,
+                        )),
                         Arc::new(AckCompletion),
                     )
-                    .with_fault_runtime(runtime);
-                    let correlation = ExecutionCorrelation::new(
-                        JobName::new("job_757").unwrap(),
-                        JobInstanceId::new(1).unwrap(),
-                        JobExecutionId::new(1).unwrap(),
-                        ExecutionAttempt::new(NonZeroU64::MIN),
-                        StepName::new("bounded_read_skips").unwrap(),
-                        StepExecutionId::new(1).unwrap(),
-                        ExecutionAttempt::new(NonZeroU64::MIN),
-                    );
+                    .with_fault_runtime(skip_runtime_for(
+                        &[FaultPhase::Read],
+                        disposition,
+                        (skips * 2) as u64,
+                    ));
+                    let corr = test_correlation("job_757", "bounded_read_skips");
                     let (_source, stop_token) = StopSource::new();
-                    let report =
-                        futures_executor::block_on(step.execute(&correlation, &stop_token));
+                    let report = futures_executor::block_on(step.execute(&corr, &stop_token));
                     let (peak_len, peak_cap) = pending_skip_peaks();
 
                     assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);
@@ -4524,88 +4523,23 @@ mod tests {
             fn process(
                 &self,
                 item: &i32,
-                _ctx: ProcessContext<'_>,
+                _: ProcessContext<'_>,
             ) -> impl std::future::Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send
             {
-                let res = if *item == 2 {
+                std::future::ready(if *item == 2 {
                     Err(ProcessorError::with_category(
                         FailureCategory::UserComponent,
                     ))
                 } else {
                     Ok(ProcessOutcome::Item(*item))
-                };
-                std::future::ready(res)
-            }
-        }
-
-        struct MixedWriter(Arc<Mutex<Vec<Vec<i32>>>>);
-        impl ItemWriter<i32> for MixedWriter {
-            fn write(
-                &self,
-                items: &[i32],
-                _ctx: WriteContext<'_>,
-            ) -> impl std::future::Future<Output = Result<WriteOutcome, WriterError>> + Send
-            {
-                if let Some(pos) = items.iter().position(|v| *v == 3) {
-                    return std::future::ready(Err(WriterError::with_category(
-                        FailureCategory::UserComponent,
-                    )
-                    .with_rolled_back_output(pos)));
-                }
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(items.to_vec());
-                std::future::ready(Ok(WriteOutcome::Written))
+                })
             }
         }
 
         // ChunkSize = 4 with 1 read skip + 3 items (item 2 process-skipped, item 3
         // write-skipped, item 1 written): total skips = 3 <= ChunkSize(4).
-        // Even if every buffered slot is skipped, `read_skips + process_skips +
-        // write_skips <= read_skips + slots.len() <= ChunkSize`.
         reset_pending_skip_peaks();
         let batches = Arc::new(Mutex::new(Vec::new()));
-        let commits = Arc::new(AtomicUsize::new(0));
-        let classifier = FaultClassifier::new(
-            ClassifierRevision::new("mixed_757_v1").unwrap(),
-            [
-                FaultRule::new(
-                    FaultPhase::Read,
-                    FailureCategory::UserComponent,
-                    FaultAction::skip(RollbackDisposition::Rollback),
-                )
-                .unwrap(),
-                FaultRule::new(
-                    FaultPhase::Process,
-                    FailureCategory::UserComponent,
-                    FaultAction::skip(RollbackDisposition::Rollback),
-                )
-                .unwrap(),
-                FaultRule::new(
-                    FaultPhase::Write,
-                    FailureCategory::UserComponent,
-                    FaultAction::skip(RollbackDisposition::Rollback),
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        let policy = FaultPolicy::new(
-            classifier,
-            RetryLimit::NONE,
-            RetryStateLimit::new(16).unwrap(),
-            SkipLimit::new(10),
-            BackoffPolicy::none(),
-        )
-        .unwrap();
-        let runtime = FaultRuntime::new(
-            policy,
-            Arc::new(InstantSleeper),
-            Arc::new(InMemoryFaultState::new(RetryStateLimit::new(16).unwrap())),
-            ChunkDeliveryMode::AtLeastOnce,
-        )
-        .unwrap();
         let mut step = ChunkStep::new(
             StepName::new("mixed_skip_bound").unwrap(),
             ChunkSize::new(4).unwrap(),
@@ -4615,25 +4549,21 @@ mod tests {
                 next: 0,
             },
             MixedProcessor,
-            MixedWriter(Arc::clone(&batches)),
-            Arc::new(CountingTxManager {
-                enlisted: false,
-                commits,
-            }),
+            VecWriter {
+                batches: Arc::clone(&batches),
+                fail_item: Some(3),
+            },
+            Arc::new(TestTxManager(false)),
             Arc::new(AckCompletion),
         )
-        .with_fault_runtime(runtime);
-        let correlation = ExecutionCorrelation::new(
-            JobName::new("job_mixed_757").unwrap(),
-            JobInstanceId::new(1).unwrap(),
-            JobExecutionId::new(1).unwrap(),
-            ExecutionAttempt::new(NonZeroU64::MIN),
-            StepName::new("mixed_skip_bound").unwrap(),
-            StepExecutionId::new(1).unwrap(),
-            ExecutionAttempt::new(NonZeroU64::MIN),
-        );
+        .with_fault_runtime(skip_runtime_for(
+            &[FaultPhase::Read, FaultPhase::Process, FaultPhase::Write],
+            RollbackDisposition::Rollback,
+            10,
+        ));
+        let corr = test_correlation("job_mixed_757", "mixed_skip_bound");
         let (_source, stop_token) = StopSource::new();
-        let report = futures_executor::block_on(step.execute(&correlation, &stop_token));
+        let report = futures_executor::block_on(step.execute(&corr, &stop_token));
         let (peak_len, _peak_cap) = pending_skip_peaks();
 
         assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);

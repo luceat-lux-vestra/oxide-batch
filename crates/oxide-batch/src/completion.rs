@@ -1739,23 +1739,33 @@ mod tests {
         );
     }
 
+    #[allow(
+        clippy::unwrap_used,
+        reason = "test drives a controlled adaptive policy"
+    )]
+    fn test_adaptive_policy(
+        id: &str,
+        min: u32,
+        max: u32,
+    ) -> (Arc<ManualClock>, Arc<AdaptiveCompletionPolicy>) {
+        let clock = Arc::new(ManualClock::new(SystemTime::UNIX_EPOCH));
+        let policy = AdaptiveCompletionPolicy::new(
+            ComponentStreamIdentity::new(id).unwrap(),
+            AdaptiveBounds::new(ChunkSize::new(min).unwrap(), ChunkSize::new(max).unwrap())
+                .unwrap(),
+            ChunkTimeThreshold::new(Duration::from_secs(1)).unwrap(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        (clock, policy)
+    }
+
     #[test]
     #[allow(
         clippy::unwrap_used,
         reason = "test drives a controlled adaptive policy"
     )]
     fn adaptive_zero_item_commit_preserves_confirmed_and_persisted_target() {
-        let identity = ComponentStreamIdentity::new("test.adaptive.zero-item").unwrap();
-        let bounds =
-            AdaptiveBounds::new(ChunkSize::new(1).unwrap(), ChunkSize::new(100).unwrap()).unwrap();
-        let target_duration = ChunkTimeThreshold::new(Duration::from_secs(1)).unwrap();
-        let clock = Arc::new(ManualClock::new(SystemTime::UNIX_EPOCH));
-        let policy = AdaptiveCompletionPolicy::new(
-            identity,
-            bounds,
-            target_duration,
-            Arc::clone(&clock) as Arc<dyn Clock>,
-        );
+        let (clock, policy) = test_adaptive_policy("test.adaptive.zero-item", 1, 100);
         let (_source, stop) = crate::StopSource::new();
         let initial = policy.current_target();
 
@@ -1778,9 +1788,7 @@ mod tests {
         let after_growth = policy.current_target();
         assert_eq!(after_growth, decode_target(&grown));
 
-        // Commit-scoped context keeps zero-item and item-bearing updates isolated:
-        // interleaving an item-bearing update before a zero-item update on the same
-        // instance cannot clear the zero-item commit's suppression.
+        // Commit-scoped context keeps zero-item and item-bearing updates isolated.
         policy.begin_chunk();
         clock.advance(Duration::from_millis(1));
         let interleaved_item = futures_executor::block_on(policy.update(item_ctx)).unwrap();
@@ -1797,17 +1805,7 @@ mod tests {
         reason = "test drives a controlled composite adaptive policy"
     )]
     fn composite_stream_preserves_commit_items_for_nested_adaptive_policy() {
-        let identity = ComponentStreamIdentity::new("test.adaptive.composite-zero").unwrap();
-        let bounds =
-            AdaptiveBounds::new(ChunkSize::new(2).unwrap(), ChunkSize::new(64).unwrap()).unwrap();
-        let target_duration = ChunkTimeThreshold::new(Duration::from_secs(1)).unwrap();
-        let clock = Arc::new(ManualClock::new(SystemTime::UNIX_EPOCH));
-        let adaptive = AdaptiveCompletionPolicy::new(
-            identity,
-            bounds,
-            target_duration,
-            Arc::clone(&clock) as Arc<dyn Clock>,
-        );
+        let (clock, adaptive) = test_adaptive_policy("test.adaptive.composite-zero", 2, 64);
         let composite = CompositeCompletionPolicy::new(
             CompositeMode::Any,
             vec![Arc::clone(&adaptive) as Arc<dyn CompletionPolicy>],
