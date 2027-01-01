@@ -262,13 +262,19 @@ pending skip entries across all three phases stay strictly bounded to at most
   so instantaneous skip-only flushes preserve both the in-memory confirmed
   target and its persisted `ComponentStateEnvelope`;
 - durable progress inheritance (`InheritedStepProgress::read_ordinal`) remains
-  anchored to committed read items; `ItemStream`-backed readers (such as
-  `DelimitedReader` and `JsonLinesReader`) commit their advanced byte/record
-  position atomically with each skip-only chunk so restart resumes past already
-  committed skips without re-reading them or re-spending `SkipLimit`.
-  Applications using a custom state provider without an `ItemStream` must
-  advance reader checkpoint state independently so restart does not re-read
-  inputs already committed in a skip-only chunk.
+  anchored to committed read items; for read failures that actually advance the
+  reader's persisted position, `ItemStream`-backed readers (such as
+  `JsonLinesReader` and `DelimitedReader` on data records) commit their
+  advanced byte/record position atomically with each skip-only chunk so restart
+  resumes past already committed skips without re-reading them or re-spending
+  `SkipLimit`. Malformed header rows in `DelimitedReader` with headers enabled
+  are an explicit exception: header parsing runs from byte `0` before seeking
+  and does not advance the persisted position on failure, so a skipped
+  malformed header can be re-encountered on restart and re-consume `SkipLimit`
+  unless handled as a fatal/non-skippable error or resolved in the reader
+  itself. Applications using a custom state provider without an `ItemStream`
+  must advance reader checkpoint state independently so restart does not
+  re-read inputs already committed in a skip-only chunk.
 
 The policy and durable state store phase, category, ordinals, and digests only.
 They do not store failed items, record keys, error messages, or source chains.
