@@ -50,6 +50,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 const DEFAULT_OUTPUT: &str = "target/p005-measurements/p-005-read-skip.json";
+const OUTPUT_ENV_VAR: &str = "OXIDEBATCH_P005_MEASUREMENT_OUT";
 const CHUNK_SIZE_U32: u32 = 4;
 const TRAILING_ITEM: i64 = 42;
 const PEAK_LIVE_HEAP_TOLERANCE_BYTES: i64 = 4096;
@@ -496,10 +497,18 @@ fn llvm_version() -> Option<String> {
 }
 
 fn resident_kib() -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        let statm = fs::read_to_string("/proc/self/statm").ok()?;
-        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(resident_pages.saturating_mul(4));
+    if cfg!(target_os = "linux")
+        && let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(kib) = status.lines().find_map(|line| {
+            let mut fields = line.strip_prefix("VmRSS:")?.split_whitespace();
+            let value: u64 = fields.next()?.parse().ok()?;
+            match fields.next() {
+                Some("kB") => Some(value),
+                _ => None,
+            }
+        })
+    {
+        return Some(kib);
     }
     let pid = std::process::id().to_string();
     let output = command("ps", &["-o", "rss=", "-p", &pid])?;
@@ -575,8 +584,7 @@ fn environment_json() -> Value {
 
 fn output_path() -> PathBuf {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let configured =
-        env::var("OXIDEBATCH_P005_MEASUREMENT_OUT").unwrap_or_else(|_| DEFAULT_OUTPUT.to_owned());
+    let configured = env::var(OUTPUT_ENV_VAR).unwrap_or_else(|_| DEFAULT_OUTPUT.to_owned());
     let path = PathBuf::from(configured);
     if path.is_absolute() {
         path

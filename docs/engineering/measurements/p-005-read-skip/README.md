@@ -38,8 +38,11 @@ and fault-accounting overhead from external database/storage I/O).
   latency from `24,544 µs` to `2,524 µs` (`9.72x` faster).
 - **Constant peak live heap:** Peak live heap bytes sampled during
   `ItemReader::read` grew linearly with `S` on baseline (`24,747 B` →
-  `362,667 B`, `14.65x`) and stayed constant at `2,475 B` (`Δ0 B`, `146.5x`
-  smaller at `S = 4096`) on fixed for both `CommitSafeSkip` and `Rollback`.
+  `362,667 B`, `14.65x` for `CommitSafeSkip` through `S = 4096`; `24,747 B`
+  → `47,275 B`, `1.91x` for `Rollback` through `S = 512`) and stayed
+  constant at `2,475 B` (`Δ0 B`) on fixed for both dispositions (`146.5x`
+  smaller at `S = 4096` for `CommitSafeSkip`, `19.1x` smaller at `S = 512`
+  for `Rollback`).
 - **Bounded-chunk trade-off disclosed:** Committing bounded `ChunkSize(4)` skip
   chunks increases cumulative per-run transaction/allocator churn (`65`..`1025`
   short-lived chunks instead of `1` unbounded chunk), which is expected and
