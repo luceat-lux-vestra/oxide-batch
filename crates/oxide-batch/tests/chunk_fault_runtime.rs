@@ -6410,3 +6410,398 @@ fn adaptive_completion_policy_ignores_zero_item_read_skip_chunks() {
         }
     }
 }
+
+#[tokio::test]
+async fn item_stream_reader_restart_after_skip_only_commits_preserves_progress_without_rereading() {
+    use std::io::Cursor;
+
+    use oxide_batch::item_components::{IdentityProcessor, JsonLinesFormat, jsonl_reader};
+    use oxide_batch::{ComponentStateEnvelope, ComponentStreamIdentity};
+
+    #[derive(Default)]
+    struct RestartStore {
+        committed_read: u64,
+        committed_skips: SkipCounts,
+        committed_no_rollbacks: u64,
+        envelopes: Vec<ComponentStateEnvelope>,
+        commit_attempts: usize,
+        fail_on_commit: Option<usize>,
+    }
+
+    struct RestartableStreamTransactions {
+        store: Arc<Mutex<RestartStore>>,
+    }
+
+    impl ChunkTransactionManager for RestartableStreamTransactions {
+        fn begin(
+            &self,
+        ) -> BoxFuture<'_, Result<Box<dyn ChunkTransaction + '_>, ChunkTransactionError>> {
+            let tx = RestartableStreamTx {
+                biz: NoopBusiness,
+                store: Arc::clone(&self.store),
+            };
+            Box::pin(async move { Ok(Box::new(tx) as Box<dyn ChunkTransaction>) })
+        }
+
+        fn inherited_progress(
+            &self,
+            _context: ChunkTransactionContext,
+        ) -> BoxFuture<'_, Result<InheritedStepProgress, ChunkTransactionError>> {
+            let store = self.store.lock().expect("restart store lock");
+            let progress = InheritedStepProgress::new(
+                store.committed_read,
+                receipt().checkpoint().generation_digest(),
+                FaultProgress::new(
+                    RetryCounts::ZERO,
+                    store.committed_skips,
+                    0,
+                    store.committed_no_rollbacks,
+                ),
+            );
+            Box::pin(async move { Ok(progress) })
+        }
+
+        fn inherited_component_state(
+            &self,
+            _context: ChunkTransactionContext,
+        ) -> BoxFuture<'_, Result<Vec<ComponentStateEnvelope>, ChunkTransactionError>> {
+            let envelopes = self
+                .store
+                .lock()
+                .expect("restart store lock")
+                .envelopes
+                .clone();
+            Box::pin(async move { Ok(envelopes) })
+        }
+    }
+
+    struct RestartableStreamTx {
+        biz: NoopBusiness,
+        store: Arc<Mutex<RestartStore>>,
+    }
+
+    impl ChunkTransaction for RestartableStreamTx {
+        fn business_transaction(&mut self) -> Option<&mut dyn BusinessTransaction> {
+            Some(&mut self.biz)
+        }
+
+        fn commit(
+            &mut self,
+            counts: ChunkCounts,
+            fault: ChunkFaultProgress,
+        ) -> BoxFuture<'_, Result<ChunkCommitReceipt, ChunkTransactionError>> {
+            self.commit_with_component_state(counts, fault, &[])
+        }
+
+        fn commit_with_component_state<'a>(
+            &'a mut self,
+            counts: ChunkCounts,
+            fault: ChunkFaultProgress,
+            component_state: &'a [ComponentStateEnvelope],
+        ) -> BoxFuture<'a, Result<ChunkCommitReceipt, ChunkTransactionError>> {
+            let mut store = self.store.lock().expect("restart store lock");
+            store.commit_attempts += 1;
+            if store.fail_on_commit == Some(store.commit_attempts) {
+                return Box::pin(async { Err(ChunkTransactionError::NotCommitted) });
+            }
+            store.committed_read += counts.read().get();
+            store.committed_skips = store
+                .committed_skips
+                .checked_add(fault.skips())
+                .expect("skip counts do not overflow");
+            store.committed_no_rollbacks += fault.no_rollbacks();
+            store.envelopes = component_state.to_vec();
+            Box::pin(async { Ok(receipt()) })
+        }
+
+        fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct JsonSinkWriter(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl ItemWriter<serde_json::Value> for JsonSinkWriter {
+        async fn write(
+            &self,
+            items: &[serde_json::Value],
+            _context: WriteContext<'_>,
+        ) -> Result<WriteOutcome, WriterError> {
+            std::future::ready(()).await;
+            self.0
+                .lock()
+                .expect("json sink lock")
+                .extend(items.iter().cloned());
+            Ok(WriteOutcome::Written)
+        }
+    }
+
+    let raw_input = b"bad1\nbad2\nbad3\nbad4\n10\n20\n".to_vec();
+    let stream_id = ComponentStreamIdentity::new("fault_test.jsonl_skip_restart")
+        .expect("static stream id is valid");
+    let store = Arc::new(Mutex::new(RestartStore {
+        fail_on_commit: Some(3),
+        ..RestartStore::default()
+    }));
+    let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let generator = DeterministicIds::new(NonZeroU64::MIN);
+    let repository =
+        InMemoryJobRepository::new(Arc::new(clock.clone()), Arc::new(generator.clone()));
+    let launcher = JobLauncher::new(&repository, &clock, &generator);
+
+    let build_job = |written: Arc<Mutex<Vec<serde_json::Value>>>| {
+        let (reader, stream, contract) = jsonl_reader::<serde_json::Value, _>(
+            Cursor::new(raw_input.clone()),
+            JsonLinesFormat::new(),
+            stream_id.clone(),
+        );
+        let step = ChunkStep::new(
+            step_name(),
+            chunk_size(2),
+            reader,
+            IdentityProcessor,
+            JsonSinkWriter(written),
+            Arc::new(RestartableStreamTransactions {
+                store: Arc::clone(&store),
+            }),
+            Arc::new(Completion),
+        )
+        .with_item_stream(stream_id.clone(), stream, contract)
+        .with_fault_runtime(runtime(
+            policy(
+                [rule(
+                    FaultPhase::Read,
+                    FailureCategory::UserComponent,
+                    FaultAction::skip(RollbackDisposition::CommitSafeSkip),
+                )],
+                0,
+                4,
+                BackoffPolicy::none(),
+            ),
+            Arc::new(RecordingSleeper::new()),
+            ChunkDeliveryMode::AtomicSameResource,
+        ));
+        let revisions = chunk_revisions(ChunkDeliveryMode::AtomicSameResource)
+            .with_stream_revision(
+                stream_id.clone(),
+                ComponentRevision::new("jsonl-stream-v1").expect("valid stream revision"),
+            );
+        ChunkJob::new(
+            JobName::new("jsonl_skip_restart_job").expect("static job name"),
+            step,
+            DefinitionRevision::new("test-v1").expect("static revision"),
+            &revisions,
+        )
+        .expect("valid chunk job")
+    };
+
+    // Attempt 1: two 0-item skip-only chunks commit (bad1..bad4 -> 4 skips, read=0),
+    // advancing the ItemStream byte offset; chunk 3 (10, 20) fails commit.
+    let attempt1_written = Arc::new(Mutex::new(Vec::new()));
+    let mut job1 = build_job(Arc::clone(&attempt1_written));
+    let (_src1, stop1) = StopSource::new();
+    let launch1 = launcher
+        .launch_chunk(&mut job1, &JobParameters::new(), &stop1)
+        .await
+        .expect("attempt 1 launch");
+    let report1 = launch1.chunk().expect("attempt 1 chunk report");
+    assert_eq!(
+        report1.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::TransactionCommit)
+    );
+    assert_eq!(report1.committed_chunks().get(), 2);
+    assert_eq!(report1.committed_counts().read().get(), 0);
+    assert_eq!(report1.skip_counts().read(), 4);
+
+    // Clear the commit fault and restart with a fresh reader over the same input
+    // while inheriting read_ordinal == 0, skip_counts.read == 4 (at SkipLimit(4)),
+    // and the committed ItemStream envelope.
+    {
+        let mut guard = store.lock().expect("restart store lock");
+        assert_eq!(guard.committed_read, 0);
+        assert_eq!(guard.committed_skips.read(), 4);
+        assert_eq!(guard.envelopes.len(), 1);
+        guard.fail_on_commit = None;
+    }
+
+    let attempt2_written = Arc::new(Mutex::new(Vec::new()));
+    let mut job2 = build_job(Arc::clone(&attempt2_written));
+    let (_src2, stop2) = StopSource::new();
+    let launch2 = launcher
+        .launch_chunk(&mut job2, &JobParameters::new(), &stop2)
+        .await
+        .expect("attempt 2 restart launch");
+    let report2 = launch2.chunk().expect("attempt 2 chunk report");
+    assert_eq!(
+        report2.outcome(),
+        ChunkExecutionOutcome::Completed,
+        "restart must resume past committed skip-only chunks without re-spending SkipLimit(4)"
+    );
+    assert_eq!(report2.committed_chunks().get(), 1);
+    assert_eq!(report2.committed_counts().read().get(), 2);
+    assert_eq!(report2.skip_counts().read(), 4);
+    assert_eq!(
+        *attempt2_written.lock().expect("attempt2 sink lock"),
+        vec![serde_json::json!(10), serde_json::json!(20)]
+    );
+}
+
+#[test]
+fn completion_policy_panic_during_read_skip_chunk_is_contained() {
+    use oxide_batch::{ChunkAttemptOutcome, ChunkCount, CompletionPolicy};
+
+    #[derive(Clone, Copy)]
+    enum PanicAt {
+        Begin,
+        IsComplete,
+        EndOnCommit,
+    }
+
+    struct PanickingPolicy(PanicAt);
+
+    impl CompletionPolicy for PanickingPolicy {
+        fn begin_chunk(&self) {
+            assert!(
+                !matches!(self.0, PanicAt::Begin),
+                "synthetic begin_chunk panic"
+            );
+        }
+
+        fn is_complete(&self, _items_read: ChunkCount) -> bool {
+            assert!(
+                !matches!(self.0, PanicAt::IsComplete),
+                "synthetic is_complete panic"
+            );
+            false
+        }
+
+        fn end_chunk(&self, outcome: ChunkAttemptOutcome) {
+            assert!(
+                !(matches!(self.0, PanicAt::EndOnCommit)
+                    && outcome == ChunkAttemptOutcome::Committed),
+                "synthetic end_chunk panic"
+            );
+        }
+    }
+
+    // 1. Panic in `end_chunk(Committed)` after a 0-item read-skip-only commit
+    //    is contained and preserves the already-committed skip chunk.
+    let trace = Trace::default();
+    let (writer, batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(2),
+        Reader::new([1], trace.clone()).failing(
+            2,
+            ReaderError::with_category(FailureCategory::UserComponent)
+                .with_checkpoint_advanced(true),
+        ),
+        Processor::new(trace.clone()),
+        writer,
+        Arc::new(Transactions::new(trace.clone()).enlisted()),
+        Arc::new(Completion),
+    )
+    .with_completion_policy(Arc::new(PanickingPolicy(PanicAt::EndOnCommit)))
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Read,
+                FailureCategory::UserComponent,
+                FaultAction::skip(RollbackDisposition::CommitSafeSkip),
+            )],
+            0,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::new(RecordingSleeper::new()),
+        ChunkDeliveryMode::AtomicSameResource,
+    ));
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+    assert_eq!(
+        report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::CompletionPolicyPanic)
+    );
+    assert_eq!(report.committed_chunks().get(), 1);
+    assert_eq!(report.skip_counts().read(), 2);
+    assert!(batches.lock().expect("batches lock").is_empty());
+
+    // 2. Panic in `is_complete` on a mixed read-skip + item chunk rolls back
+    //    the uncommitted skip cleanly without advancing counts.
+    let trace = Trace::default();
+    let (writer, batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(3),
+        Reader::new([1, 2], trace.clone()).failing(
+            1,
+            ReaderError::with_category(FailureCategory::UserComponent)
+                .with_checkpoint_advanced(true),
+        ),
+        Processor::new(trace.clone()),
+        writer,
+        Arc::new(Transactions::new(trace.clone()).enlisted()),
+        Arc::new(Completion),
+    )
+    .with_completion_policy(Arc::new(PanickingPolicy(PanicAt::IsComplete)))
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Read,
+                FailureCategory::UserComponent,
+                FaultAction::skip(RollbackDisposition::CommitSafeSkip),
+            )],
+            0,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::new(RecordingSleeper::new()),
+        ChunkDeliveryMode::AtomicSameResource,
+    ));
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+    assert_eq!(
+        report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::CompletionPolicyPanic)
+    );
+    assert_eq!(report.committed_chunks().get(), 0);
+    assert_eq!(report.skip_counts().read(), 0);
+    assert!(batches.lock().expect("batches lock").is_empty());
+
+    // 3. Panic in `begin_chunk` is contained before any read or skip runs.
+    let trace = Trace::default();
+    let (writer, _batches) = Writer::new(trace.clone());
+    let mut step = ChunkStep::new(
+        step_name(),
+        chunk_size(2),
+        Reader::new([1], trace.clone()).failing(
+            2,
+            ReaderError::with_category(FailureCategory::UserComponent)
+                .with_checkpoint_advanced(true),
+        ),
+        Processor::new(trace.clone()),
+        writer,
+        Arc::new(Transactions::new(trace.clone()).enlisted()),
+        Arc::new(Completion),
+    )
+    .with_completion_policy(Arc::new(PanickingPolicy(PanicAt::Begin)))
+    .with_fault_runtime(runtime(
+        policy(
+            [rule(
+                FaultPhase::Read,
+                FailureCategory::UserComponent,
+                FaultAction::skip(RollbackDisposition::CommitSafeSkip),
+            )],
+            0,
+            4,
+            BackoffPolicy::none(),
+        ),
+        Arc::new(RecordingSleeper::new()),
+        ChunkDeliveryMode::AtomicSameResource,
+    ));
+    let report = block_on(step.execute(&correlation(), &StopSource::new().1));
+    assert_eq!(
+        report.outcome(),
+        ChunkExecutionOutcome::Failed(ChunkFailure::CompletionPolicyPanic)
+    );
+    assert_eq!(report.committed_chunks().get(), 0);
+    assert_eq!(report.skip_counts().read(), 0);
+}

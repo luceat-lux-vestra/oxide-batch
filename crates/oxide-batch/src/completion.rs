@@ -195,17 +195,6 @@ pub trait CompletionPolicy: Send + Sync {
     fn composite_depth(&self) -> usize {
         0
     }
-
-    /// Notifies this policy, immediately before committing stream-state
-    /// preparation, of how many items the committing chunk actually read into
-    /// its buffer (`0` for a read-skip-only chunk).
-    ///
-    /// The default is a no-op. [`AdaptiveCompletionPolicy`] suppresses target
-    /// resizing when `items_read == 0` so instantaneous skip-only flushes
-    /// cannot inflate its confirmed target, and [`CompositeCompletionPolicy`]
-    /// forwards the observation to every member.
-    #[doc(hidden)]
-    fn observe_commit_items(&self, _items_read: ChunkCount) {}
 }
 
 // ---------------------------------------------------------------------
@@ -538,12 +527,6 @@ impl CompletionPolicy for CompositeCompletionPolicy {
     fn composite_depth(&self) -> usize {
         self.depth
     }
-
-    fn observe_commit_items(&self, items_read: ChunkCount) {
-        for member in &self.members {
-            member.observe_commit_items(items_read);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------
@@ -720,11 +703,6 @@ struct AdaptiveInterior {
     /// never run for this attempt).
     pending: Option<ChunkSize>,
     chunk_started: Option<SystemTime>,
-    /// Set to `true` when the runtime notifies this policy that the committing
-    /// attempt read zero items (a read-skip-only chunk). While `true`,
-    /// [`ItemStream::update`] preserves `confirmed` unchanged so fast 0-item
-    /// skip flushes cannot inflate the adaptive target.
-    suppress_adjustment: bool,
 }
 
 /// A bounded, restart-safe adaptive completion policy.
@@ -807,7 +785,6 @@ impl AdaptiveCompletionPolicy {
                 confirmed: bounds.min(),
                 pending: None,
                 chunk_started: None,
-                suppress_adjustment: false,
             }),
             self_weak: self_weak.clone(),
         })
@@ -855,7 +832,6 @@ impl CompletionPolicy for AdaptiveCompletionPolicy {
         // to begin.
         state.pending = None;
         state.chunk_started = Some(self.clock.now());
-        state.suppress_adjustment = false;
     }
 
     fn is_complete(&self, items_read: ChunkCount) -> bool {
@@ -866,15 +842,9 @@ impl CompletionPolicy for AdaptiveCompletionPolicy {
     fn end_chunk(&self, outcome: ChunkAttemptOutcome) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let pending = state.pending.take();
-        state.suppress_adjustment = false;
         if let (ChunkAttemptOutcome::Committed, Some(pending)) = (outcome, pending) {
             state.confirmed = pending;
         }
-    }
-
-    fn observe_commit_items(&self, items_read: ChunkCount) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.suppress_adjustment = items_read.get() == 0;
     }
 
     fn fingerprint(&self) -> String {
@@ -951,13 +921,12 @@ impl ItemStream for AdaptiveCompletionPolicy {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.confirmed = decoded.target;
         state.pending = None;
-        state.suppress_adjustment = false;
         Ok(StreamOpenOutcome::Restored)
     }
 
     async fn update(
         &self,
-        _context: StreamUpdateContext<'_>,
+        context: StreamUpdateContext<'_>,
     ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
         std::future::ready(()).await;
         // Pure with respect to `confirmed`: reads the confirmed baseline but
@@ -967,12 +936,15 @@ impl ItemStream for AdaptiveCompletionPolicy {
         // `is_complete` -- records the result, and only `end_chunk` may ever
         // promote it into `confirmed`.
         //
-        // When `suppress_adjustment` is set (a 0-item read-skip-only chunk),
-        // preserve `confirmed` unchanged so both durable state and in-memory
-        // state stay anchored to the last real item-bearing chunk.
+        // When the chunk runtime reports `items_read == 0` on this commit's
+        // `StreamUpdateContext` (a read-skip-only chunk), preserve `confirmed`
+        // unchanged so both durable state and in-memory state stay anchored to
+        // the last item-bearing chunk without storing per-commit flags in
+        // shared mutable policy state.
+        let suppress_adjustment = context.items_read() == Some(ChunkCount::ZERO);
         let next_target = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.suppress_adjustment {
+            if suppress_adjustment {
                 state.confirmed
             } else {
                 let elapsed = state.chunk_started.map(|started| {
@@ -1790,9 +1762,8 @@ mod tests {
         // Fast 0-item read-skip-only commit must not inflate confirmed or persisted target.
         policy.begin_chunk();
         clock.advance(Duration::from_millis(1));
-        policy.observe_commit_items(ChunkCount::ZERO);
-        let envelope =
-            futures_executor::block_on(policy.update(StreamUpdateContext::new(&stop))).unwrap();
+        let zero_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::ZERO);
+        let envelope = futures_executor::block_on(policy.update(zero_ctx)).unwrap();
         assert_eq!(decode_target(&envelope), initial);
         policy.end_chunk(ChunkAttemptOutcome::Committed);
         assert_eq!(policy.current_target(), initial);
@@ -1800,20 +1771,21 @@ mod tests {
         // Next item-bearing chunk resumes normal adjustment from the preserved baseline.
         policy.begin_chunk();
         clock.advance(Duration::from_millis(1));
-        policy.observe_commit_items(ChunkCount::new(1));
-        let grown =
-            futures_executor::block_on(policy.update(StreamUpdateContext::new(&stop))).unwrap();
+        let item_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::new(1));
+        let grown = futures_executor::block_on(policy.update(item_ctx)).unwrap();
         assert!(decode_target(&grown).get() > initial.get());
         policy.end_chunk(ChunkAttemptOutcome::Committed);
         let after_growth = policy.current_target();
         assert_eq!(after_growth, decode_target(&grown));
 
-        // Another 0-item commit preserves the newly confirmed target.
+        // Commit-scoped context keeps zero-item and item-bearing updates isolated:
+        // interleaving an item-bearing update before a zero-item update on the same
+        // instance cannot clear the zero-item commit's suppression.
         policy.begin_chunk();
         clock.advance(Duration::from_millis(1));
-        policy.observe_commit_items(ChunkCount::ZERO);
-        let held =
-            futures_executor::block_on(policy.update(StreamUpdateContext::new(&stop))).unwrap();
+        let interleaved_item = futures_executor::block_on(policy.update(item_ctx)).unwrap();
+        assert!(decode_target(&interleaved_item).get() > after_growth.get());
+        let held = futures_executor::block_on(policy.update(zero_ctx)).unwrap();
         assert_eq!(decode_target(&held), after_growth);
         policy.end_chunk(ChunkAttemptOutcome::Committed);
         assert_eq!(policy.current_target(), after_growth);
@@ -1824,7 +1796,7 @@ mod tests {
         clippy::unwrap_used,
         reason = "test drives a controlled composite adaptive policy"
     )]
-    fn composite_forwards_observe_commit_items_to_nested_adaptive_policy() {
+    fn composite_stream_preserves_commit_items_for_nested_adaptive_policy() {
         let identity = ComponentStreamIdentity::new("test.adaptive.composite-zero").unwrap();
         let bounds =
             AdaptiveBounds::new(ChunkSize::new(2).unwrap(), ChunkSize::new(64).unwrap()).unwrap();
@@ -1841,14 +1813,16 @@ mod tests {
             vec![Arc::clone(&adaptive) as Arc<dyn CompletionPolicy>],
         )
         .unwrap();
+        let registrations = composite.stream_registrations();
+        assert_eq!(registrations.len(), 1);
+        let (_id, stream, _contract) = &registrations[0];
         let (_source, stop) = crate::StopSource::new();
         let initial = adaptive.current_target();
 
         composite.begin_chunk();
         clock.advance(Duration::from_millis(1));
-        composite.observe_commit_items(ChunkCount::ZERO);
-        let envelope =
-            futures_executor::block_on(adaptive.update(StreamUpdateContext::new(&stop))).unwrap();
+        let zero_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::ZERO);
+        let envelope = futures_executor::block_on(stream.update(zero_ctx)).unwrap();
         assert_eq!(decode_target(&envelope), initial);
         composite.end_chunk(ChunkAttemptOutcome::Committed);
         assert_eq!(adaptive.current_target(), initial);

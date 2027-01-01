@@ -1410,8 +1410,12 @@ impl<I, O> ChunkBuffer<I, O> {
     /// in this chunk.
     ///
     /// Counting forward-progress read skips toward the configured [`ChunkSize`]
-    /// ceiling keeps both `slots` and `skips` bounded to at most `ChunkSize`
-    /// entries per chunk even across long consecutive read-skip runs.
+    /// ceiling enforces `slots.len() + pending_skips.read() <= ChunkSize`.
+    /// Because each buffered [`ItemSlot`] can be skipped at most once (either
+    /// in `process_phase` or in `write_phase`), `pending_skips.process() +
+    /// pending_skips.write() <= slots.len()`, so total retained skip entries
+    /// across all three phases stay strictly bounded by
+    /// `skips.len() <= pending_skips.read() + slots.len() <= ChunkSize`.
     fn read_progress(&self) -> u64 {
         (self.slots.len() as u64).saturating_add(self.pending_skips.read())
     }
@@ -3179,14 +3183,7 @@ async fn update_streams<I, O, P, W>(
     component_state: &mut Vec<ComponentStateEnvelope>,
 ) -> Verdict {
     component_state.clear();
-    if let Some(policy) = components.completion_policy
-        && invoke_completion_policy_observe_commit_items(policy, items_read).is_err()
-    {
-        return Verdict::Terminal(ChunkExecutionOutcome::Failed(
-            ChunkFailure::CompletionPolicyPanic,
-        ));
-    }
-    let context = StreamUpdateContext::new(scope.stop);
+    let context = StreamUpdateContext::new(scope.stop).with_items_read(items_read);
     for (identity, stream, _, _owner) in components.streams {
         match stream.update(context).await {
             Ok(envelope) if envelope.namespace() == identity => component_state.push(envelope),
@@ -4040,15 +4037,6 @@ fn invoke_completion_policy_is_complete(
     catch_unwind(AssertUnwindSafe(|| policy.is_complete(items_read))).map_err(|_| ())
 }
 
-/// Calls a completion policy's synchronous `observe_commit_items` under the
-/// same panic containment as [`invoke_completion_policy_begin`].
-fn invoke_completion_policy_observe_commit_items(
-    policy: &dyn CompletionPolicy,
-    items_read: ChunkCount,
-) -> Result<(), ()> {
-    catch_unwind(AssertUnwindSafe(|| policy.observe_commit_items(items_read))).map_err(|_| ())
-}
-
 /// Calls a completion policy's synchronous `end_chunk` under the same panic
 /// containment as [`invoke_completion_policy_begin`]. Called for every
 /// terminal chunk-attempt outcome (committed, rolled back, stopped, or
@@ -4526,5 +4514,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test constructs static valid fixtures")]
+    fn mixed_read_process_and_write_skips_stay_bounded_by_chunk_size() {
+        struct MixedProcessor;
+        impl ItemProcessor<i32, i32> for MixedProcessor {
+            fn process(
+                &self,
+                item: &i32,
+                _ctx: ProcessContext<'_>,
+            ) -> impl std::future::Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send
+            {
+                let res = if *item == 2 {
+                    Err(ProcessorError::with_category(
+                        FailureCategory::UserComponent,
+                    ))
+                } else {
+                    Ok(ProcessOutcome::Item(*item))
+                };
+                std::future::ready(res)
+            }
+        }
+
+        struct MixedWriter(Arc<Mutex<Vec<Vec<i32>>>>);
+        impl ItemWriter<i32> for MixedWriter {
+            fn write(
+                &self,
+                items: &[i32],
+                _ctx: WriteContext<'_>,
+            ) -> impl std::future::Future<Output = Result<WriteOutcome, WriterError>> + Send
+            {
+                if let Some(pos) = items.iter().position(|v| *v == 3) {
+                    return std::future::ready(Err(WriterError::with_category(
+                        FailureCategory::UserComponent,
+                    )
+                    .with_rolled_back_output(pos)));
+                }
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(items.to_vec());
+                std::future::ready(Ok(WriteOutcome::Written))
+            }
+        }
+
+        // ChunkSize = 4 with 1 read skip + 3 items (item 2 process-skipped, item 3
+        // write-skipped, item 1 written): total skips = 3 <= ChunkSize(4).
+        // Even if every buffered slot is skipped, `read_skips + process_skips +
+        // write_skips <= read_skips + slots.len() <= ChunkSize`.
+        reset_pending_skip_peaks();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let classifier = FaultClassifier::new(
+            ClassifierRevision::new("mixed_757_v1").unwrap(),
+            [
+                FaultRule::new(
+                    FaultPhase::Read,
+                    FailureCategory::UserComponent,
+                    FaultAction::skip(RollbackDisposition::Rollback),
+                )
+                .unwrap(),
+                FaultRule::new(
+                    FaultPhase::Process,
+                    FailureCategory::UserComponent,
+                    FaultAction::skip(RollbackDisposition::Rollback),
+                )
+                .unwrap(),
+                FaultRule::new(
+                    FaultPhase::Write,
+                    FailureCategory::UserComponent,
+                    FaultAction::skip(RollbackDisposition::Rollback),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let policy = FaultPolicy::new(
+            classifier,
+            RetryLimit::NONE,
+            RetryStateLimit::new(16).unwrap(),
+            SkipLimit::new(10),
+            BackoffPolicy::none(),
+        )
+        .unwrap();
+        let runtime = FaultRuntime::new(
+            policy,
+            Arc::new(InstantSleeper),
+            Arc::new(InMemoryFaultState::new(RetryStateLimit::new(16).unwrap())),
+            ChunkDeliveryMode::AtLeastOnce,
+        )
+        .unwrap();
+        let mut step = ChunkStep::new(
+            StepName::new("mixed_skip_bound").unwrap(),
+            ChunkSize::new(4).unwrap(),
+            ConsecutiveReadSkipReader {
+                skips_remaining: 1,
+                items: vec![1, 2, 3],
+                next: 0,
+            },
+            MixedProcessor,
+            MixedWriter(Arc::clone(&batches)),
+            Arc::new(CountingTxManager {
+                enlisted: false,
+                commits,
+            }),
+            Arc::new(AckCompletion),
+        )
+        .with_fault_runtime(runtime);
+        let correlation = ExecutionCorrelation::new(
+            JobName::new("job_mixed_757").unwrap(),
+            JobInstanceId::new(1).unwrap(),
+            JobExecutionId::new(1).unwrap(),
+            ExecutionAttempt::new(NonZeroU64::MIN),
+            StepName::new("mixed_skip_bound").unwrap(),
+            StepExecutionId::new(1).unwrap(),
+            ExecutionAttempt::new(NonZeroU64::MIN),
+        );
+        let (_source, stop_token) = StopSource::new();
+        let report = futures_executor::block_on(step.execute(&correlation, &stop_token));
+        let (peak_len, _peak_cap) = pending_skip_peaks();
+
+        assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);
+        assert_eq!(report.committed_chunks().get(), 1);
+        assert_eq!(report.skip_counts(), SkipCounts::new(1, 1, 1));
+        assert_eq!(*batches.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(peak_len, 3);
+        assert!(peak_len <= 4);
     }
 }
