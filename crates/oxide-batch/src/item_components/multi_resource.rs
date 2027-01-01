@@ -4034,68 +4034,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn writer_update_fails_closed_and_recovers_after_rollover_stream_open_failure() {
-        struct ToggleOpenWriterStream {
-            inner: RecordingWriterStream,
-            fail_open: Option<Arc<std::sync::atomic::AtomicBool>>,
-        }
-        impl ItemStream for ToggleOpenWriterStream {
-            async fn open(
-                &self,
-                ctx: StreamOpenContext<'_>,
-            ) -> Result<StreamOpenOutcome, StreamOpenError> {
-                if self
-                    .fail_open
-                    .as_ref()
-                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-                {
-                    log_event(
-                        &self.inner.log,
-                        LifecycleEvent::Open(self.inner.resource.clone()),
-                    );
-                    return Err(StreamOpenError::with_category(
-                        FailureCategory::TransientInfrastructure,
-                    ));
-                }
-                self.inner.open(ctx).await
-            }
-            async fn update(
-                &self,
-                ctx: StreamUpdateContext<'_>,
-            ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
-                self.inner.update(ctx).await
-            }
-            async fn close(
-                &self,
-                ctx: StreamCloseContext<'_>,
-            ) -> Result<StreamCloseOutcome, StreamCloseError> {
-                self.inner.close(ctx).await
-            }
-        }
-        struct ToggleWriterOpener {
-            inner: RecordingWriterOpener,
-            fail_stream_open: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
-        }
-        impl MultiResourceWriterOpener<u64> for ToggleWriterOpener {
-            type Writer = VecItemWriter;
-            type Stream = ToggleOpenWriterStream;
-            async fn open(
-                &self,
-                resource: &ResourceIdentity,
-                ordinal: u32,
-                id: &ComponentStreamIdentity,
-            ) -> Result<(Self::Writer, Self::Stream, StreamStateContract), MultiResourceOpenError>
+    struct ToggleOpenWriterStream {
+        inner: RecordingWriterStream,
+        fail_open: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl ItemStream for ToggleOpenWriterStream {
+        async fn open(
+            &self,
+            ctx: StreamOpenContext<'_>,
+        ) -> Result<StreamOpenOutcome, StreamOpenError> {
+            if self
+                .fail_open
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
             {
-                let (writer, inner, contract) = self.inner.open(resource, ordinal, id).await?;
-                let fail_open = self.fail_stream_open.get(resource.as_str()).cloned();
-                Ok((
-                    writer,
-                    ToggleOpenWriterStream { inner, fail_open },
-                    contract,
-                ))
+                log_event(
+                    &self.inner.log,
+                    LifecycleEvent::Open(self.inner.resource.clone()),
+                );
+                return Err(StreamOpenError::with_category(
+                    FailureCategory::TransientInfrastructure,
+                ));
             }
+            self.inner.open(ctx).await
         }
+
+        async fn update(
+            &self,
+            ctx: StreamUpdateContext<'_>,
+        ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
+            self.inner.update(ctx).await
+        }
+
+        async fn close(
+            &self,
+            ctx: StreamCloseContext<'_>,
+        ) -> Result<StreamCloseOutcome, StreamCloseError> {
+            self.inner.close(ctx).await
+        }
+    }
+
+    struct ToggleWriterOpener {
+        inner: RecordingWriterOpener,
+        fail_stream_open: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl MultiResourceWriterOpener<u64> for ToggleWriterOpener {
+        type Writer = VecItemWriter;
+        type Stream = ToggleOpenWriterStream;
+
+        async fn open(
+            &self,
+            resource: &ResourceIdentity,
+            ordinal: u32,
+            id: &ComponentStreamIdentity,
+        ) -> Result<(Self::Writer, Self::Stream, StreamStateContract), MultiResourceOpenError>
+        {
+            let (writer, inner, contract) = self.inner.open(resource, ordinal, id).await?;
+            let fail_open = self.fail_stream_open.get(resource.as_str()).cloned();
+            Ok((
+                writer,
+                ToggleOpenWriterStream { inner, fail_open },
+                contract,
+            ))
+        }
+    }
+
+    fn assert_writer_rollover_stream_open_recovery<R: RolloverPolicy + 'static>(
+        id_suffix: &str,
+        rollover: R,
+    ) {
         let sink = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let fail_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -4113,8 +4122,8 @@ mod tests {
         let (writer, stream, _contract) = multi_resource_writer::<u64, _, _>(
             resource_set(&["a", "b"]),
             opener,
-            identity("writer-retired-update-stream-open-fail"),
-            BatchCountRollover::new(1),
+            identity(id_suffix),
+            rollover,
             RestartabilityDeclaration::Restartable,
         )
         .unwrap();
@@ -4181,5 +4190,40 @@ mod tests {
         let sink = sink.lock().unwrap();
         assert_eq!(sink.get("a"), Some(&vec![1]));
         assert_eq!(sink.get("b"), Some(&vec![2]));
+    }
+
+    #[test]
+    fn writer_update_fails_closed_and_recovers_after_rollover_stream_open_failure() {
+        assert_writer_rollover_stream_open_recovery(
+            "writer-retired-update-stream-open-fail",
+            BatchCountRollover::new(1),
+        );
+    }
+
+    #[test]
+    fn writer_rollover_retry_proceeds_when_custom_policy_declines_after_retirement() {
+        struct OneShotRollover {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl RolloverPolicy for OneShotRollover {
+            fn should_roll_over(&self, _resource_batches_written: u64) -> bool {
+                // false on first write (call 0), true on rollover attempt (call 1),
+                // false on every subsequent call so retry depends on `active.retired`.
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy = OneShotRollover {
+            calls: Arc::clone(&calls),
+        };
+        assert_writer_rollover_stream_open_recovery(
+            "writer-retired-retry-declining-policy",
+            policy,
+        );
+        // Write 1 called policy (0 -> false), write 2 called policy (1 -> true and retired "a");
+        // the retry short-circuited on `active.retired`, never consulting the declining policy.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
