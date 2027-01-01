@@ -12,7 +12,7 @@ workload **P-005** (retry/skip-heavy processing) of the
 | File | Commit measured | Verdict | What it records |
 | --- | --- | --- | --- |
 | [`baseline.json`](baseline.json) | `main@903d83e89df9de8046901e6b1157aa78b94abdd1` | Failing-before (`bounded_chunks=false`, `peak_live_heap_bounded=false`) | Unbounded single-chunk pending read-skip accumulation and quadratic `projected_skips` folding across `S = 256, 512, 2048, 4096` (`CommitSafeSkip`) and `S = 256, 512` (`Rollback`) |
-| [`fixed.json`](fixed.json) | `d735d1c4ccf7c4c92409037e1b2ff7c074cafe1c` | Passing-after (4/4 correctness assertions `true`) | `O(1)` checked running fault totals and `ChunkSize(4)`-bounded pending read-skip chunks across the identical harness, compiler, profile, and host |
+| [`fixed.json`](fixed.json) | `99973fb79338122810ebd27575f43f1fafe1cad4` | Passing-after (4/4 correctness assertions `true`) | `O(1)` checked running fault totals and `ChunkSize(4)`-bounded pending read-skip chunks across the identical harness, compiler, profile, and host |
 
 ## Summary Comparison (`ChunkSize = 4`, `--release`)
 
@@ -23,20 +23,20 @@ and fault-accounting overhead from external database/storage I/O).
 
 | Scenario | Baseline median | Fixed median | Baseline peak live heap | Fixed peak live heap | Baseline chunks | Fixed chunks |
 | --- | --- | --- | --- | --- | --- | --- |
-| `CommitSafeSkip`, `S = 256` | `156 µs` (`stddev 3.79`) | `140 µs` (`stddev 1.00`) | `24,747 B` | `2,475 B` | `1` | `65` |
-| `CommitSafeSkip`, `S = 512` | `466 µs` (`2.99x` vs 256) | `279 µs` (`1.99x` vs 256) | `47,275 B` (`1.91x`) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `129` |
-| `CommitSafeSkip`, `S = 2048` | `5,976 µs` (`stddev 167.73`) | `1,111 µs` (`stddev 16.99`) | `182,443 B` | `2,475 B` | `1` | `513` |
-| `CommitSafeSkip`, `S = 4096` | `22,493 µs` (`3.76x` vs 2048, `144.19x` vs 256) | `2,140 µs` (`1.93x` vs 2048, `15.29x` vs 256) | `362,667 B` (`14.65x` vs 256) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `1025` |
-| `Rollback`, `S = 256` | `207 µs` (`stddev 2.64`) | `189 µs` (`stddev 2.48`) | `24,747 B` | `2,475 B` | `1` | `65` |
-| `Rollback`, `S = 512` | `577 µs` (`2.79x` vs 256) | `391 µs` (`2.07x` vs 256) | `47,275 B` (`1.91x`) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `129` |
+| `CommitSafeSkip`, `S = 256` | `156 µs` (`stddev 3.79`) | `141 µs` (`stddev 15.79`) | `24,747 B` | `2,475 B` | `1` | `65` |
+| `CommitSafeSkip`, `S = 512` | `466 µs` (`2.99x` vs 256) | `280 µs` (`1.99x` vs 256) | `47,275 B` (`1.91x`) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `129` |
+| `CommitSafeSkip`, `S = 2048` | `5,976 µs` (`stddev 167.73`) | `1,139 µs` (`stddev 35.36`) | `182,443 B` | `2,475 B` | `1` | `513` |
+| `CommitSafeSkip`, `S = 4096` | `22,493 µs` (`3.76x` vs 2048, `144.19x` vs 256) | `2,229 µs` (`1.96x` vs 2048, `15.81x` vs 256) | `362,667 B` (`14.65x` vs 256) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `1025` |
+| `Rollback`, `S = 256` | `207 µs` (`stddev 2.64`) | `198 µs` (`stddev 2.87`) | `24,747 B` | `2,475 B` | `1` | `65` |
+| `Rollback`, `S = 512` | `577 µs` (`2.79x` vs 256) | `394 µs` (`1.99x` vs 256) | `47,275 B` (`1.91x`) | `2,475 B` (`1.00x`, Δ`0 B`) | `1` | `129` |
 
 ### Key takeaways
 
 - **Elimination of quadratic scaling:** Under `CommitSafeSkip`, doubling skips
   from `S = 2048` to `4096` scaled median latency by `3.76x` on baseline
-  (`O(S^2)`) versus `1.93x` on fixed (`O(S)`), cutting `S = 4096` median
-  latency from `22,493 µs` to `2,140 µs` (`10.51x` faster). Under `Rollback`,
-  doubling `S = 256` to `512` scaled by `2.79x` on baseline vs `2.07x` on fixed.
+  (`O(S^2)`) versus `1.96x` on fixed (`O(S)`), cutting `S = 4096` median
+  latency from `22,493 µs` to `2,229 µs` (`10.09x` faster). Under `Rollback`,
+  doubling `S = 256` to `512` scaled by `2.79x` on baseline vs `1.99x` on fixed.
 - **Constant peak live heap:** Peak live heap bytes sampled during
   `ItemReader::read` grew linearly with `S` on baseline (`24,747 B` →
   `362,667 B`, `14.65x` for `CommitSafeSkip` through `S = 4096`; `24,747 B`
