@@ -195,6 +195,7 @@ The following guides retain their M6 scope.
 - [Performance and capacity plan](engineering/performance-plan.md)
 - [M4 measurement evidence](engineering/measurements/m4/README.md)
 - [M5 measurement evidence](engineering/measurements/m5/README.md)
+- [P-005 read-skip measurement evidence (#757)](engineering/measurements/p-005-read-skip/README.md)
 - [M5 campaign evidence](engineering/campaigns/m5/README.md)
 
 ## Security and operations
