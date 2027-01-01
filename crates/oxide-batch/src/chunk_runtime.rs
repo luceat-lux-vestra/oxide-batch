@@ -1382,6 +1382,8 @@ fn record_retry_completion(
 struct ChunkBuffer<I, O> {
     slots: Vec<ItemSlot<I>>,
     skips: Vec<PendingSkip<O>>,
+    pending_skips: SkipCounts,
+    pending_no_rollbacks: u64,
     retry: Option<PendingRetry>,
     end_of_input: bool,
     base_ordinal: u64,
@@ -1394,6 +1396,8 @@ impl<I, O> ChunkBuffer<I, O> {
         Self {
             slots: Vec::new(),
             skips: Vec::new(),
+            pending_skips: SkipCounts::ZERO,
+            pending_no_rollbacks: 0,
             retry: None,
             end_of_input: false,
             base_ordinal,
@@ -1401,26 +1405,50 @@ impl<I, O> ChunkBuffer<I, O> {
             checkpoint_digest,
         }
     }
-}
 
-/// Returns the fault-tolerance deltas one chunk commit makes authoritative.
-fn accepted_fault_progress<O>(skips: &[PendingSkip<O>]) -> Option<ChunkFaultProgress> {
-    let mut counts = SkipCounts::ZERO;
-    let mut no_rollbacks = 0_u64;
-    for skip in skips {
-        counts = counts.checked_increment(skip.phase).ok()?;
-        if skip.disposition == RollbackDisposition::CommitSafeSkip {
-            no_rollbacks = no_rollbacks.checked_add(1)?;
-        }
+    /// Returns items read into `slots` plus accepted read skips pending commit
+    /// in this chunk.
+    ///
+    /// Counting forward-progress read skips toward the configured [`ChunkSize`]
+    /// ceiling keeps both `slots` and `skips` bounded to at most `ChunkSize`
+    /// entries per chunk even across long consecutive read-skip runs.
+    fn read_progress(&self) -> u64 {
+        (self.slots.len() as u64).saturating_add(self.pending_skips.read())
     }
-    Some(ChunkFaultProgress::new(counts, no_rollbacks))
+
+    /// Records one accepted pending skip and updates checked running totals in
+    /// `O(1)` time before mutating the buffer.
+    fn record_pending_skip(&mut self, skip: PendingSkip<O>) -> Result<(), ChunkFailure> {
+        let next_skips = self
+            .pending_skips
+            .checked_increment(skip.phase)
+            .map_err(|_| ChunkFailure::Count)?;
+        let next_no_rollbacks = if skip.disposition == RollbackDisposition::CommitSafeSkip {
+            self.pending_no_rollbacks
+                .checked_add(1)
+                .ok_or(ChunkFailure::Count)?
+        } else {
+            self.pending_no_rollbacks
+        };
+        self.pending_skips = next_skips;
+        self.pending_no_rollbacks = next_no_rollbacks;
+        self.skips.push(skip);
+        #[cfg(test)]
+        tests::record_pending_skip_peak(self.skips.len(), self.skips.capacity());
+        Ok(())
+    }
+
+    /// Returns the fault-tolerance deltas this chunk commit makes authoritative
+    /// in `O(1)` time from the checked running totals.
+    const fn accepted_fault_progress(&self) -> ChunkFaultProgress {
+        ChunkFaultProgress::new(self.pending_skips, self.pending_no_rollbacks)
+    }
 }
 
-/// Returns durable skips plus the skips one chunk has not yet committed.
-fn projected_skips<O>(committed: SkipCounts, skips: &[PendingSkip<O>]) -> Option<SkipCounts> {
-    skips.iter().try_fold(committed, |counts, skip| {
-        counts.checked_increment(skip.phase).ok()
-    })
+/// Returns durable skips plus the skips one chunk has not yet committed in
+/// `O(1)` time.
+fn projected_skips(committed: SkipCounts, pending: SkipCounts) -> Option<SkipCounts> {
+    committed.checked_add(pending).ok()
 }
 
 /// The verdict of one chunk attempt body, before rollback or commit.
@@ -2470,7 +2498,8 @@ struct PhaseDecisionInput {
 fn should_stop_reading<I, O, E, P, W>(
     ctx: &PhaseCtx<'_, '_, I, O, P, W, E>,
 ) -> Result<bool, Verdict> {
-    if ctx.buffer.end_of_input || ctx.buffer.slots.len() >= ctx.components.size.get() as usize {
+    if ctx.buffer.end_of_input || ctx.buffer.read_progress() >= u64::from(ctx.components.size.get())
+    {
         return Ok(true);
     }
     // Forward-progress invariant (`REPEAT-POLICY-001` livelock guard):
@@ -2596,19 +2625,21 @@ where
             delay,
         })),
         FaultDecision::Skip { disposition } => {
+            if let Err(failure) = ctx.buffer.record_pending_skip(PendingSkip {
+                phase: input.phase,
+                fault: input.fault,
+                disposition,
+                slot: input.slot,
+                output: None,
+            }) {
+                return Some(Verdict::Terminal(ChunkExecutionOutcome::Failed(failure)));
+            }
             resolve_key(ctx.components, input.key).await;
             if let Some(index) = input.slot {
                 ctx.buffer.slots[index].skipped = true;
             } else {
                 ctx.buffer.read_ordinal = ctx.buffer.read_ordinal.saturating_add(1);
             }
-            ctx.buffer.skips.push(PendingSkip {
-                phase: input.phase,
-                fault: input.fault,
-                disposition,
-                slot: input.slot,
-                output: None,
-            });
             (disposition == RollbackDisposition::Rollback).then_some(Verdict::Replay)
         }
         FaultDecision::Unknown => Some(Verdict::Terminal(ChunkExecutionOutcome::Unknown)),
@@ -2650,7 +2681,7 @@ where
     let fault = match resolve_phase_fault(
         ctx.components,
         ctx.state,
-        &ctx.buffer.skips,
+        ctx.buffer.pending_skips,
         ctx.transaction,
         PhaseFault::new(key, FaultPhase::Read, error.category()),
     )
@@ -2708,7 +2739,7 @@ where
     let fault = match resolve_phase_fault(
         ctx.components,
         ctx.state,
-        &ctx.buffer.skips,
+        ctx.buffer.pending_skips,
         ctx.transaction,
         PhaseFault::new(key, FaultPhase::Process, error.category()),
     )
@@ -2956,7 +2987,13 @@ where
     W: ItemWriter<O>,
 {
     if outputs.values.is_empty() {
-        return update_streams(components, scope, component_state).await;
+        return update_streams(
+            components,
+            scope,
+            ChunkCount::new(buffer.slots.len() as u64),
+            component_state,
+        )
+        .await;
     }
     if scope.stop.is_stop_requested() {
         return Verdict::Terminal(ChunkExecutionOutcome::Stopped);
@@ -3012,7 +3049,13 @@ where
                 return Verdict::Terminal(outcome);
             }
             resolve_key(components, key).await;
-            update_streams(components, scope, component_state).await
+            update_streams(
+                components,
+                scope,
+                ChunkCount::new(buffer.slots.len() as u64),
+                component_state,
+            )
+            .await
         }
         Invoked::Completed(WriteOutcome::Stopped) => {
             Verdict::Terminal(ChunkExecutionOutcome::Stopped)
@@ -3038,7 +3081,7 @@ where
             let fault = match resolve_phase_fault(
                 components,
                 state,
-                &buffer.skips,
+                buffer.pending_skips,
                 transaction,
                 PhaseFault::new(key, FaultPhase::Write, error.category()),
             )
@@ -3090,16 +3133,19 @@ where
                     let Some(index) = located else {
                         return Verdict::Terminal(ChunkExecutionOutcome::Failed(terminal));
                     };
-                    resolve_key(components, key).await;
                     let slot = outputs.slots[index];
-                    buffer.slots[slot].skipped = true;
-                    buffer.skips.push(PendingSkip {
+                    let output = outputs.values.remove(index);
+                    if let Err(failure) = buffer.record_pending_skip(PendingSkip {
                         phase: FaultPhase::Write,
                         fault,
                         disposition,
                         slot: Some(slot),
-                        output: Some(outputs.values.remove(index)),
-                    });
+                        output: Some(output),
+                    }) {
+                        return Verdict::Terminal(ChunkExecutionOutcome::Failed(failure));
+                    }
+                    resolve_key(components, key).await;
+                    buffer.slots[slot].skipped = true;
                     outputs.slots.remove(index);
                     Verdict::Replay
                 }
@@ -3129,9 +3175,17 @@ where
 async fn update_streams<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
     scope: AttemptScope<'_>,
+    items_read: ChunkCount,
     component_state: &mut Vec<ComponentStateEnvelope>,
 ) -> Verdict {
     component_state.clear();
+    if let Some(policy) = components.completion_policy
+        && invoke_completion_policy_observe_commit_items(policy, items_read).is_err()
+    {
+        return Verdict::Terminal(ChunkExecutionOutcome::Failed(
+            ChunkFailure::CompletionPolicyPanic,
+        ));
+    }
     let context = StreamUpdateContext::new(scope.stop);
     for (identity, stream, _, _owner) in components.streams {
         match stream.update(context).await {
@@ -3258,17 +3312,7 @@ where
         return AttemptResult::RolledBack(outcome);
     };
 
-    let Some(accepted) = accepted_fault_progress(&buffer.skips) else {
-        let outcome = ChunkExecutionOutcome::Failed(ChunkFailure::Count);
-        match transaction.rollback().await {
-            Ok(()) => {}
-            Err(ChunkTransactionError::CommitOutcomeUnknown) => {
-                return AttemptResult::Unknown;
-            }
-            Err(_) => return AttemptResult::RollbackFailed(Some(outcome)),
-        }
-        return AttemptResult::RolledBack(outcome);
-    };
+    let accepted = buffer.accepted_fault_progress();
 
     // Validate the local counter before the irreversible commit. An overflow
     // must not fabricate a rollback after a successful commit.
@@ -3605,7 +3649,7 @@ where
 fn descriptor<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
     state: &mut ExecutionState,
-    skips: &[PendingSkip<O>],
+    pending_skips: SkipCounts,
     phase: FaultPhase,
     category: FailureCategory,
 ) -> Option<FaultDescriptor>
@@ -3617,7 +3661,7 @@ where
         crate::ChunkDeliveryMode::AtLeastOnce,
         FaultRuntime::delivery_mode,
     );
-    let committed = projected_skips(state.skip_counts, skips)?;
+    let committed = projected_skips(state.skip_counts, pending_skips)?;
     state.next_failure_id = state.next_failure_id.saturating_add(1);
     let failure_id = FailureId::new(state.next_failure_id).ok()?;
     Some(FaultDescriptor::new(
@@ -3654,7 +3698,7 @@ impl PhaseFault {
 async fn resolve_phase_fault<I, O, P, W>(
     components: &Components<'_, I, O, P, W>,
     state: &mut ExecutionState,
-    skips: &[PendingSkip<O>],
+    pending_skips: SkipCounts,
     transaction: &mut dyn ChunkTransaction,
     input: PhaseFault,
 ) -> Result<FaultDescriptor, ChunkExecutionOutcome>
@@ -3665,7 +3709,13 @@ where
     if input.unknown {
         components.latch_direct_unknown();
     }
-    let Some(fault) = descriptor(components, state, skips, input.phase, input.category) else {
+    let Some(fault) = descriptor(
+        components,
+        state,
+        pending_skips,
+        input.phase,
+        input.category,
+    ) else {
         return Err(if input.unknown {
             ChunkExecutionOutcome::Unknown
         } else {
@@ -3990,6 +4040,15 @@ fn invoke_completion_policy_is_complete(
     catch_unwind(AssertUnwindSafe(|| policy.is_complete(items_read))).map_err(|_| ())
 }
 
+/// Calls a completion policy's synchronous `observe_commit_items` under the
+/// same panic containment as [`invoke_completion_policy_begin`].
+fn invoke_completion_policy_observe_commit_items(
+    policy: &dyn CompletionPolicy,
+    items_read: ChunkCount,
+) -> Result<(), ()> {
+    catch_unwind(AssertUnwindSafe(|| policy.observe_commit_items(items_read))).map_err(|_| ())
+}
+
 /// Calls a completion policy's synchronous `end_chunk` under the same panic
 /// containment as [`invoke_completion_policy_begin`]. Called for every
 /// terminal chunk-attempt outcome (committed, rolled back, stopped, or
@@ -4092,5 +4151,380 @@ impl Drop for CompletionPolicyAttempt<'_> {
             self.policy,
             self.disposition.unwrap_or(ChunkAttemptOutcome::Unknown),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{
+        BackoffPolicy, BackoffSleeper, BusinessStatement, BusinessTransaction,
+        BusinessTransactionError, BusinessWriteResult, Checkpoint, ChunkCompletionError,
+        ChunkDeliveryMode, ClassifierRevision, ExecutionAttempt, ExecutionContext, FaultAction,
+        FaultClassifier, FaultPolicy, FaultRule, InMemoryFaultState, JobExecutionId, JobInstanceId,
+        RetryLimit, RetryStateLimit, SkipLimit, StateLimits, StepExecutionId, StopSource,
+    };
+
+    thread_local! {
+        static PEAK_PENDING_SKIPS_LEN: Cell<usize> = const { Cell::new(0) };
+        static PEAK_PENDING_SKIPS_CAP: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_pending_skip_peak(len: usize, cap: usize) {
+        PEAK_PENDING_SKIPS_LEN.with(|peak| peak.set(peak.get().max(len)));
+        PEAK_PENDING_SKIPS_CAP.with(|peak| peak.set(peak.get().max(cap)));
+    }
+
+    fn reset_pending_skip_peaks() {
+        PEAK_PENDING_SKIPS_LEN.with(|peak| peak.set(0));
+        PEAK_PENDING_SKIPS_CAP.with(|peak| peak.set(0));
+    }
+
+    fn pending_skip_peaks() -> (usize, usize) {
+        (
+            PEAK_PENDING_SKIPS_LEN.with(Cell::get),
+            PEAK_PENDING_SKIPS_CAP.with(Cell::get),
+        )
+    }
+
+    #[allow(clippy::unwrap_used, reason = "test fixtures are static valid values")]
+    fn sample_descriptor(phase: FaultPhase, id: u64) -> FaultDescriptor {
+        FaultDescriptor::new(
+            phase,
+            FailureSummary::new(FailureCategory::UserComponent, FailureId::new(id).unwrap()),
+            RetryOrdinal::INITIAL,
+            SkipCounts::ZERO,
+            true,
+            ChunkDeliveryMode::AtomicSameResource,
+        )
+    }
+
+    #[test]
+    fn chunk_buffer_running_totals_and_read_progress_are_checked() {
+        let mut buffer: ChunkBuffer<i32, i32> = ChunkBuffer::new(0, [0; 32]);
+        assert_eq!(buffer.read_progress(), 0);
+        assert_eq!(buffer.accepted_fault_progress(), ChunkFaultProgress::NONE);
+
+        assert_eq!(
+            buffer.record_pending_skip(PendingSkip {
+                phase: FaultPhase::Read,
+                fault: sample_descriptor(FaultPhase::Read, 1),
+                disposition: RollbackDisposition::CommitSafeSkip,
+                slot: None,
+                output: None,
+            }),
+            Ok(())
+        );
+        assert_eq!(buffer.read_progress(), 1);
+        assert_eq!(buffer.pending_skips, SkipCounts::new(1, 0, 0));
+        assert_eq!(buffer.pending_no_rollbacks, 1);
+        assert_eq!(
+            projected_skips(SkipCounts::new(2, 1, 0), buffer.pending_skips),
+            Some(SkipCounts::new(3, 1, 0))
+        );
+
+        // Process skips do not count toward read_progress (their slot already does).
+        buffer.slots.push(ItemSlot {
+            item: 10,
+            ordinal: 1,
+            skipped: false,
+        });
+        assert_eq!(
+            buffer.record_pending_skip(PendingSkip {
+                phase: FaultPhase::Process,
+                fault: sample_descriptor(FaultPhase::Process, 2),
+                disposition: RollbackDisposition::Rollback,
+                slot: Some(0),
+                output: None,
+            }),
+            Ok(())
+        );
+        assert_eq!(buffer.read_progress(), 2);
+        assert_eq!(
+            buffer.accepted_fault_progress(),
+            ChunkFaultProgress::new(SkipCounts::new(1, 1, 0), 1)
+        );
+
+        // Checked overflow rejects without mutating `skips` or running totals.
+        buffer.pending_skips = SkipCounts::new(u64::MAX, 0, 0);
+        let len_before = buffer.skips.len();
+        assert_eq!(
+            buffer.record_pending_skip(PendingSkip {
+                phase: FaultPhase::Read,
+                fault: sample_descriptor(FaultPhase::Read, 3),
+                disposition: RollbackDisposition::CommitSafeSkip,
+                slot: None,
+                output: None,
+            }),
+            Err(ChunkFailure::Count)
+        );
+        assert_eq!(buffer.skips.len(), len_before);
+        assert_eq!(buffer.pending_no_rollbacks, 1);
+        assert_eq!(
+            projected_skips(SkipCounts::new(1, 0, 0), buffer.pending_skips),
+            None
+        );
+
+        buffer.pending_skips = SkipCounts::ZERO;
+        buffer.pending_no_rollbacks = u64::MAX;
+        assert_eq!(
+            buffer.record_pending_skip(PendingSkip {
+                phase: FaultPhase::Read,
+                fault: sample_descriptor(FaultPhase::Read, 4),
+                disposition: RollbackDisposition::CommitSafeSkip,
+                slot: None,
+                output: None,
+            }),
+            Err(ChunkFailure::Count)
+        );
+        assert_eq!(buffer.skips.len(), len_before);
+        assert_eq!(buffer.pending_skips, SkipCounts::ZERO);
+    }
+
+    struct ConsecutiveReadSkipReader {
+        skips_remaining: usize,
+        items: Vec<i32>,
+        next: usize,
+    }
+
+    impl ItemReader<i32> for ConsecutiveReadSkipReader {
+        fn read(
+            &mut self,
+            _ctx: ReadContext<'_>,
+        ) -> impl std::future::Future<Output = Result<ReadOutcome<i32>, ReaderError>> + Send
+        {
+            let outcome = if self.skips_remaining > 0 {
+                self.skips_remaining -= 1;
+                Err(ReaderError::with_category(FailureCategory::UserComponent)
+                    .with_checkpoint_advanced(true))
+            } else if self.next < self.items.len() {
+                let value = self.items[self.next];
+                self.next += 1;
+                Ok(ReadOutcome::Item(value))
+            } else {
+                Ok(ReadOutcome::EndOfInput)
+            };
+            std::future::ready(outcome)
+        }
+    }
+
+    struct IdentityProcessor;
+
+    impl ItemProcessor<i32, i32> for IdentityProcessor {
+        fn process(
+            &self,
+            item: &i32,
+            _ctx: ProcessContext<'_>,
+        ) -> impl std::future::Future<Output = Result<ProcessOutcome<i32>, ProcessorError>> + Send
+        {
+            std::future::ready(Ok(ProcessOutcome::Item(*item)))
+        }
+    }
+
+    struct VecWriter(Arc<Mutex<Vec<Vec<i32>>>>);
+
+    impl ItemWriter<i32> for VecWriter {
+        fn write(
+            &self,
+            items: &[i32],
+            _ctx: WriteContext<'_>,
+        ) -> impl std::future::Future<Output = Result<WriteOutcome, WriterError>> + Send {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(items.to_vec());
+            std::future::ready(Ok(WriteOutcome::Written))
+        }
+    }
+
+    struct NoopBiz;
+
+    impl BusinessTransaction for NoopBiz {
+        fn execute<'a>(
+            &'a mut self,
+            _statement: BusinessStatement<'a>,
+        ) -> BoxFuture<'a, Result<BusinessWriteResult, BusinessTransactionError>> {
+            Box::pin(async { Ok(BusinessWriteResult::new(1)) })
+        }
+    }
+
+    struct CountingTx {
+        enlisted: bool,
+        biz: NoopBiz,
+        commits: Arc<AtomicUsize>,
+    }
+
+    impl ChunkTransaction for CountingTx {
+        fn business_transaction(&mut self) -> Option<&mut dyn BusinessTransaction> {
+            self.enlisted
+                .then_some(&mut self.biz as &mut dyn BusinessTransaction)
+        }
+
+        #[allow(clippy::unwrap_used, reason = "test fixtures are static valid json")]
+        fn commit(
+            &mut self,
+            _counts: ChunkCounts,
+            _fault: ChunkFaultProgress,
+        ) -> BoxFuture<'_, Result<ChunkCommitReceipt, ChunkTransactionError>> {
+            let n = self.commits.fetch_add(1, Ordering::SeqCst) + 1;
+            let checkpoint = Checkpoint::from_json(
+                format!(
+                    r#"{{"format":"oxide-batch.checkpoint","format_version":1,"schema":"test.pos","schema_version":1,"payload":{{"n":{n}}}}}"#
+                )
+                .as_bytes(),
+                StateLimits::default(),
+            )
+            .unwrap();
+            let context = ExecutionContext::from_json(
+                br#"{"format":"oxide-batch.execution-context","format_version":1,"schema":"test.ctx","schema_version":1,"payload":{}}"#,
+                StateLimits::default(),
+            )
+            .unwrap();
+            Box::pin(async move { Ok(ChunkCommitReceipt::new(checkpoint, context)) })
+        }
+
+        fn rollback(&mut self) -> BoxFuture<'_, Result<(), ChunkTransactionError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct CountingTxManager {
+        enlisted: bool,
+        commits: Arc<AtomicUsize>,
+    }
+
+    impl ChunkTransactionManager for CountingTxManager {
+        fn begin(
+            &self,
+        ) -> BoxFuture<'_, Result<Box<dyn ChunkTransaction + '_>, ChunkTransactionError>> {
+            let tx = CountingTx {
+                enlisted: self.enlisted,
+                biz: NoopBiz,
+                commits: Arc::clone(&self.commits),
+            };
+            Box::pin(async move { Ok(Box::new(tx) as Box<dyn ChunkTransaction>) })
+        }
+    }
+
+    struct AckCompletion;
+
+    impl ChunkCompletion for AckCompletion {
+        fn after_commit<'a>(
+            &'a self,
+            _ctx: ChunkCompletionContext<'a>,
+        ) -> BoxFuture<'a, Result<ChunkCompletionOutcome, ChunkCompletionError>> {
+            Box::pin(async { Ok(ChunkCompletionOutcome::Acknowledged) })
+        }
+    }
+
+    struct InstantSleeper;
+
+    impl BackoffSleeper for InstantSleeper {
+        fn sleep<'a>(
+            &'a self,
+            _duration: Duration,
+            _stop: &'a StopToken,
+        ) -> BoxFuture<'a, BackoffOutcome> {
+            Box::pin(async { BackoffOutcome::Elapsed })
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test constructs static valid fixtures")]
+    fn peak_retained_pending_skips_stays_bounded_by_chunk_size_across_s_and_2s() {
+        for disposition in [
+            RollbackDisposition::CommitSafeSkip,
+            RollbackDisposition::Rollback,
+        ] {
+            for chunk_size_val in [1_u32, 4_u32] {
+                let mut observed_peaks = Vec::new();
+                for skips in [256_usize, 512_usize] {
+                    reset_pending_skip_peaks();
+                    let batches = Arc::new(Mutex::new(Vec::new()));
+                    let commits = Arc::new(AtomicUsize::new(0));
+                    let delivery = if disposition == RollbackDisposition::CommitSafeSkip {
+                        ChunkDeliveryMode::AtomicSameResource
+                    } else {
+                        ChunkDeliveryMode::AtLeastOnce
+                    };
+                    let classifier = FaultClassifier::new(
+                        ClassifierRevision::new("bound_757_v1").unwrap(),
+                        [FaultRule::new(
+                            FaultPhase::Read,
+                            FailureCategory::UserComponent,
+                            FaultAction::skip(disposition),
+                        )
+                        .unwrap()],
+                    )
+                    .unwrap();
+                    let policy = FaultPolicy::new(
+                        classifier,
+                        RetryLimit::NONE,
+                        RetryStateLimit::new(16).unwrap(),
+                        SkipLimit::new((skips * 2) as u64),
+                        BackoffPolicy::none(),
+                    )
+                    .unwrap();
+                    let runtime = FaultRuntime::new(
+                        policy,
+                        Arc::new(InstantSleeper),
+                        Arc::new(InMemoryFaultState::new(RetryStateLimit::new(16).unwrap())),
+                        delivery,
+                    )
+                    .unwrap();
+                    let mut step = ChunkStep::new(
+                        StepName::new("bounded_read_skips").unwrap(),
+                        ChunkSize::new(chunk_size_val).unwrap(),
+                        ConsecutiveReadSkipReader {
+                            skips_remaining: skips,
+                            items: vec![42],
+                            next: 0,
+                        },
+                        IdentityProcessor,
+                        VecWriter(Arc::clone(&batches)),
+                        Arc::new(CountingTxManager {
+                            enlisted: disposition == RollbackDisposition::CommitSafeSkip,
+                            commits: Arc::clone(&commits),
+                        }),
+                        Arc::new(AckCompletion),
+                    )
+                    .with_fault_runtime(runtime);
+                    let correlation = ExecutionCorrelation::new(
+                        JobName::new("job_757").unwrap(),
+                        JobInstanceId::new(1).unwrap(),
+                        JobExecutionId::new(1).unwrap(),
+                        ExecutionAttempt::new(NonZeroU64::MIN),
+                        StepName::new("bounded_read_skips").unwrap(),
+                        StepExecutionId::new(1).unwrap(),
+                        ExecutionAttempt::new(NonZeroU64::MIN),
+                    );
+                    let (_source, stop_token) = StopSource::new();
+                    let report =
+                        futures_executor::block_on(step.execute(&correlation, &stop_token));
+                    let (peak_len, peak_cap) = pending_skip_peaks();
+
+                    assert_eq!(report.outcome(), ChunkExecutionOutcome::Completed);
+                    assert_eq!(report.skip_counts().read(), skips as u64);
+                    assert_eq!(*batches.lock().unwrap(), vec![vec![42]]);
+                    assert_eq!(
+                        peak_len, chunk_size_val as usize,
+                        "disp={disposition:?} chunk_size={chunk_size_val} S={skips}"
+                    );
+                    assert!(
+                        peak_cap <= (chunk_size_val as usize).next_power_of_two().max(4),
+                        "capacity must stay O(ChunkSize), got {peak_cap} for chunk_size={chunk_size_val}"
+                    );
+                    observed_peaks.push((peak_len, peak_cap));
+                }
+                assert_eq!(
+                    observed_peaks[0], observed_peaks[1],
+                    "peak retained entries and capacity must be invariant from S to 2S"
+                );
+            }
+        }
     }
 }
