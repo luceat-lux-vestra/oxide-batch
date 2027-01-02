@@ -1,0 +1,143 @@
+# ADR-0020: Pre-1.0 PostgreSQL Metadata Schema v1 Consolidation
+
+- **State:** Accepted
+- **Date:** 2027-01-02
+- **Owners:** repository, PostgreSQL, CI, and release maintainers
+- **Decider:** project owner
+- **Work items:** #201, #716, #755, #784, #715
+- **Extends:** [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md)
+  (resolving §13 metadata schema disposition for the pre-1.0 reset) and
+  [ADR-0006](0006-repository-capability-model.md)
+- **Related decisions:**
+  [ADR-0018](0018-explicit-repository-execution-definition-binding.md) and
+  [ADR-0019](0019-retention-replay-intent.md)
+
+## Context
+
+Preview development across M2 through M7 accumulated 13 sequential PostgreSQL
+SQLx migration files (`0001_initial_metadata.sql` through
+`0013_operator_fork_action.sql`, advancing `SUPPORTED_SCHEMA_VERSION` to `12`)
+together with the M5 historical upgrade campaign (`m5-upgrade.yml`,
+`m5_upgrade_campaign.rs`, `tests/fixtures/upgrade/schema-1..3`, and
+historical-commit runtime probes pinned to schemas 2 and 3).
+
+OxideBatch is still pre-1.0 and has no external users or production metadata
+stores that require in-place upgrades from `v0.7.0` or earlier previews.
+[ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md) already adopted a
+clean pre-1.0 metadata reset for the next minor line (`v0.8.0`) so unused
+preview manifest formats 1–4 do not constrain future architecture.
+
+Remaining M8 work requires multiple PostgreSQL schema changes:
+
+- `#784`: partial index on `ob_flow_decision(source_step_execution_id)` for
+  windowed purge surveys;
+- `#755` ([ADR-0019](0019-retention-replay-intent.md)): mandatory
+  `request_digest_version` and `request_digest` columns on
+  `ob_retention_action`;
+- `#716` ([ADR-0018](0018-explicit-repository-execution-definition-binding.md)):
+  removing `ob_job_definition_manifest_unique` (`UNIQUE (job_name, manifest_digest)`)
+  so multiple revision labels can bind the same canonical digest; and
+- `#715` (S2): local durable-effect persistence tables.
+
+Stacking additional forward migrations and legacy-row compatibility branches
+onto 13 preview migrations—while maintaining M5 schema-1/2/3 upgrade fixtures
+for metadata that [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md)
+already resets—imposes unnecessary code, test, and CI complexity before
+adoption.
+
+## Decision
+
+1. **Consolidate to a single baseline schema v1:** Replace the 13 preview
+   PostgreSQL migration files (`0001`–`0013`) with one consolidated
+   [initial schema](../../../crates/oxide-batch/migrations/0001_initial_metadata.sql)
+   and reset PostgreSQL `SUPPORTED_SCHEMA_VERSION` to `1`
+   (`ob_schema_version.version = 1`).
+2. **In-place M8 evolution until `v0.8.0` freeze:** Until `v0.8.0` is tagged
+   and published, M8 schema changes (`#784`, `#755`, `#716`, `#715`) apply
+   directly to `0001_initial_metadata.sql` while keeping
+   `SUPPORTED_SCHEMA_VERSION = 1`. Each feature PR introduces its schema
+   changes together with its runtime code and tests so every PR stays
+   independently buildable and green. Once `v0.8.0` is released,
+   `0001_initial_metadata.sql` is frozen and subsequent schema changes follow
+   immutable forward migrations under
+   [ADR-0006](0006-repository-capability-model.md) and
+   [Persistence and Migration Operations](../../operations/persistence-and-migrations.md).
+3. **No in-place upgrade or legacy-row compatibility from `v0.7.0` previews:**
+   `v0.8.0` requires a fresh or reset `oxide_batch` metadata schema; business
+   tables outside OxideBatch metadata are unaffected. Runtime code, repository
+   adapters, and durable record types do not keep legacy-row compatibility
+   branches (such as nullable `request_digest` legacy retention rows or
+   preview-manifest backfills). Pre-reset databases at preview schema versions
+   `2..12` fail closed at startup because `current > SUPPORTED_SCHEMA_VERSION (1)`;
+   preview schema-1 databases cannot satisfy the consolidated v1 schema or
+   canonical-v1 manifests and require an explicit metadata reset.
+4. **Retire the M5 preview-schema 1/2/3 upgrade campaign:** In a dedicated
+   schema-consolidation PR, retire the M5 historical schema-1/2/3 upgrade
+   campaign workflow and fixtures (`.github/workflows/m5-upgrade.yml`,
+   `crates/oxide-batch/tests/m5_upgrade_campaign.rs`,
+   `crates/oxide-batch/tests/postgres_schema_upgrade.rs`,
+   `crates/oxide-batch/tests/postgres_upgrade_rollback.rs`,
+   `crates/oxide-batch/tests/upgrade/`, `tests/fixtures/upgrade/`, and the
+   corresponding `xtask upgrade` historical-path checks), reconciling CI
+   policies and operational documentation consistently. Previously retained M5
+   campaign evidence under [M5 campaign evidence](../../engineering/campaigns/m5/README.md)
+   remains preserved as immutable historical evidence of its original release
+   date and is not rewritten.
+5. **Preserve active PostgreSQL operational verification:** Retiring the
+   preview-schema 1/2/3 upgrade chain does not weaken active durability or
+   operational checks. Clean installation of `0001_initial_metadata.sql`,
+   idempotent re-application of `PostgresMigrator::migrate`, fail-closed
+   newer-schema rejection (`version > 1`), least-privilege role enforcement
+   (`tests/fixtures/postgres/design-gate/roles.sql`), and real
+   `pg_dump`/`pg_restore` backup-and-restore verification remain mandatory for
+   the consolidated v1 schema.
+
+## Consequences
+
+- PostgreSQL metadata aligns with
+  [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md): one canonical
+  manifest v1 and one consolidated PostgreSQL schema v1 for `v0.8.0`.
+- [ADR-0018](0018-explicit-repository-execution-definition-binding.md) (`#716`)
+  and [ADR-0019](0019-retention-replay-intent.md) (`#755`) implement directly
+  against `0001_initial_metadata.sql` without preview-schema migration paths,
+  legacy-row enums, or data backfills.
+- The dedicated schema-consolidation PR must reconcile active CI workflows,
+  `xtask`, [Persistence and Migration Operations](../../operations/persistence-and-migrations.md),
+  and the [PostgreSQL physical metadata model](../postgres-physical-metadata-model.md)
+  so no active contract still references schema `12` or `m5-upgrade.yml`.
+- Development and workload databases (`oxide-batch-workloads`) initialized with
+  preview schemas `1..12` must reset the `oxide_batch` metadata schema before
+  running `v0.8.0`.
+- `CHANGELOG.md`, release notes, and upgrade guidance for `v0.8.0` (`#758`)
+  must state this breaking pre-1.0 metadata schema reset explicitly.
+
+## Alternatives considered
+
+- **Appending `0014+` forward migrations on top of `0001`–`0013`:** Avoids
+  updating the M5 upgrade campaign immediately, but keeps 14+ preview migration
+  files, legacy-row runtime branches, and historical schema-2/3 build probes
+  for zero external users even though ADR-0017 already requires a metadata
+  reset.
+- **Deferring consolidation until M14 (1.0 GA):** Forces `#755`, `#716`,
+  `#784`, and `#715` to ship temporary forward migrations and legacy-row
+  compatibility code that would later be deleted.
+
+## Validation
+
+- In the dedicated schema-consolidation PR: verify clean installation of
+  consolidated `0001_initial_metadata.sql` on PostgreSQL 15 and 18, idempotent
+  re-migration, fail-closed rejection when `ob_schema_version.version > 1`,
+  least-privilege role grants, `pg_dump`/`pg_restore` round-trip, the full
+  PostgreSQL repository/fault/retention/flow integration suites, `xtask`
+  evidence checks, and exact-HEAD required CI (`Direct Merge Gate`).
+- Before `v0.8.0` release (`#758`): freeze `0001_initial_metadata.sql`,
+  reconcile support/upgrade guidance and `CHANGELOG.md`, and verify clean
+  startup against a fresh v1 schema.
+
+## Revisit triggers
+
+Revisit if OxideBatch acquires external production users requiring in-place
+migration before `v0.8.0` is published, or once `v0.8.0` is tagged (at which
+point immutable forward migrations resume automatically under
+[ADR-0006](0006-repository-capability-model.md)).
+*** End Patch

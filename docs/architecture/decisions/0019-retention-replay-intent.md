@@ -1,13 +1,15 @@
 # ADR-0019: Retain exact request identity for retention replay
 
-- **State:** Proposed
-- **Date:** 2026-12-26
+- **State:** Accepted
+- **Date:** 2026-12-26, revised and accepted 2027-01-02
 - **Owners:** repository and operator maintainers
 - **Decider:** project owner
 - **Work item:** [#755](https://github.com/luceat-lux-vestra/oxide-batch/issues/755)
 - **Related decisions:** [ADR-0006](0006-repository-capability-model.md),
-  [ADR-0007](0007-control-plane-boundary.md) and
-  [ADR-0011](0011-extraction-order-and-value-placement.md)
+  [ADR-0007](0007-control-plane-boundary.md),
+  [ADR-0011](0011-extraction-order-and-value-placement.md),
+  [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md) and
+  [ADR-0020](0020-pre-1-0-postgres-schema-v1-consolidation.md)
 
 ## Context
 
@@ -24,7 +26,9 @@ surveys first, so a successful deletion can make its own retry stale.
 Moving this lookup earlier would still accept a different job, status set
 or age paired with the original digest.
 
-The [audit table](../../../crates/oxide-batch/migrations/0003_operations_and_local_scale.sql)
+The `ob_retention_action` audit table (see the
+[PostgreSQL physical metadata model](../postgres-physical-metadata-model.md);
+initially defined in preview migration `0003_operations_and_local_scale.sql`)
 stores the plan digest and batch bound. The digest covers selected rows
 that may no longer exist. It cannot be recomputed from the CLI arguments
 alone. The [v1 encoding](../../../crates/oxide-batch-repository/src/retention.rs)
@@ -37,7 +41,7 @@ explicitly sets `ob_retention_action.job_instance_id` to `NULL` before
 deleting the instance. The [reproduction](../spikes/0005-retention-replay.md)
 shows which fields survive deletion in each repository.
 
-## Proposed decision
+## Decision
 
 Keep the existing unique key `(action, operation_id)`. Store a versioned
 32-byte request digest on the same audit row, atomically with the effect.
@@ -121,7 +125,7 @@ Changing the age on a committed operation ID is an intent conflict.
    This rejection rule covers reads only. The [retention service](../../../crates/oxide-batch/src/service/retention.rs)
    records successful actions through `RetentionRecordDraft::purge` or
    `instance_action`, both of which set `Applied`. A fresh purge guard
-   failure writes no receipt and reserves no new key. This proposal
+   failure writes no receipt and reserves no new key. This decision
    adds no production writer for `REJECTED` retention rows.
 
    For `HOLD` and `RELEASE_HOLD`, project the instance ID from the audit
@@ -130,8 +134,7 @@ Changing the age on a committed operation ID is an intent conflict.
    `RetentionRecord::job_instance_id()` and `null` in the
    [CLI receipt](../../../crates/oxide-batch-cli/src/project.rs) field
    `data.record.instance_id`. The request digest still binds the original
-   ID. Never copy the retry's ID into the receipt. Detached legacy rows
-   lack that digest and follow the conflict rule below.
+   ID. Never copy the retry's ID into the receipt.
 
 3. Only a confirmed miss permits fresh work. For CLI purge, the service
    obtains a bounded plan and compares its recomputed review digest with
@@ -166,63 +169,37 @@ Changing the age on a committed operation ID is an intent conflict.
    with the same ID. A failed read never implies absence. Keep digests,
    request fields and prior counts out of conflict diagnostics and telemetry.
 
-### Migration and compatibility
+### Schema and compatibility
 
-Use a forward PostgreSQL migration from the then-current schema (12 on the
-examined base). Follow the [upgrade and rollback procedure](../../operations/persistence-and-migrations.md#backup-restore-and-rollback).
-Quiesce all application and operator writers, drain in-flight work and
-resolve uncertain commits before taking and verifying the pre-upgrade
-backup. Keep writers stopped through migration, read-only checks and
-upgrade acceptance. Reject incompatible schema versions at startup.
-Preserve existing rows and unique keys.
+Under [ADR-0020](0020-pre-1-0-postgres-schema-v1-consolidation.md), apply this
+schema change directly to `oxide_batch.ob_retention_action` in the consolidated
+pre-1.0 PostgreSQL v1 baseline
+[initial schema](../../../crates/oxide-batch/migrations/0001_initial_metadata.sql)
+rather than adding a forward migration from preview schema 12.
 
-Add `request_digest_version` and `request_digest` to
-`oxide_batch.ob_retention_action`. Mark pre-upgrade rows explicitly as
-legacy and leave their request digests absent. Require a supported version
-and exactly 32 non-null digest bytes on every new insert. Enforce that
-distinction at the database boundary, including direct adapter writes.
-Restrict subsequent updates to the existing foreign key detachment.
-Test grants without committing application changes.
+Add `request_digest_version smallint NOT NULL CHECK (request_digest_version = 1)`
+and `request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32)`
+to `oxide_batch.ob_retention_action`. Enforce a supported version and exactly
+32 non-null digest bytes at the database boundary on every insert, including
+direct adapter writes. Restrict subsequent updates to the existing foreign-key
+detachment (`job_instance_id = NULL`). Test grants without committing
+application changes.
 
-Extend `RetentionRecordDraft::from_durable` to accept either a legacy
-identity or a versioned request digest. Preserve that distinction in
-`RetentionRecord` and both repository readers. The upgraded
-`append_retention_action` must reject legacy drafts and persist the
-version and digest together for new rows.
+Carry the versioned request digest on `RetentionRecordDraft`,
+`RetentionRecord`, and both repository adapters (memory and PostgreSQL).
+Because `v0.8.0` performs a pre-1.0 metadata schema reset under
+[ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md) and
+[ADR-0020](0020-pre-1-0-postgres-schema-v1-consolidation.md), no legacy-row
+classification, nullable-digest fallback, in-place preview-DB upgrade path, or
+legacy-receipt conflict branch is retained. Corrupt or unsupported stored
+encodings fail closed as repository errors.
 
-Before any writer resumes, including a canary, rollback may restore the
-verified pre-upgrade backup while writers remain stopped. Reconcile the
-migrated or restored state against the quiesced snapshot before reopening
-writes. Check schema compatibility, reserved action keys, receipt IDs,
-outcomes, counts, request digests where present, legacy classification
-on the upgraded schema, and the effects of committed purges. Stop if a
-receipt is missing, a deleted row reappears or any discrepancy remains.
-
-Once writers resume, the pre-upgrade backup alone is no longer a valid
-rollback target. If recovery is needed, stop writers again, preserve the
-upgraded database and its audit evidence, and reconcile all post-upgrade
-commits, uncertain outcomes, request digests, receipts and purge deletions.
-Require a verified forward repair or a separately tested recovery that
-preserves those commits and their operation keys before resuming writes.
-
-For legacy holds and releases with a surviving target, compare the
-action, operation ID, actor, reason and original instance ID directly.
-Legacy purges retain `plan_digest` but lack the request digest needed to
-verify intent. Return `OperationIdConflict` for both `APPLIED` and
-`REJECTED` legacy purges. Only a verified exact match can return
-`Rejected`. Detached legacy holds and releases also conflict. In all
-these conflicts, withhold the receipt and perform no new action.
-Never infer missing selectors from history or the retry.
-Operators must reconcile against retained audit evidence
-before considering a separately planned operation. This proposal gives up
-automatic replay of those legacy receipts. **Owner acceptance of that
-upgrade limitation is required.** Corrupt or unsupported encodings fail
-as repository errors.
-
-Mirror detachment and request comparison in memory. Review all draft
-constructors, low-level writers, reader projections and the public facade
-together before changing the API. No new destructive command, supported
-adapter, ledger promotion or archive capability follows from this decision.
+Mirror detachment and request-digest comparison in memory. Review all draft
+constructors, low-level writers, reader projections, and the public facade
+together before changing the API. Document the breaking `--plan-digest` to
+`--review-digest` CLI change in `CHANGELOG.md` and operator upgrade guidance
+for `v0.8.0`. No new destructive command, supported adapter, ledger promotion,
+or archive capability follows from this decision.
 
 ## Alternatives considered
 
@@ -242,34 +219,23 @@ adapter, ledger promotion or archive capability follows from this decision.
   and redaction. Verify a completed CLI retry skips the survey, a dry-run
   still surveys, and first apply rejects a 1 ms age change with both
   unchanged and changed candidates. Test equivalent units and rejection
-  of bare v1 digests and legacy flags. Verify that the reviewed plan and
+  of bare v1 digests and `--plan-digest`. Verify that the reviewed plan and
   receipt share the same v1 `plan_digest` and that apply compares the
-  separate `review_digest`. Test attached and detached legacy targets.
-  Assert that replay cannot mutate a later hold or batch.
+  separate `review_digest`. Assert that replay cannot mutate a later hold
+  or batch.
 - Inject a clock with a nonzero submillisecond fraction for hold, release
   and purge. In memory and PostgreSQL, compare `applied_at` on the first
   service receipt, a fresh audit read and an exact replay. Check the CLI
   projection separately so it cannot mask a service timestamp mismatch.
 - Verify that a fresh purge guard failure leaves no audit row or effect.
-  Use test-only fixtures outside the service for both `REJECTED` cases
-  below. Give each rejected row zero deletion counts and a valid batch bound.
-- Before migration, seed `APPLIED` and `REJECTED` purges with v1 plan
-  digests and no request digest. Use the pre-upgrade
-  `RetentionRecordDraft::from_durable` and `append_retention_action`
-  to commit the rejected row. After migration, verify both rows are
-  legacy and that a new insert marked as legacy fails.
-  Retry each key through the service and CLI with valid inputs. Both
-  must yield `OperationIdConflict` without disclosing a receipt or
-  changing state.
-- After migration, use the extended `RetentionRecordDraft::from_durable`
-  to build a `REJECTED` purge for a fresh operation ID. Supply the v1
-  plan digest and compute the [request digest](#identity) with that ID,
-  the matching review digest and the rest of the fixture request.
-  Commit it through the upgraded `append_retention_action`. Read it
-  back in a new transaction and verify the version and both digests.
-  An exact retry must return `Rejected` in the service and a guard
-  rejection in the CLI. Changed intent must yield `OperationIdConflict`
-  without disclosing the receipt. Neither retry may change state.
+  Use a test-only fixture outside the service via
+  `RetentionRecordDraft::from_durable` to build a `REJECTED` purge with
+  zero deletion counts, a valid batch bound, the v1 plan digest, and the
+  matching [request digest](#identity) for a fresh operation ID. Commit it
+  through `append_retention_action`, read it back in a new transaction, and
+  verify the version and both digests. An exact retry must return `Rejected`
+  in the service and a guard rejection in the CLI; changed intent must yield
+  `OperationIdConflict` without disclosing the receipt or changing state.
 - For rows with a request digest, replay a hold and its release before
   and after purging the target. Verify that only the receipt's instance
   ID becomes null. The action ID, timestamp, counts and stored outcome
@@ -285,14 +251,14 @@ adapter, ledger promotion or archive capability follows from this decision.
   violation and a foreign-key failure. Only the identity violation may
   trigger the race lookup for these insert errors.
   Inject lookup, insert, rollback, deadline and ambiguous commit failures.
-- Exercise PostgreSQL 15 and 18 migrations, legacy and malformed rows,
-  least privilege, schema refusal, bounded queries and existing purge
-  safety tests. Rehearse pre-resumption restore and reject a stale backup
-  after a canary commits a purge. Reconcile operator recovery guidance,
-  compatibility evidence and release notes before shipping.
+- Exercise PostgreSQL 15 and 18 clean v1 schema installation, constraint
+  enforcement (rejecting missing/invalid digest version or length),
+  malformed-row decode refusal, least-privilege grants, bounded queries,
+  and existing purge safety tests. Reconcile operator recovery guidance,
+  compatibility evidence, and release notes before shipping.
 
 ## Revisit triggers
 
-Revisit if the support policy requires automatic recovery of unverifiable
-legacy receipts, the plan encoding changes, or a new adapter cannot commit
-the effect and receipt together.
+Revisit if a future release requires in-place migration of pre-`v0.8.0`
+preview audit rows, the plan encoding changes, or a new adapter cannot
+commit the effect and receipt together.
