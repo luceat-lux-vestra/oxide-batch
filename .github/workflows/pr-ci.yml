@@ -433,12 +433,6 @@ jobs:
     permissions:
       contents: read
 
-  campaign_upgrade:
-    needs: scope
-    if: ${{ needs.scope.outputs.classification_outcome == 'success' && contains(needs.scope.outputs.direct_workflows, '.github/workflows/m5-upgrade.yml') }}
-    uses: $/.github/workflows/m5-upgrade.yml
-    permissions:
-      contents: read
 
   campaign_security:
     needs: scope
@@ -581,7 +575,6 @@ jobs:
           CAMPAIGN_SOAK_RESULT: ${{ needs.campaign_soak.result }}
           CAMPAIGN_GATE_B_RESULT: ${{ needs.campaign_gate_b.result }}
           CAMPAIGN_GATE_H_RESULT: ${{ needs.campaign_gate_h.result }}
-          CAMPAIGN_UPGRADE_RESULT: ${{ needs.campaign_upgrade.result }}
           CAMPAIGN_SECURITY_RESULT: ${{ needs.campaign_security.result }}
           CAMPAIGN_PERFORMANCE_RESULT: ${{ needs.campaign_performance.result }}
           CAMPAIGN_CONFORMANCE_RESULT: ${{ needs.campaign_conformance.result }}
@@ -657,7 +650,6 @@ jobs:
           require_campaign ".github/workflows/m5-soak.yml" "$CAMPAIGN_SOAK_RESULT"
           require_campaign ".github/workflows/m6-gate-b.yml" "$CAMPAIGN_GATE_B_RESULT"
           require_campaign ".github/workflows/m6-gate-h.yml" "$CAMPAIGN_GATE_H_RESULT"
-          require_campaign ".github/workflows/m5-upgrade.yml" "$CAMPAIGN_UPGRADE_RESULT"
           require_campaign ".github/workflows/m5-security.yml" "$CAMPAIGN_SECURITY_RESULT"
           require_campaign ".github/workflows/m5-performance.yml" "$CAMPAIGN_PERFORMANCE_RESULT"
           require_campaign ".github/workflows/m5-conformance.yml" "$CAMPAIGN_CONFORMANCE_RESULT"

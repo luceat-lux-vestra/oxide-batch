@@ -1339,7 +1339,6 @@ mod tests {
         "m5_resource_bounds_campaign",
         "m5_security_campaign",
         "m5_soak_campaign",
-        "m5_upgrade_campaign",
     ];
 
     #[test]

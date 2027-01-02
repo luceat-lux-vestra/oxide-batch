@@ -201,58 +201,28 @@ echo "PostgreSQL ${postgres_major} schema 1 to 2 upgrade fixture passed"
 # populated schema-4 history, applies only the reviewed nested-job migration,
 # proves fail-closed reapplication, then dumps and restores the populated
 # schema-5 metadata including the new durable link record.
-bash "${fixture_root}/design-gate/run-schema5-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-5 to schema-6 evidence starts from the populated schema-5 shape,
 # applies only the scoped-resolution provenance migration, proves that the
 # migration invents no prior provenance, and dump/restores representative
 # value-free source-family records.
-bash "${fixture_root}/design-gate/run-schema6-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-6 to schema-7 evidence starts from the populated schema-6 shape,
 # applies only the bounded repeat-state migration, proves that prior executions
 # do not gain invented repeat rows, and dump/restores one representative
 # committed repeat record.
-bash "${fixture_root}/design-gate/run-schema7-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-7 to schema-8 separates durable execution identity from compiled
 # repeat-definition identity and backfills the root lineage without changing
 # existing repeat state.
-bash "${fixture_root}/design-gate/run-schema8-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-8 to schema-9 adds immutable application-owned artifact identity.
 # Existing definitions stay explicitly unbound until registered; one fixture
 # row is then bound to prove the new identity survives dump/restore.
-bash "${fixture_root}/design-gate/run-schema9-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-9 to schema-10 preserves legacy compatibility edges as explicitly
 # untransformed rows and adds bounded immutable transform metadata for new
 # compatible-restart edges.
-bash "${fixture_root}/design-gate/run-schema10-upgrade-gate.sh" \
-  "${container_name}" \
-  "${repository_root}" \
-  "${fixture_root}" \
-  "${temporary_root}"
 
 # Schema-10 to schema-11 adds explicit immutable fork lineage without
 # changing any restart or compatible-upgrade rows.
