@@ -47,30 +47,65 @@ adoption.
 
 ## Decision
 
-1. **Consolidate to a single baseline schema v1:** Replace the 13 preview
-   PostgreSQL migration files (`0001`–`0013`) with one consolidated
+1. **Consolidate to a single baseline schema v1 with runtime-readable baseline
+   identity:** Replace the 13 preview PostgreSQL migration files
+   (`0001`–`0013`) with one consolidated
    [initial schema](../../../crates/oxide-batch/migrations/0001_initial_metadata.sql)
    and reset PostgreSQL `SUPPORTED_SCHEMA_VERSION` to `1`
-   (`ob_schema_version.version = 1`).
+   (`ob_schema_version.version = 1`). Add a runtime-readable
+   `baseline_id varchar(64) COLLATE "C" NOT NULL CHECK (octet_length(baseline_id) BETWEEN 1 AND 64)`
+   column to `oxide_batch.ob_schema_version` populated directly by
+   `0001_initial_metadata.sql` and matched against a compiled
+   `SUPPORTED_BASELINE_ID` constant in
+   [the PostgreSQL adapter](../../../crates/oxide-batch/src/repository/postgres.rs).
+   Both `PostgresJobRepository::connect` (under the least-privilege runtime
+   role, without touching `_sqlx_migrations`) and `PostgresMigrator::migrate`
+   read `(version, baseline_id)` from `oxide_batch.ob_schema_version` and fail
+   closed unless `version == SUPPORTED_SCHEMA_VERSION (1)` and
+   `baseline_id == SUPPORTED_BASELINE_ID`.
 2. **In-place M8 evolution until `v0.8.0` freeze:** Until `v0.8.0` is tagged
    and published, M8 schema changes (`#784`, `#755`, `#716`, `#715`) apply
    directly to `0001_initial_metadata.sql` while keeping
-   `SUPPORTED_SCHEMA_VERSION = 1`. Each feature PR introduces its schema
-   changes together with its runtime code and tests so every PR stays
-   independently buildable and green. Once `v0.8.0` is released,
-   `0001_initial_metadata.sql` is frozen and subsequent schema changes follow
-   immutable forward migrations under
+   `SUPPORTED_SCHEMA_VERSION = 1`. Every PR that modifies
+   `0001_initial_metadata.sql` must advance `baseline_id` and
+   `SUPPORTED_BASELINE_ID` together (e.g., `v0.8.0-m8-r1`, `v0.8.0-m8-r2`, ...,
+   freezing to `v0.8.0-v1` for release), enforced by a test pinning the
+   migration file digest to the current `SUPPORTED_BASELINE_ID`. Each feature
+   PR introduces its schema changes together with its runtime code and tests so
+   every PR stays independently buildable and green. Because editing
+   `0001_initial_metadata.sql` also changes its SQLx checksum in
+   `_sqlx_migrations`, any pre-`v0.8.0` development or workload database
+   initialized from an earlier consolidated v1 revision cannot be migrated in
+   place and must be reset using the procedure in §3. Once `v0.8.0` is
+   released, `0001_initial_metadata.sql` and `SUPPORTED_BASELINE_ID` are frozen
+   and subsequent schema changes follow immutable forward migrations under
    [ADR-0006](0006-repository-capability-model.md) and
    [Persistence and Migration Operations](../../operations/persistence-and-migrations.md).
-3. **No in-place upgrade or legacy-row compatibility from `v0.7.0` previews:**
-   `v0.8.0` requires a fresh or reset `oxide_batch` metadata schema; business
-   tables outside OxideBatch metadata are unaffected. Runtime code, repository
-   adapters, and durable record types do not keep legacy-row compatibility
-   branches (such as nullable `request_digest` legacy retention rows or
-   preview-manifest backfills). Pre-reset databases at preview schema versions
-   `2..12` fail closed at startup because `current > SUPPORTED_SCHEMA_VERSION (1)`;
-   preview schema-1 databases cannot satisfy the consolidated v1 schema or
-   canonical-v1 manifests and require an explicit metadata reset.
+3. **No in-place upgrade or legacy-row compatibility from `v0.7.0` previews or
+   earlier M8 baselines:** `v0.8.0` requires a fresh or reset `oxide_batch`
+   metadata schema; business tables outside OxideBatch metadata are unaffected.
+   Runtime code, repository adapters, and durable record types do not keep
+   legacy-row compatibility branches (such as nullable `request_digest` legacy
+   retention rows or preview-manifest backfills). Startup detection is enforced
+   mechanically before any repository mutation:
+   - pre-reset databases at preview schema `1` lack the `baseline_id` column on
+     `ob_schema_version` (`SQLSTATE 42703`) and fail closed in both
+     `PostgresJobRepository::connect` and `PostgresMigrator::migrate`;
+   - pre-reset databases at preview schemas `2..12` fail closed because they
+     both lack `baseline_id` and report `current > SUPPORTED_SCHEMA_VERSION (1)`;
+   - pre-`v0.8.0` development databases at an earlier consolidated v1
+     `baseline_id` fail closed on `baseline_id != SUPPORTED_BASELINE_ID` in
+     `PostgresJobRepository::connect` and on baseline/SQLx checksum mismatch in
+     `PostgresMigrator::migrate`.
+
+   **Reset and reprovisioning procedure:** stop all writers against the target
+   database, recreate the database or drop and recreate only the OxideBatch
+   metadata schema (`DROP SCHEMA oxide_batch CASCADE;` followed by recreating
+   `oxide_batch` and reapplying role grants when using separated roles, without
+   touching application business schemas), then run
+   `PostgresMigrator::migrate` (and post-migration role hardening where used)
+   to install the current `0001_initial_metadata.sql` and `_sqlx_migrations`
+   cleanly.
 4. **Retire the M5 preview-schema 1/2/3 upgrade campaign:** In a dedicated
    schema-consolidation PR, retire the M5 historical schema-1/2/3 upgrade
    campaign workflow and fixtures (`.github/workflows/m5-upgrade.yml`,
@@ -87,7 +122,9 @@ adoption.
    preview-schema 1/2/3 upgrade chain does not weaken active durability or
    operational checks. Clean installation of `0001_initial_metadata.sql`,
    idempotent re-application of `PostgresMigrator::migrate`, fail-closed
-   newer-schema rejection (`version > 1`), least-privilege role enforcement
+   schema-incompatibility rejection (`version > 1`, missing or mismatched
+   `baseline_id`, and SQLx checksum mismatch in `PostgresMigrator::migrate`),
+   least-privilege role enforcement
    (`tests/fixtures/postgres/design-gate/roles.sql`), and real
    `pg_dump`/`pg_restore` backup-and-restore verification remain mandatory for
    the consolidated v1 schema.
@@ -106,8 +143,9 @@ adoption.
   and the [PostgreSQL physical metadata model](../postgres-physical-metadata-model.md)
   so no active contract still references schema `12` or `m5-upgrade.yml`.
 - Development and workload databases (`oxide-batch-workloads`) initialized with
-  preview schemas `1..12` must reset the `oxide_batch` metadata schema before
-  running `v0.8.0`.
+  preview schemas `1..12`—or with an earlier pre-`v0.8.0` consolidated v1
+  `baseline_id`—must reset the `oxide_batch` metadata schema per §3 before
+  running a newer M8 build or `v0.8.0`.
 - `CHANGELOG.md`, release notes, and upgrade guidance for `v0.8.0` (`#758`)
   must state this breaking pre-1.0 metadata schema reset explicitly.
 
@@ -126,13 +164,20 @@ adoption.
 
 - In the dedicated schema-consolidation PR: verify clean installation of
   consolidated `0001_initial_metadata.sql` on PostgreSQL 15 and 18, idempotent
-  re-migration, fail-closed rejection when `ob_schema_version.version > 1`,
-  least-privilege role grants, `pg_dump`/`pg_restore` round-trip, the full
-  PostgreSQL repository/fault/retention/flow integration suites, `xtask`
-  evidence checks, and exact-HEAD required CI (`Direct Merge Gate`).
-- Before `v0.8.0` release (`#758`): freeze `0001_initial_metadata.sql`,
-  reconcile support/upgrade guidance and `CHANGELOG.md`, and verify clean
-  startup against a fresh v1 schema.
+  re-migration, fail-closed rejection in both `PostgresJobRepository::connect`
+  (under the least-privilege runtime role) and `PostgresMigrator::migrate` for
+  (a) `ob_schema_version.version > 1`, (b) a preview schema-1 `ob_schema_version`
+  table missing `baseline_id`, and (c) a mismatched consolidated v1
+  `baseline_id`, plus fail-closed rejection in `PostgresMigrator::migrate` for
+  (d) a mismatched SQLx migration checksum in `_sqlx_migrations`; verify
+  the automated test binding `0001_initial_metadata.sql` contents to
+  `SUPPORTED_BASELINE_ID`, least-privilege role grants, `pg_dump`/`pg_restore`
+  round-trip, the full PostgreSQL repository/fault/retention/flow integration
+  suites, `xtask` evidence checks, and exact-HEAD required CI
+  (`Direct Merge Gate`).
+- Before `v0.8.0` release (`#758`): freeze `0001_initial_metadata.sql` and
+  `SUPPORTED_BASELINE_ID`, reconcile support/upgrade guidance and
+  `CHANGELOG.md`, and verify clean startup against a fresh v1 schema.
 
 ## Revisit triggers
 
@@ -140,4 +185,3 @@ Revisit if OxideBatch acquires external production users requiring in-place
 migration before `v0.8.0` is published, or once `v0.8.0` is tagged (at which
 point immutable forward migrations resume automatically under
 [ADR-0006](0006-repository-capability-model.md)).
-*** End Patch
