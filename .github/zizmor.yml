@@ -11,8 +11,6 @@ rules:
       # exact-binds the workflow and rejects a widened matrix.
       - m5-crash-restore.yml:75
       - m5-crash-restore.yml:76
-      - m5-upgrade.yml:81
-      - m5-upgrade.yml:82
 
   undocumented-permissions:
     ignore:

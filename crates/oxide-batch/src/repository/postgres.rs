@@ -123,7 +123,7 @@ fn decode_fork_context_transform(value: &Value) -> Result<ForkContextTransform, 
     ))
 }
 
-const SUPPORTED_SCHEMA_VERSION: u32 = 12;
+const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 const MAX_INSTANCE_KEY_INPUT: usize = 1024 * 1024;
 const MAX_POOL_SIZE: u32 = 1024;
 const MAX_SHORT_TIMEOUT: Duration = Duration::from_mins(5);
@@ -11582,4 +11582,17 @@ mod tests {
         );
         Ok(())
     }
+}
+/// Compiled schema baseline identifier for the consolidated PostgreSQL v1 baseline.
+pub const SUPPORTED_BASELINE_ID: &str = "v0.8.0-m8-r1";
+
+/// Verifies that `ob_schema_version` matches the consolidated v1 schema and baseline ID.
+pub fn verify_schema_baseline(version: i32, baseline_id: &str) -> Result<(), String> {
+    if version != SUPPORTED_SCHEMA_VERSION as i32 {
+        return Err(format!("unsupported schema version: {version}"));
+    }
+    if baseline_id != SUPPORTED_BASELINE_ID {
+        return Err(format!("unsupported schema baseline_id: {baseline_id}"));
+    }
+    Ok(())
 }

@@ -108,7 +108,6 @@
         ".github/workflows/m5-performance.yml",
         ".github/workflows/m5-resource-bounds.yml",
         ".github/workflows/m5-soak.yml",
-        ".github/workflows/m5-upgrade.yml",
         ".github/workflows/m6-conformance.yml",
         ".github/workflows/m6-gate-b.yml",
         ".github/scripts/validate_actions_security.py",

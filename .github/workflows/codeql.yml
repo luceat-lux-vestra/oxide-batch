@@ -163,8 +163,6 @@ jobs:
           # them even though all current source files extract successfully.
           config: |
             paths-ignore:
-              - tests/fixtures/upgrade/schema-2-runtime/probe.rs
-              - tests/fixtures/upgrade/schema-3-runtime/probe.rs
 
       - name: Perform CodeQL Analysis
         id: analyze

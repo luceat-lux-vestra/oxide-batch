@@ -639,3 +639,6 @@ pub use telemetry::{
 
 /// The version of the `OxideBatch` facade crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "postgres")]
+#[doc(hidden)]
+pub use repository::postgres::{SUPPORTED_BASELINE_ID, verify_schema_baseline};

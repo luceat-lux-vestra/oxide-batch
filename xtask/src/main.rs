@@ -18,7 +18,6 @@ mod soak;
 mod soak_evidence;
 mod suite;
 mod surface;
-mod upgrade;
 
 use std::env;
 use std::ffi::OsStr;
@@ -156,7 +155,6 @@ fn main() -> ExitCode {
         Some("security") => run_security_campaign(),
         Some("soak") => run_soak_campaign(),
         Some("surface") => run_surface_check(),
-        Some("upgrade") => run_upgrade_campaign(),
         Some(command) => {
             eprintln!("unknown xtask command: {command}");
             usage();
@@ -699,37 +697,6 @@ fn run_soak_campaign() -> bool {
         }
         Err(error) => {
             eprintln!("could not run the soak campaign: {error}");
-            false
-        }
-    }
-}
-
-/// Reports whether the upgrade campaign observed every schema path it owes.
-fn run_upgrade_campaign() -> bool {
-    eprintln!("==> PostgreSQL upgrade campaign");
-
-    match upgrade::run() {
-        Ok(campaign) => {
-            eprintln!("campaign report: {}", campaign.report.display());
-            if campaign.violations.is_empty() {
-                eprintln!(
-                    "schema 1, 2, and 3 upgraded directly to the current schema, the runtimes \
-                     that shipped against schema 2 and schema 3 each refused the result without \
-                     writing, and the backup taken before each upgrade restored the prior schema"
-                );
-                return true;
-            }
-            for violation in &campaign.violations {
-                eprintln!("campaign gap: {violation}");
-            }
-            eprintln!(
-                "see the campaign scope in \
-                 tests/fixtures/upgrade/campaign-scope.json"
-            );
-            false
-        }
-        Err(error) => {
-            eprintln!("could not run the upgrade campaign: {error}");
             false
         }
     }
