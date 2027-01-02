@@ -1,12 +1,13 @@
 # ADR-0018: Bind every execution attempt to its exact definition
 
-- **State:** Proposed
-- **Date:** 2026-12-12, revised 2026-12-27
+- **State:** Accepted
+- **Date:** 2026-12-12, revised and accepted 2027-01-02
 - **Owners:** repository, runtime, adapter certification and release maintainers
 - **Decider:** project owner
 - **Work item:** [#716](https://github.com/luceat-lux-vestra/oxide-batch/issues/716)
-- **Extends:** [ADR-0004](0004-job-definition-restart-compatibility.md) and
-  [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md)
+- **Extends:** [ADR-0004](0004-job-definition-restart-compatibility.md),
+  [ADR-0017](0017-canonical-compiled-plan-manifest-v1-reset.md) and
+  [ADR-0020](0020-pre-1-0-postgres-schema-v1-consolidation.md)
 - **Changes on acceptance:** only the definition-free part of the bootstrap
   contract in [Gate A](../../project/m8-gate-a-repository-portability.md#core-repository-certification)
   and the [repository model](../repository-and-transaction-model.md).
@@ -29,7 +30,7 @@ The [pre-M8 review](../../project/pre-m8-resumption-review.md) also found
 that dependency features can change the manifest bytes. A single canonical
 codec under ADR-0017 is a prerequisite for comparing digests across builds.
 
-## Proposed decision
+## Decision
 
 At the next pre-1.0 minor reset, remove
 `RepositoryUnitOfWork::create_job_execution(instance_id)`. Keep
@@ -119,17 +120,22 @@ legacy constructor and special execution parser paths at cutover. Recognize
 historical roots only to report explicit rejection. There is no migration
 edge from an old manifest, fabricated backfill or automatic deployment reset.
 
-Review storage separately before implementation. In particular, PostgreSQL's
+Under [ADR-0020](0020-pre-1-0-postgres-schema-v1-consolidation.md), storage
+changes apply directly to the consolidated pre-1.0 PostgreSQL v1 baseline
 [initial schema](../../../crates/oxide-batch/migrations/0001_initial_metadata.sql)
-requires a definition reference but also makes each job's digest unique.
-The current single revision on that row cannot represent two labels for one
-digest. A change to uniqueness alone would leave row-ID comparisons and
-digest-only lookups ambiguous. Account for those consumers, upgrade edges
-and prior references together. Review nullable relational references and
-MongoDB document validation as well. Any necessary schema or validator
-change requires its own decision and migration, restore and mixed-version
-evidence. Preserve released migration bytes. The preview reset applies to
-OxideBatch metadata only.
+with no preview-schema migration, legacy backfill, or mixed-version support.
+In PostgreSQL, remove `ob_job_definition_manifest_unique`
+(`UNIQUE (job_name, manifest_digest)`) while retaining
+`ob_job_definition_revision_unique` (`UNIQUE (job_name, definition_revision)`)
+and adding a non-unique index on `(job_name, manifest_digest)` so multiple
+revision labels can bind the same canonical digest without losing the supplied
+revision. Update PostgreSQL consumers that currently compare `definition_id`
+row IDs or look up definitions by digest alone—including `ensure_definition`,
+upgrade edges, and prior-attempt queries—to resolve revision and digest
+distinctly. Align nullable definition references in MySQL/MariaDB, SQLite, and
+SQL Server plus MongoDB document validation so every adapter enforces non-null
+exact definition binding at cutover. The preview reset applies to OxideBatch
+metadata only.
 
 ## Alternatives considered
 
@@ -175,7 +181,7 @@ OxideBatch metadata only.
 - Update the repository and certification contracts, compatibility ledger,
   public API snapshots, changelog, support and upgrade guidance with the
   cutover. Require real database results, exact-candidate review and native
-  CI before claiming implementation. This proposal grants no support tier.
+  CI before claiming implementation. This decision grants no support tier.
 
 ## Revisit triggers
 
