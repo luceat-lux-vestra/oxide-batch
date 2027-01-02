@@ -99,13 +99,20 @@ adoption.
      `PostgresMigrator::migrate`.
 
    **Reset and reprovisioning procedure:** stop all writers against the target
-   database, recreate the database or drop and recreate only the OxideBatch
-   metadata schema (`DROP SCHEMA oxide_batch CASCADE;` followed by recreating
-   `oxide_batch` and reapplying role grants when using separated roles, without
-   touching application business schemas), then run
-   `PostgresMigrator::migrate` (and post-migration role hardening where used)
-   to install the current `0001_initial_metadata.sql` and `_sqlx_migrations`
-   cleanly.
+   database, then choose the reset scope matching the deployment topology:
+   - **Shared databases hosting application business tables** (including atomic
+     same-resource deployments): **do not** drop or recreate the database.
+     Reset only the OxideBatch metadata schema (`DROP SCHEMA oxide_batch CASCADE;`
+     after confirming no business object depends on `oxide_batch`, followed by
+     recreating `oxide_batch` and reapplying role grants when using separated
+     roles) so all application business schemas, objects, and committed data
+     remain preserved.
+   - **Disposable or metadata-only databases** (containing no application
+     business data): recreating the entire database is also permitted.
+
+   Finally, run `PostgresMigrator::migrate` (and post-migration role hardening
+   where used) to install the current `0001_initial_metadata.sql` and
+   `_sqlx_migrations` cleanly.
 4. **Retire the M5 preview-schema 1/2/3 upgrade campaign:** In a dedicated
    schema-consolidation PR, retire the M5 historical schema-1/2/3 upgrade
    campaign workflow and fixtures (`.github/workflows/m5-upgrade.yml`,
