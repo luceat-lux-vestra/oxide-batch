@@ -21,7 +21,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 
-use crate::{ComponentStateEnvelope, FailureCategory, StopToken};
+use crate::{ChunkCount, ComponentStateEnvelope, FailureCategory, StopToken};
 
 /// Borrowed call state for [`ItemStream::open`].
 #[derive(Clone, Copy, Debug)]
@@ -70,19 +70,40 @@ pub enum StreamOpenOutcome {
 #[derive(Clone, Copy, Debug)]
 pub struct StreamUpdateContext<'a> {
     stop: &'a StopToken,
+    items_read: Option<ChunkCount>,
 }
 
 impl<'a> StreamUpdateContext<'a> {
     /// Constructs a stream-update call scope.
     #[must_use]
     pub const fn new(stop: &'a StopToken) -> Self {
-        Self { stop }
+        Self {
+            stop,
+            items_read: None,
+        }
     }
 
     /// Borrows the cooperative stop token.
     #[must_use]
     pub const fn stop_token(self) -> &'a StopToken {
         self.stop
+    }
+
+    /// Attaches the committing chunk's buffered item count for crate-internal
+    /// streams (such as [`crate::AdaptiveCompletionPolicy`]) without changing
+    /// the public [`crate::CompletionPolicy`] trait or keeping per-commit
+    /// flags in shared mutable policy state.
+    #[must_use]
+    pub(crate) const fn with_items_read(mut self, items_read: ChunkCount) -> Self {
+        self.items_read = Some(items_read);
+        self
+    }
+
+    /// Returns the committing chunk's buffered item count when supplied by the
+    /// chunk runtime.
+    #[must_use]
+    pub(crate) const fn items_read(self) -> Option<ChunkCount> {
+        self.items_read
     }
 }
 

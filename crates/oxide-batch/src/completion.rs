@@ -926,7 +926,7 @@ impl ItemStream for AdaptiveCompletionPolicy {
 
     async fn update(
         &self,
-        _context: StreamUpdateContext<'_>,
+        context: StreamUpdateContext<'_>,
     ) -> Result<ComponentStateEnvelope, StreamUpdateError> {
         std::future::ready(()).await;
         // Pure with respect to `confirmed`: reads the confirmed baseline but
@@ -935,20 +935,31 @@ impl ItemStream for AdaptiveCompletionPolicy {
         // again from the same baseline. Only `pending` -- never observed by
         // `is_complete` -- records the result, and only `end_chunk` may ever
         // promote it into `confirmed`.
+        //
+        // When the chunk runtime reports `items_read == 0` on this commit's
+        // `StreamUpdateContext` (a read-skip-only chunk), preserve `confirmed`
+        // unchanged so both durable state and in-memory state stay anchored to
+        // the last item-bearing chunk without storing per-commit flags in
+        // shared mutable policy state.
+        let suppress_adjustment = context.items_read() == Some(ChunkCount::ZERO);
         let next_target = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let elapsed = state.chunk_started.map(|started| {
-                self.clock
-                    .now()
-                    .duration_since(started)
-                    .unwrap_or(Duration::ZERO)
-            });
-            adjust_target(
-                state.confirmed,
-                elapsed,
-                self.target_duration.get(),
-                self.bounds,
-            )
+            if suppress_adjustment {
+                state.confirmed
+            } else {
+                let elapsed = state.chunk_started.map(|started| {
+                    self.clock
+                        .now()
+                        .duration_since(started)
+                        .unwrap_or(Duration::ZERO)
+                });
+                adjust_target(
+                    state.confirmed,
+                    elapsed,
+                    self.target_duration.get(),
+                    self.bounds,
+                )
+            }
         };
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1726,5 +1737,92 @@ mod tests {
              receive its own end_chunk call -- one member's panic must \
              never suppress a sibling's matching end"
         );
+    }
+
+    #[allow(
+        clippy::unwrap_used,
+        reason = "test drives a controlled adaptive policy"
+    )]
+    fn test_adaptive_policy(
+        id: &str,
+        min: u32,
+        max: u32,
+    ) -> (Arc<ManualClock>, Arc<AdaptiveCompletionPolicy>) {
+        let clock = Arc::new(ManualClock::new(SystemTime::UNIX_EPOCH));
+        let policy = AdaptiveCompletionPolicy::new(
+            ComponentStreamIdentity::new(id).unwrap(),
+            AdaptiveBounds::new(ChunkSize::new(min).unwrap(), ChunkSize::new(max).unwrap())
+                .unwrap(),
+            ChunkTimeThreshold::new(Duration::from_secs(1)).unwrap(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        (clock, policy)
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "test drives a controlled adaptive policy"
+    )]
+    fn adaptive_zero_item_commit_preserves_confirmed_and_persisted_target() {
+        let (clock, policy) = test_adaptive_policy("test.adaptive.zero-item", 1, 100);
+        let (_source, stop) = crate::StopSource::new();
+        let initial = policy.current_target();
+
+        // Fast 0-item read-skip-only commit must not inflate confirmed or persisted target.
+        policy.begin_chunk();
+        clock.advance(Duration::from_millis(1));
+        let zero_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::ZERO);
+        let envelope = futures_executor::block_on(policy.update(zero_ctx)).unwrap();
+        assert_eq!(decode_target(&envelope), initial);
+        policy.end_chunk(ChunkAttemptOutcome::Committed);
+        assert_eq!(policy.current_target(), initial);
+
+        // Next item-bearing chunk resumes normal adjustment from the preserved baseline.
+        policy.begin_chunk();
+        clock.advance(Duration::from_millis(1));
+        let item_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::new(1));
+        let grown = futures_executor::block_on(policy.update(item_ctx)).unwrap();
+        assert!(decode_target(&grown).get() > initial.get());
+        policy.end_chunk(ChunkAttemptOutcome::Committed);
+        let after_growth = policy.current_target();
+        assert_eq!(after_growth, decode_target(&grown));
+
+        // Commit-scoped context keeps zero-item and item-bearing updates isolated.
+        policy.begin_chunk();
+        clock.advance(Duration::from_millis(1));
+        let interleaved_item = futures_executor::block_on(policy.update(item_ctx)).unwrap();
+        assert!(decode_target(&interleaved_item).get() > after_growth.get());
+        let held = futures_executor::block_on(policy.update(zero_ctx)).unwrap();
+        assert_eq!(decode_target(&held), after_growth);
+        policy.end_chunk(ChunkAttemptOutcome::Committed);
+        assert_eq!(policy.current_target(), after_growth);
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "test drives a controlled composite adaptive policy"
+    )]
+    fn composite_stream_preserves_commit_items_for_nested_adaptive_policy() {
+        let (clock, adaptive) = test_adaptive_policy("test.adaptive.composite-zero", 2, 64);
+        let composite = CompositeCompletionPolicy::new(
+            CompositeMode::Any,
+            vec![Arc::clone(&adaptive) as Arc<dyn CompletionPolicy>],
+        )
+        .unwrap();
+        let registrations = composite.stream_registrations();
+        assert_eq!(registrations.len(), 1);
+        let (_id, stream, _contract) = &registrations[0];
+        let (_source, stop) = crate::StopSource::new();
+        let initial = adaptive.current_target();
+
+        composite.begin_chunk();
+        clock.advance(Duration::from_millis(1));
+        let zero_ctx = StreamUpdateContext::new(&stop).with_items_read(ChunkCount::ZERO);
+        let envelope = futures_executor::block_on(stream.update(zero_ctx)).unwrap();
+        assert_eq!(decode_target(&envelope), initial);
+        composite.end_chunk(ChunkAttemptOutcome::Committed);
+        assert_eq!(adaptive.current_target(), initial);
     }
 }

@@ -232,6 +232,50 @@ Phase-specific safety requirements are:
   one output ordinal. An unlocated, partially visible, or ambiguous write
   cannot be skipped.
 
+### Bounded pending read-skip state and chunk boundaries
+
+Within an open chunk, the runtime maintains checked running totals for pending
+skip counts and no-rollback counts in `O(1)` time rather than rescanning
+buffered skip descriptors on every failure. Accepted forward-progress read
+skips count toward the chunk's configured `ChunkSize` read budget
+(`items_read + pending_read_skips <= ChunkSize`). Because each buffered input
+slot can be skipped at most once in `process` or `write`
+(`pending_process_skips + pending_write_skips <= items_read`), total retained
+pending skip entries across all three phases stay strictly bounded to at most
+`ChunkSize` per chunk (`pending_skips.total() <= items_read + pending_read_skips <= ChunkSize`):
+
+- when accepted read skips fill the `ChunkSize` budget (including a chunk with
+  `items_read == 0`), the read phase ends, `ItemWriter::write` is not invoked
+  for an empty output batch, `ItemStream::update` and `on_skip_in_read` run in
+  deterministic order, and the skip-only chunk commits atomically;
+- under `RollbackDisposition::Rollback`, each failing read attempt still rolls
+  back before replaying; once the buffered read skips reach `ChunkSize`, the
+  replayed attempt commits that bounded chunk without reading further inputs;
+- if a later failure exhausts `SkipLimit`, only the uncommitted open chunk
+  rolls back and discards its pending skips — earlier committed skip chunks
+  remain durable and authoritative, preserving the contract that `SkipLimit = N`
+  permits `N` committed skips and fails on the `(N + 1)`-th;
+- `AdaptiveCompletionPolicy` observes the committing chunk's `items_read` via
+  the commit-scoped internal `StreamUpdateContext` (without altering the public
+  `CompletionPolicy` trait or storing per-commit flags in shared mutable policy
+  state) and suppresses target-size adjustment on 0-item read-skip-only commits
+  so instantaneous skip-only flushes preserve both the in-memory confirmed
+  target and its persisted `ComponentStateEnvelope`;
+- durable progress inheritance (`InheritedStepProgress::read_ordinal`) remains
+  anchored to committed read items; for read failures that actually advance the
+  reader's persisted position, `ItemStream`-backed readers (such as
+  `JsonLinesReader` and `DelimitedReader` on data records) commit their
+  advanced byte/record position atomically with each skip-only chunk so restart
+  resumes past already committed skips without re-reading them or re-spending
+  `SkipLimit`. Malformed header rows in `DelimitedReader` with headers enabled
+  are an explicit exception: header parsing runs from byte `0` before seeking
+  and does not advance the persisted position on failure, so a skipped
+  malformed header can be re-encountered on restart and re-consume `SkipLimit`
+  unless handled as a fatal/non-skippable error or resolved in the reader
+  itself. Applications using a custom state provider without an `ItemStream`
+  must advance reader checkpoint state independently so restart does not
+  re-read inputs already committed in a skip-only chunk.
+
 The policy and durable state store phase, category, ordinals, and digests only.
 They do not store failed items, record keys, error messages, or source chains.
 

@@ -82,6 +82,16 @@ process, so they stay outstanding for issue #62.
   its compare-and-swap executable without a database; a restart starts from an
   empty state, which the contract permits because a restart may invoke fewer
   retries than were reserved, never more.
+- **#757 follow-up (bounded pending read-skip state and `O(1)` fault
+  accounting):** `ChunkBuffer` maintains checked `O(1)` running skip and
+  no-rollback totals and counts accepted forward-progress read skips toward
+  `ChunkSize` (`items_read + pending_read_skips <= ChunkSize`), keeping total
+  retained pending skips across read/process/write phases strictly `<= ChunkSize`.
+  Evidenced by `chunk_runtime::tests::{chunk_buffer_running_totals_and_read_progress_are_checked, peak_retained_pending_skips_stays_bounded_by_chunk_size_across_s_and_2s, mixed_read_process_and_write_skips_stay_bounded_by_chunk_size}`,
+  `chunk_fault_runtime::{consecutive_read_skips_bound_chunks_and_preserve_callback_order_across_s_and_2s, consecutive_read_skips_respect_skip_limit_and_preserve_prior_committed_skip_chunks, consecutive_read_skips_into_eof_commit_trailing_partial_skip_chunk, read_skip_only_commit_failure_rolls_back_without_claiming_skipped_count, adaptive_completion_policy_ignores_zero_item_read_skip_chunks, item_stream_reader_restart_after_skip_only_commits_preserves_progress_without_rereading, completion_policy_panic_during_read_skip_chunk_is_contained}`,
+  and the reproducible like-for-like `P-005` baseline vs. fixed measurement
+  evidence in [`docs/engineering/measurements/p-005-read-skip/README.md`](../engineering/measurements/p-005-read-skip/README.md)
+  (produced by `crates/oxide-batch/tests/p005_read_skip_measurements.rs`).
 
 ## Reproduction
 

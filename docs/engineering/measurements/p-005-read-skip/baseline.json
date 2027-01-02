@@ -1,0 +1,306 @@
+{
+  "correctness": [
+    {
+      "assertion": "every run completed with exact read skip count S and wrote the trailing item once",
+      "holds": true
+    },
+    {
+      "assertion": "every run committed bounded ChunkSize(4) skip chunks plus one trailing item chunk",
+      "holds": false
+    },
+    {
+      "assertion": "CommitSafeSkip peak live heap bytes stays bounded from S=256 to S=4096 (16x skip growth)",
+      "holds": false
+    },
+    {
+      "assertion": "Rollback peak live heap bytes stays bounded from S=256 to S=512 (2x skip growth)",
+      "holds": false
+    }
+  ],
+  "dataset": {
+    "chunk_size": 4,
+    "commit_safe_skip_scales": [
+      256,
+      512,
+      2048,
+      4096
+    ],
+    "description": "Synthetic consecutive forward-progress ReaderError(UserComponent, checkpoint_advanced=true) stream followed by one valid trailing i64 item",
+    "rollback_scales": [
+      256,
+      512
+    ]
+  },
+  "environment": {
+    "arch": "aarch64",
+    "available_parallelism": 4,
+    "durability_settings": "in-memory ChunkTransactionManager and InMemoryFaultState; no external database, broker, or storage",
+    "features": [],
+    "kernel": "Linux 6.12.122+deb13-cloud-arm64",
+    "llvm": "23.1.8",
+    "os": "linux",
+    "profile": "release",
+    "resident_kib": 3092,
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "source_commit": "903d83e89df9de8046901e6b1157aa78b94abdd1",
+    "source_tree_clean": false,
+    "tracked_tree_clean": true
+  },
+  "issue": "#757",
+  "notes": [
+    "Peak live heap bytes are sampled inside ItemReader::read via stats_alloc::Region while ChunkBuffer::skips is live on the stack/heap.",
+    "Timing samples use an in-memory no-op ChunkTransactionManager and InMemoryFaultState to separate framework chunk/fault overhead from external database I/O.",
+    "The test asserts structural counts and bounded live heap growth rather than wall-clock duration thresholds so CI stays deterministic on loaded hosts."
+  ],
+  "points": [
+    {
+      "allocator": {
+        "allocations": 562,
+        "allocator_calls": 1131,
+        "bytes_allocated": 35587,
+        "bytes_deallocated": 35587,
+        "bytes_reallocated": 22164,
+        "deallocations": 562,
+        "reallocations": 7
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 256,
+      "disposition": "CommitSafeSkip",
+      "expected_bounded_chunks": 65,
+      "latency": {
+        "max_micros": 162,
+        "mean_micros": 155.8,
+        "median_micros": 156,
+        "min_micros": 151,
+        "p95_micros": 161,
+        "samples": 10,
+        "skips_per_sec_median": 1641025.64,
+        "stddev_micros": 3.79,
+        "total_micros": 1558
+      },
+      "peak_live_heap_bytes": 24747,
+      "repetitions": 10,
+      "skips": 256,
+      "trailing_items": 1,
+      "warmup": 2
+    },
+    {
+      "allocator": {
+        "allocations": 1074,
+        "allocator_calls": 2156,
+        "bytes_allocated": 66307,
+        "bytes_deallocated": 66307,
+        "bytes_reallocated": 44692,
+        "deallocations": 1074,
+        "reallocations": 8
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 512,
+      "disposition": "CommitSafeSkip",
+      "expected_bounded_chunks": 129,
+      "latency": {
+        "max_micros": 535,
+        "mean_micros": 470.7,
+        "median_micros": 466,
+        "min_micros": 454,
+        "p95_micros": 478,
+        "samples": 10,
+        "skips_per_sec_median": 1098712.45,
+        "stddev_micros": 22.43,
+        "total_micros": 4707
+      },
+      "peak_live_heap_bytes": 47275,
+      "repetitions": 10,
+      "skips": 512,
+      "trailing_items": 1,
+      "warmup": 2
+    },
+    {
+      "allocator": {
+        "allocations": 4146,
+        "allocator_calls": 8302,
+        "bytes_allocated": 250627,
+        "bytes_deallocated": 250627,
+        "bytes_reallocated": 179860,
+        "deallocations": 4146,
+        "reallocations": 10
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 2048,
+      "disposition": "CommitSafeSkip",
+      "expected_bounded_chunks": 513,
+      "latency": {
+        "max_micros": 6359,
+        "mean_micros": 6008.7,
+        "median_micros": 5976,
+        "min_micros": 5780,
+        "p95_micros": 6218,
+        "samples": 10,
+        "skips_per_sec_median": 342704.15,
+        "stddev_micros": 167.73,
+        "total_micros": 60087
+      },
+      "peak_live_heap_bytes": 182443,
+      "repetitions": 10,
+      "skips": 2048,
+      "trailing_items": 1,
+      "warmup": 2
+    },
+    {
+      "allocator": {
+        "allocations": 8242,
+        "allocator_calls": 16495,
+        "bytes_allocated": 496387,
+        "bytes_deallocated": 496387,
+        "bytes_reallocated": 360084,
+        "deallocations": 8242,
+        "reallocations": 11
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 4096,
+      "disposition": "CommitSafeSkip",
+      "expected_bounded_chunks": 1025,
+      "latency": {
+        "max_micros": 23061,
+        "mean_micros": 22525.7,
+        "median_micros": 22493,
+        "min_micros": 22209,
+        "p95_micros": 22811,
+        "samples": 10,
+        "skips_per_sec_median": 182101.1,
+        "stddev_micros": 244.64,
+        "total_micros": 225257
+      },
+      "peak_live_heap_bytes": 362667,
+      "repetitions": 10,
+      "skips": 4096,
+      "trailing_items": 1,
+      "warmup": 2
+    },
+    {
+      "allocator": {
+        "allocations": 2610,
+        "allocator_calls": 5227,
+        "bytes_allocated": 300291,
+        "bytes_deallocated": 300291,
+        "bytes_reallocated": 22164,
+        "deallocations": 2610,
+        "reallocations": 7
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 256,
+      "disposition": "Rollback",
+      "expected_bounded_chunks": 65,
+      "latency": {
+        "max_micros": 213,
+        "mean_micros": 207.8,
+        "median_micros": 207,
+        "min_micros": 206,
+        "p95_micros": 207,
+        "samples": 5,
+        "skips_per_sec_median": 1236714.98,
+        "stddev_micros": 2.64,
+        "total_micros": 1039
+      },
+      "peak_live_heap_bytes": 24747,
+      "repetitions": 5,
+      "skips": 256,
+      "trailing_items": 1,
+      "warmup": 1
+    },
+    {
+      "allocator": {
+        "allocations": 5170,
+        "allocator_calls": 10348,
+        "bytes_allocated": 595715,
+        "bytes_deallocated": 595715,
+        "bytes_reallocated": 44692,
+        "deallocations": 5170,
+        "reallocations": 8
+      },
+      "chunk_size": 4,
+      "committed_chunks": 1,
+      "committed_items_read": 1,
+      "committed_items_written": 1,
+      "committed_read_skips": 512,
+      "disposition": "Rollback",
+      "expected_bounded_chunks": 129,
+      "latency": {
+        "max_micros": 677,
+        "mean_micros": 604.4,
+        "median_micros": 577,
+        "min_micros": 564,
+        "p95_micros": 630,
+        "samples": 5,
+        "skips_per_sec_median": 887348.35,
+        "stddev_micros": 42.97,
+        "total_micros": 3022
+      },
+      "peak_live_heap_bytes": 47275,
+      "repetitions": 5,
+      "skips": 512,
+      "trailing_items": 1,
+      "warmup": 1
+    }
+  ],
+  "report": "P-005-read-skip",
+  "scaling_comparisons": [
+    {
+      "chunk_size": 4,
+      "disposition": "CommitSafeSkip",
+      "from_skips": 256,
+      "median_latency_ratio": 2.99,
+      "peak_live_heap_delta_bytes": 22528,
+      "peak_live_heap_ratio": 1.91,
+      "skip_scale_factor": 2.0,
+      "to_skips": 512
+    },
+    {
+      "chunk_size": 4,
+      "disposition": "CommitSafeSkip",
+      "from_skips": 2048,
+      "median_latency_ratio": 3.76,
+      "peak_live_heap_delta_bytes": 180224,
+      "peak_live_heap_ratio": 1.99,
+      "skip_scale_factor": 2.0,
+      "to_skips": 4096
+    },
+    {
+      "chunk_size": 4,
+      "disposition": "CommitSafeSkip",
+      "from_skips": 256,
+      "median_latency_ratio": 144.19,
+      "peak_live_heap_delta_bytes": 337920,
+      "peak_live_heap_ratio": 14.65,
+      "skip_scale_factor": 16.0,
+      "to_skips": 4096
+    },
+    {
+      "chunk_size": 4,
+      "disposition": "Rollback",
+      "from_skips": 256,
+      "median_latency_ratio": 2.79,
+      "peak_live_heap_delta_bytes": 22528,
+      "peak_live_heap_ratio": 1.91,
+      "skip_scale_factor": 2.0,
+      "to_skips": 512
+    }
+  ],
+  "summary": "Like-for-like framework overhead and live heap retention across S and 2S consecutive forward-progress read skips at fixed ChunkSize(4)",
+  "workload": "retry/skip-heavy processing (consecutive forward-progress read skips)"
+}
