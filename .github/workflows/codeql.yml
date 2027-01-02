@@ -157,12 +157,6 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          # These are historical standalone runtime probes, intentionally not
-          # members of the current Cargo workspace/manifest. Rust build-mode
-          # none otherwise reports semantic-analyzer-unavailable warnings for
-          # them even though all current source files extract successfully.
-          config: |
-            paths-ignore:
 
       - name: Perform CodeQL Analysis
         id: analyze
